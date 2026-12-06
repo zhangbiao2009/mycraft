@@ -5,23 +5,53 @@
 //! 只有在应用进入"可见"状态之后，才允许创建窗口和图形 surface。
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use glam::{IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::camera::Camera;
+use crate::input::{self, MoveKeys};
 use crate::renderer::Renderer;
+use crate::renderer::texture::TextureLayer;
+use crate::world::mesher::{Face, Vertex, push_face};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
-/// 渲染器里持有窗口，所以 App 只需要保存渲染器。
-#[derive(Default)]
+/// 相机的起始位置和朝向：在方块 (0, 0, 0) 的前上方，略微低头，能同时看到方块的正面和顶面。
+const START_POSITION: Vec3 = Vec3::new(0.5, 1.6, 3.0);
+const START_YAW: f32 = 0.0;
+const START_PITCH: f32 = -15f32.to_radians();
+/// 一帧最多按多少秒来算移动，单位：秒。
+const MAX_FRAME_DT: f32 = 0.1;
+
+/// 渲染器里持有窗口，所以 App 不用另外保存窗口。
 pub struct App {
     renderer: Option<Renderer>,
+    camera: Camera,
+    keys: MoveKeys,
+    cursor_grabbed: bool,
+    /// 上一帧开始的时间，用来算 dt。
+    last_frame: Instant,
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            renderer: None,
+            camera: Camera::new(START_POSITION, START_YAW, START_PITCH),
+            keys: MoveKeys::default(),
+            cursor_grabbed: false,
+            last_frame: Instant::now(),
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -39,7 +69,9 @@ impl ApplicationHandler for App {
                 .create_window(attributes)
                 .expect("Failed to create window"),
         );
-        let renderer = Renderer::new(window, event_loop.owned_display_handle());
+        let mut renderer = Renderer::new(window, event_loop.owned_display_handle());
+        let (vertices, indices) = grass_block_mesh();
+        renderer.set_mesh(&vertices, &indices);
 
         // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
         renderer.window().request_redraw();
@@ -58,16 +90,80 @@ impl ApplicationHandler for App {
             }
             // 窗口重新可见了（之前被挡住或最小化）：重新开始连续渲染。
             WindowEvent::Occluded(false) => renderer.window().request_redraw(),
+            // 没锁定时，左键点击窗口就锁定鼠标。已经锁定时左键留给 M4 挖方块，
+            // 用来锁定的这一次点击不算挖。
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if !self.cursor_grabbed => {
+                input::grab_cursor(renderer.window(), &mut self.cursor_grabbed);
+            }
+            // 按住一个键时系统会不停地发"自动重复"事件，移动只关心按下和松开，所以忽略重复。
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let pressed = event.state.is_pressed();
+                self.keys.set(code, pressed);
+                if code == KeyCode::Escape && pressed {
+                    input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                }
+            }
+            // 窗口失去焦点（Alt+Tab 切走等）：释放鼠标，并清空按键状态。
+            // 失去焦点以后收不到按键松开的事件，不清空的话相机会一直飞下去。
+            WindowEvent::Focused(false) => {
+                input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                self.keys = MoveKeys::default();
+            }
             WindowEvent::RedrawRequested => {
+                // dt：距离上一帧过了多少秒，移动距离 = 速度 × dt，这样帧率高低不影响移动速度。
+                // 窗口最小化或被挡住时渲染会暂停，恢复后的第一帧 dt 可能有好几秒，
+                // 所以给它设个上限，免得相机一下子瞬移出去。
+                let now = Instant::now();
+                let dt = now
+                    .duration_since(self.last_frame)
+                    .as_secs_f32()
+                    .min(MAX_FRAME_DT);
+                self.last_frame = now;
+                self.camera.fly(self.keys.move_input(), dt);
+
                 // 画完一帧马上请求下一帧，这就是"连续渲染"，帧率由 VSync 限制在屏幕刷新率。
-                // 窗口看不见时 render 返回 false，这时先停下，等上面两个事件把它重新唤醒，
+                // 窗口看不见时 render 返回 false，这时先停下，等 `Resized` 或 `Occluded(false)`
+                // 事件把它重新唤醒，
                 // 免得在没有画面可交的情况下空转、占满 CPU。
-                // 以后的游戏循环（更新世界、物理）也放在这里。
-                if renderer.render() {
+                if renderer.render(&self.camera) {
                     renderer.window().request_redraw();
                 }
             }
             _ => {}
         }
     }
+
+    /// 设备事件：直接来自鼠标、键盘等硬件，不经过窗口。
+    ///
+    /// 转视角用这里的原始鼠标位移，而不是光标位置（`CursorMoved`）：
+    /// X11 只能用 Confined 锁定，光标碰到窗口边缘就停住了，用光标位置会转不动。
+    /// 收到位移就立刻转，不等下一帧，这样视角最跟手。
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.cursor_grabbed
+        {
+            self.camera.rotate(dx as f32, dy as f32);
+        }
+    }
+}
+
+/// M1 场景里唯一的方块：放在 (0, 0, 0) 的草方块。顶面是草，底面是土，四个侧面是草边。
+fn grass_block_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    for face in Face::ALL {
+        let layer = match face {
+            Face::PosY => TextureLayer::GrassTop,
+            Face::NegY => TextureLayer::Dirt,
+            _ => TextureLayer::GrassSide,
+        };
+        push_face(&mut vertices, &mut indices, IVec3::ZERO, face, layer as u32);
+    }
+    (vertices, indices)
 }

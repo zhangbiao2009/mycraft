@@ -194,7 +194,10 @@ src/
 ### 相机
 
 - pitch 限制在 **±89°**，防止看到正上方或正下方时视角翻转。
-- 投影矩阵用 glam 的 **`Mat4::perspective_rh`**。wgpu 的深度范围是 0..1；`perspective_rh_gl` 是给 OpenGL 的 -1..1 用的，**不要用**。
+- 投影矩阵用 glam 的 **`glam::camera::rh::proj::directx::perspective`**（glam 0.34 起，旧的 `Mat4::perspective_rh` 已删除，就是挪到了这里）。wgpu 的 NDC 是深度 0..1、Y 向上：
+  - `opengl` 版深度是 -1..1，**不要用**；
+  - `vulkan` 版 Y 向下，而 wgpu 已经替 Vulkan 翻转过 Y，用了画面会上下颠倒，**不要用**；
+  - 不管实际跑在哪个后端上，都用 `directx` 版。view 矩阵用 `glam::camera::rh::view::look_to_mat4`。
 - 垂直视角 70°，near = 0.1，far = 1000。
 - 窗口大小改变时，更新宽高比，并重建深度纹理。
 

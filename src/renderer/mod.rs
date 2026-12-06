@@ -14,11 +14,18 @@
 //!             Queue 用来把录制好的命令提交给显卡执行
 //! ```
 
+mod pipeline;
+pub mod texture;
+
 use std::sync::Arc;
 
+use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
+
+use crate::camera::Camera;
+use crate::world::mesher::Vertex;
 
 /// 天空的颜色：sRGB 天蓝色 (135, 206, 235) 换算到**线性空间**之后的值。
 ///
@@ -46,6 +53,21 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     /// 为 true 时，下一帧开始画之前要先重新 configure surface。
     surface_needs_configure: bool,
+    /// 深度缓冲，尺寸始终和 surface 一样。
+    depth_view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    /// 交给 shader 的资源：相机矩阵、方块纹理数组、采样器。
+    bind_group: wgpu::BindGroup,
+    /// 存放相机矩阵的 uniform buffer，每帧更新一次。
+    camera_buffer: wgpu::Buffer,
+    mesh: Option<Mesh>,
+}
+
+/// 已经上传到 GPU 的一份网格。
+struct Mesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
 }
 
 impl Renderer {
@@ -116,6 +138,41 @@ impl Renderer {
         // VSync：Fifo 表示等显示器刷新时才换上新画面，帧率被锁在刷新率，画面不会撕裂。
         config.present_mode = wgpu::PresentMode::Fifo;
 
+        // 先按当前尺寸建一个深度缓冲（宽高至少为 1，0 尺寸的纹理不合法）；
+        // 第一帧 configure surface 时会按实际尺寸重建。
+        let depth_view =
+            texture::create_depth_view(&device, config.width.max(1), config.height.max(1));
+        let (pipeline, bind_group_layout) = pipeline::create_voxel_pipeline(&device, config.format);
+
+        // uniform buffer：CPU 每帧把相机矩阵写进来，shader 从这里读。一个 4×4 的 f32 矩阵是 64 字节。
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera uniform"),
+            size: size_of::<glam::Mat4>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let block_textures = texture::create_block_textures(&device, &queue);
+        let block_sampler = texture::create_block_sampler(&device);
+        // bind group 把具体的资源按布局里的编号放好，画的时候一次性交给 shader。
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxel bind group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&block_textures),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&block_sampler),
+                },
+            ],
+        });
+
         Renderer {
             window,
             instance,
@@ -124,7 +181,35 @@ impl Renderer {
             queue,
             config,
             surface_needs_configure: true,
+            depth_view,
+            pipeline,
+            bind_group,
+            camera_buffer,
+            mesh: None,
         }
+    }
+
+    /// 把网格上传到 GPU，替换掉之前的网格。
+    pub fn set_mesh(&mut self, vertices: &[Vertex], indices: &[u32]) {
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh vertices"),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let index_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh indices"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        self.mesh = Some(Mesh {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+        });
     }
 
     pub fn window(&self) -> &Window {
@@ -145,7 +230,7 @@ impl Renderer {
     ///
     /// 返回 false 表示窗口现在看不见（尺寸为 0，或者被完全挡住），这一帧没画，
     /// 调用方先别急着请求下一帧；等窗口重新可见时会收到事件，到时候再继续。
-    pub fn render(&mut self) -> bool {
+    pub fn render(&mut self, camera: &Camera) -> bool {
         // 尺寸为 0（比如 Windows 上最小化时）：用 0 去 configure 会 panic，而且也没有东西可画。
         // 等窗口恢复后会收到 Resized，到时候再画。
         if self.config.width == 0 || self.config.height == 0 {
@@ -154,6 +239,9 @@ impl Renderer {
         // 必须在取纹理之前 configure：手里还拿着交换链纹理时调用 configure 会 panic。
         if self.surface_needs_configure {
             self.surface.configure(&self.device, &self.config);
+            // 深度缓冲必须和画布一样大，尺寸不一致时 wgpu 会直接报错。所以和 surface 一起重建。
+            self.depth_view =
+                texture::create_depth_view(&self.device, self.config.width, self.config.height);
             self.surface_needs_configure = false;
         }
 
@@ -197,6 +285,15 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        // 把这一帧的相机矩阵写进 uniform buffer。write_buffer 会在下面 submit 的命令执行之前生效。
+        let aspect = self.config.width as f32 / self.config.height as f32;
+        let view_proj = camera.view_proj(aspect);
+        self.queue.write_buffer(
+            &self.camera_buffer,
+            0,
+            bytemuck::cast_slice(&view_proj.to_cols_array()),
+        );
+
         // GPU 命令不是立刻执行的：先用 encoder 把命令"录制"下来，最后一次性提交给 Queue。
         let mut encoder = self
             .device
@@ -205,10 +302,11 @@ impl Renderer {
             });
         {
             // render pass：一段往同一组目标纹理上画东西的命令。
-            // load = Clear：开始时先用 SKY_COLOR 把整张纹理填满，这就是"清屏"；
-            // store = Store：画完以后把结果保存下来，用来显示。
-            // M0 还没有东西要画，所以 pass 开始后马上结束，只留下清屏的效果。
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            // 颜色：load = Clear，开始时先用 SKY_COLOR 把整张纹理填满，这就是"清屏"；
+            //       store = Store，画完以后把结果保存下来，用来显示。
+            // 深度：每帧开始时清成 1.0（最远），这样第一个画上去的东西一定能通过深度测试；
+            //       画完就不再需要深度了，所以 store = Discard，省掉写回内存。
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -219,8 +317,23 @@ impl Renderer {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
+            if let Some(mesh) = &self.mesh {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
         }
         self.queue.submit([encoder.finish()]);
 
