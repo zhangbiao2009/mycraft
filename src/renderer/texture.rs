@@ -30,6 +30,14 @@ const BARK: [[u8; 3]; 4] = [[102, 76, 46], [89, 66, 40], [115, 86, 52], [78, 58,
 /// 年轮的两种颜色，一圈浅一圈深。
 const RINGS: [[u8; 3]; 2] = [[176, 141, 87], [150, 116, 68]];
 const LEAVES: [[u8; 3]; 4] = [[58, 120, 40], [48, 104, 33], [70, 136, 48], [40, 92, 28]];
+const PLANKS: [[u8; 3]; 4] = [
+    [186, 150, 96],
+    [176, 140, 88],
+    [194, 158, 104],
+    [168, 134, 82],
+];
+/// 木板之间的缝，比木板本身暗。
+const PLANKS_SEAM: [u8; 3] = [128, 98, 60];
 
 // 每种图案用不同的种子，免得草、土、石头的噪点长得一模一样。
 const GRASS_SEED: u32 = 1;
@@ -40,6 +48,7 @@ const SAND_SEED: u32 = 5;
 const BARK_SEED: u32 = 6;
 const LEAVES_SEED: u32 = 7;
 const LEAVES_HOLE_SEED: u32 = 8;
+const PLANKS_SEED: u32 = 9;
 
 /// 年轮贴图上，离中心超过这个距离（像素）的地方是树皮。
 const RING_RADIUS: f32 = 6.5;
@@ -75,6 +84,9 @@ fn generate(layer: TextureLayer) -> Vec<u8> {
                     }
                 }
                 TextureLayer::Leaves => pick(&LEAVES, LEAVES_SEED, x, y),
+                // 木板：横着的 4 块板，每块高 4 个像素，最下面一行是深色的缝。
+                TextureLayer::Planks if y % 4 == 3 => PLANKS_SEAM,
+                TextureLayer::Planks => pick(&PLANKS, PLANKS_SEED, x, y),
             };
             // 树叶：大约 1/4 的像素是洞（alpha = 0），shader 里会把它们 discard 掉。
             // 洞的位置照样用上面挑好的绿色：生成 mipmap 时洞会和旁边的像素一起平均，
@@ -236,6 +248,11 @@ mod tests {
         img[i..i + 4].try_into().unwrap()
     }
 
+    /// 像素的亮度：R + G + B。
+    fn brightness(p: [u8; 4]) -> u32 {
+        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+    }
+
     #[test]
     fn every_texture_is_16x16_rgba_and_only_leaves_have_holes() {
         for layer in TextureLayer::ALL {
@@ -271,6 +288,82 @@ mod tests {
         assert!(levels[2..].iter().all(|level| holes(level) == 0));
     }
 
+    /// 木板：每 4 行一块板，每块板最下面一行是深色的缝。
+    #[test]
+    fn planks_have_dark_seams_between_boards() {
+        let img = generate(TextureLayer::Planks);
+        let row_brightness = |y: u32| -> u32 {
+            (0..TEXTURE_SIZE)
+                .map(|x| brightness(pixel(&img, x, y)))
+                .sum()
+        };
+        for board in 0..4 {
+            let seam = board * 4 + 3;
+            for y in board * 4..seam {
+                assert!(
+                    row_brightness(seam) < row_brightness(y),
+                    "seam {seam} vs row {y}"
+                );
+            }
+        }
+    }
+
+    /// 草边：每一列顶上 3 或 4 个像素是草，下面全是土；两种深度都有，边才是参差的。
+    #[test]
+    fn the_grass_fringe_is_3_or_4_pixels_deep_and_ragged() {
+        let img = generate(TextureLayer::GrassSide);
+        // 草是绿的（G > R），土是棕的（R > G）。
+        let is_grass = |p: [u8; 4]| p[1] > p[0];
+        let mut depths = HashSet::new();
+        for x in 0..TEXTURE_SIZE {
+            let depth = (0..TEXTURE_SIZE)
+                .take_while(|&y| is_grass(pixel(&img, x, y)))
+                .count() as u32;
+            assert!((3..=4).contains(&depth), "column {x}: {depth}");
+            assert!(
+                (depth..TEXTURE_SIZE).all(|y| !is_grass(pixel(&img, x, y))),
+                "column {x}"
+            );
+            depths.insert(depth);
+        }
+        assert_eq!(depths, HashSet::from([3, 4]));
+    }
+
+    /// 树皮是竖条纹：同一列里每 4 个像素一段、颜色相同，段和段之间颜色会变。
+    #[test]
+    fn bark_is_made_of_vertical_stripes_four_pixels_long() {
+        let img = generate(TextureLayer::WoodSide);
+        let mut changes = 0;
+        for x in 0..TEXTURE_SIZE {
+            for y in 0..TEXTURE_SIZE {
+                assert_eq!(pixel(&img, x, y), pixel(&img, x, y - y % 4), "({x}, {y})");
+                if y % 4 == 0 && y > 0 && pixel(&img, x, y) != pixel(&img, x, y - 1) {
+                    changes += 1;
+                }
+            }
+        }
+        assert!(changes > 0);
+    }
+
+    /// 年轮以贴图正中为圆心：正中间 4 个像素是年轮的颜色，年轮左右、上下对称。
+    #[test]
+    fn wood_top_rings_are_centered() {
+        let img = generate(TextureLayer::WoodTop);
+        let is_ring = |p: [u8; 4]| RINGS.contains(&[p[0], p[1], p[2]]);
+        for (x, y) in [(7, 7), (7, 8), (8, 7), (8, 8)] {
+            assert!(is_ring(pixel(&img, x, y)), "({x}, {y})");
+        }
+        for y in 0..TEXTURE_SIZE {
+            for x in 0..TEXTURE_SIZE {
+                let p = pixel(&img, x, y);
+                if is_ring(p) {
+                    assert_eq!(p, pixel(&img, 15 - x, y), "({x}, {y})");
+                    assert_eq!(p, pixel(&img, x, 15 - y), "({x}, {y})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn sand_is_yellow() {
         let img = generate(TextureLayer::Sand);
@@ -280,7 +373,6 @@ mod tests {
     #[test]
     fn wood_top_is_lighter_in_the_middle_than_at_the_edge() {
         let img = generate(TextureLayer::WoodTop);
-        let brightness = |p: [u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
         assert!(brightness(pixel(&img, 7, 7)) > brightness(pixel(&img, 0, 0)));
     }
 

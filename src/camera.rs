@@ -64,10 +64,15 @@ impl Camera {
         self.pitch = (self.pitch - dy * MOUSE_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
-    /// 视线方向（单位向量）。
+    /// 相机（眼睛）的位置。
+    pub fn position(&self) -> Vec3 {
+        self.position
+    }
+
+    /// 视线方向（单位向量）。射线拾取也沿这个方向。
     ///
     /// 先在水平面上按 yaw 转（yaw = 0 时是 (0, 0, -1)），再按 pitch 抬高或压低。
-    fn forward(&self) -> Vec3 {
+    pub fn forward(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         Vec3::new(sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)

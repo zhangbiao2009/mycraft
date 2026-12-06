@@ -321,4 +321,49 @@ mod tests {
             }
         }
     }
+
+    /// 存档（M8）只记"种子 + 改过的方块"，没改过的方块下次启动时用同一个种子重新生成。
+    /// 所以同一个种子的地面高度、每一列长不长树（树干多高）不能随着代码修改悄悄变掉：
+    /// 这里把一些结果钉死，改了算法这个测试就会失败，那时要想清楚旧存档怎么办。
+    /// 钉的是每一列的判定 `tree_height`；离区块边太近的列最后不种树（比如 (30, -31)），
+    /// 所以这 80 个不完全等于实际长出来的树。
+    #[test]
+    fn the_terrain_and_trees_for_a_seed_never_change() {
+        for (x, z, height) in [
+            (0, 0, 64),
+            (100, -37, 56),
+            (-250, 999, 71),
+            (12345, -6789, 57),
+            (-4321, -8765, 60),
+        ] {
+            assert_eq!(surface_height(SEED, x, z), height, "({x}, {z})");
+        }
+        let trees: Vec<(i32, i32, i32)> = (-32..32)
+            .flat_map(|z| (-32..32).map(move |x| (x, z)))
+            .filter_map(|(x, z)| tree_height(SEED, x, z).map(|h| (x, z, h)))
+            .collect();
+        assert_eq!(trees.len(), 80);
+        assert_eq!(
+            trees[..8],
+            [
+                (-3, -31, 6),
+                (30, -31, 5),
+                (-28, -30, 5),
+                (9, -30, 4),
+                (12, -30, 6),
+                (4, -29, 5),
+                (6, -29, 5),
+                (15, -28, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_trunks_are_4_5_or_6_blocks_tall_and_all_three_occur() {
+        let heights: std::collections::HashSet<i32> = (-100..100)
+            .flat_map(|z| (-100..100).map(move |x| (x, z)))
+            .filter_map(|(x, z)| tree_height(SEED, x, z))
+            .collect();
+        assert_eq!(heights, std::collections::HashSet::from([4, 5, 6]));
+    }
 }

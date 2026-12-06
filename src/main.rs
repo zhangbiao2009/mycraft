@@ -7,6 +7,8 @@ mod camera;
 mod debug;
 mod hash;
 mod input;
+mod player;
+mod raycast;
 mod renderer;
 mod world;
 

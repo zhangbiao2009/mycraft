@@ -3,6 +3,10 @@
 //! 这里只放状态和计算，不碰 wgpu / winit：按键怎么改开关在 `app.rs` 里，
 //! 开关怎么影响画面在 `renderer` 里。
 
+use glam::Vec3;
+
+use crate::world::block::Block;
+
 /// 调试开关的当前状态。F1 / F2 / F4 分别切换其中一项。
 #[derive(Clone, Copy, Debug)]
 pub struct DebugSettings {
@@ -72,12 +76,21 @@ impl FrameStats {
     }
 }
 
-/// 标题栏里的统计文字，例如 `64 FPS | 15.6 ms | 8704 triangles | VSync on`。
-pub fn stats_text(report: &FrameReport, triangles: u32, vsync: bool) -> String {
+/// 标题栏里的统计文字，例如
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | Planks | 8704 triangles | VSync on`。
+///
+/// `position` 是玩家（相机）的位置，`selected` 是数字键选中、右键要放的方块。
+pub fn stats_text(
+    report: &FrameReport,
+    position: Vec3,
+    selected: Block,
+    triangles: u32,
+    vsync: bool,
+) -> String {
     let vsync = if vsync { "on" } else { "off" };
     format!(
-        "{:.0} FPS | {:.1} ms | {triangles} triangles | VSync {vsync}",
-        report.fps, report.frame_ms
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {selected:?} | {triangles} triangles | VSync {vsync}",
+        report.fps, report.frame_ms, position.x, position.y, position.z
     )
 }
 
@@ -146,18 +159,24 @@ mod tests {
     }
 
     #[test]
-    fn stats_text_shows_fps_frame_time_triangles_and_vsync() {
+    fn stats_text_shows_fps_frame_time_position_block_triangles_and_vsync() {
         let report = FrameReport {
             fps: 64.0,
             frame_ms: 15.625,
         };
         assert_eq!(
-            stats_text(&report, 8704, true),
-            "64 FPS | 15.6 ms | 8704 triangles | VSync on"
+            stats_text(
+                &report,
+                Vec3::new(0.5, 66.62, -3.27),
+                Block::Planks,
+                8704,
+                true
+            ),
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | Planks | 8704 triangles | VSync on"
         );
         assert_eq!(
-            stats_text(&report, 0, false),
-            "64 FPS | 15.6 ms | 0 triangles | VSync off"
+            stats_text(&report, Vec3::ZERO, Block::Grass, 0, false),
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | Grass | 0 triangles | VSync off"
         );
     }
 }

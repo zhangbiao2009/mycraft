@@ -156,4 +156,24 @@ mod tests {
             assert!((-1.0..=1.0).contains(&v), "{v} at ({x}, {z})");
         }
     }
+
+    /// 见 terrain.rs 的 `the_terrain_and_trees_for_a_seed_never_change`：
+    /// 存档靠同一个种子重新生成没改过的方块，噪声的结果不能悄悄变掉。
+    #[test]
+    fn noise_values_for_a_seed_never_change() {
+        for ((x, z), expected_perlin, expected_fbm) in [
+            ((0.3, 0.7), -0.341_647_4, -0.187_768_6),
+            ((-12.25, 3.5), 0.737_060_55, 0.259_765_63),
+            ((101.9, -47.1), -0.000_848_591_3, -0.040_734_164),
+        ] {
+            assert!(
+                (perlin(SEED, x, z) - expected_perlin).abs() < 1e-6,
+                "perlin ({x}, {z})"
+            );
+            assert!(
+                (fbm(SEED, x, z, 4) - expected_fbm).abs() < 1e-6,
+                "fbm ({x}, {z})"
+            );
+        }
+    }
 }

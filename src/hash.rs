@@ -36,4 +36,13 @@ mod tests {
         assert_ne!(hash(1, 2, 4), base);
         assert_ne!(hash(1, -2, 3), base);
     }
+
+    /// 存档（M8）只记"种子 + 改过的方块"，没改过的方块靠重新生成。hash 的结果一变，
+    /// 旧存档里所有没改过的地方（地形、树、贴图）都会变样，所以把几个结果钉死。
+    #[test]
+    fn hash_values_never_change() {
+        assert_eq!(hash(2026, 1, -1), 3_306_250_149);
+        assert_eq!(hash(7, -123_456, 98_765), 1_305_699_211);
+        assert_eq!(hash(u32::MAX, i32::MIN, i32::MAX), 1_802_543_397);
+    }
 }

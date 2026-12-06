@@ -292,14 +292,36 @@ mod tests {
 
     #[test]
     fn vertices_are_in_world_coordinates() {
-        let center = chunk_with(&[(IVec3::ZERO, Block::Stone)]);
+        // 区块 (1, -2) 的原点是 (16, 0, -32)，区块内坐标 (3, 5, 7) 的方块在世界里是 (19, 5, -25)。
+        let center = chunk_with(&[(IVec3::new(3, 5, 7), Block::Stone)]);
         let (vertices, _) = mesh_isolated(IVec2::new(1, -2), &center);
         for v in &vertices {
             let [x, y, z] = v.position;
-            assert!((16.0..=17.0).contains(&x), "{:?}", v.position);
-            assert!((0.0..=1.0).contains(&y), "{:?}", v.position);
-            assert!((-32.0..=-31.0).contains(&z), "{:?}", v.position);
+            assert!((19.0..=20.0).contains(&x), "{:?}", v.position);
+            assert!((5.0..=6.0).contains(&y), "{:?}", v.position);
+            assert!((-25.0..=-24.0).contains(&z), "{:?}", v.position);
         }
+    }
+
+    /// 两块叠在一起：夹在中间的两个面都不画，下面那块的底面、上面那块的顶面要画。
+    /// 只数面数看不出剔掉的是哪一面（剔错了总数也可能一样），要看面在哪个高度。
+    #[test]
+    fn stacked_blocks_hide_the_faces_between_them() {
+        let chunk = chunk_with(&[
+            (IVec3::new(5, 10, 5), Block::Stone),
+            (IVec3::new(5, 11, 5), Block::Stone),
+        ]);
+        let (vertices, _) = mesh_isolated(IVec2::ZERO, &chunk);
+        // 每个面 4 个顶点；水平的面 4 个顶点的 y 都一样。
+        let horizontal_faces_at = |y: f32| {
+            vertices
+                .chunks(4)
+                .filter(|face| face.iter().all(|v| v.position[1] == y))
+                .count()
+        };
+        assert_eq!(horizontal_faces_at(10.0), 1);
+        assert_eq!(horizontal_faces_at(11.0), 0);
+        assert_eq!(horizontal_faces_at(12.0), 1);
     }
 
     #[test]

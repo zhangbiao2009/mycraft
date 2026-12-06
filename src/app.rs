@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{IVec2, Vec3};
+use glam::{IVec2, IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -18,8 +18,10 @@ use winit::window::{Window, WindowId};
 use crate::camera::Camera;
 use crate::debug::{self, DebugSettings, FrameStats};
 use crate::input::{self, MoveKeys};
+use crate::player;
 use crate::renderer::Renderer;
-use crate::world::{RENDER_DISTANCE, World, chunks_in_radius, mesher, terrain};
+use crate::world::block::Block;
+use crate::world::{RENDER_DISTANCE, World, terrain};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
@@ -27,18 +29,30 @@ const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
 /// 世界种子：同一个种子永远生成同一个世界。
 const WORLD_SEED: u32 = 2026;
-/// 相机起点比地面高多少格。
-const START_HEIGHT_ABOVE_GROUND: f32 = 12.0;
-/// 相机的起始朝向：看向 -Z、略微低头，能看到前方的山丘。
+/// 相机的起始朝向：看向 -Z、略微低头，能看到前方几格的地面。
 const START_YAW: f32 = 0.0;
 const START_PITCH: f32 = -20f32.to_radians();
 /// 一帧最多按多少秒来算移动，单位：秒。
 const MAX_FRAME_DT: f32 = 0.1;
+/// 数字键 1–7，依次对应 `Block::HOTBAR` 里的方块。长度写成 `HOTBAR.len()`，两边对不上时编译不过。
+const HOTBAR_KEYS: [KeyCode; Block::HOTBAR.len()] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+];
 
 /// 渲染器里持有窗口，所以 App 不用另外保存窗口。
 pub struct App {
     renderer: Option<Renderer>,
+    /// 方块数据。挖、放方块时改它，再按它重建网格。
+    world: World,
     camera: Camera,
+    /// 右键要放的方块，数字键 1–7 切换。
+    selected: Block,
     keys: MoveKeys,
     cursor_grabbed: bool,
     /// 调试开关（F1 / F2 / F4）的当前状态。
@@ -50,10 +64,21 @@ pub struct App {
 }
 
 impl App {
+    /// 生成以原点为中心的世界。方块数据比网格多一圈（见 `World::generate`），
+    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成。
     pub fn new() -> App {
+        let start = Instant::now();
+        let world = World::generate(WORLD_SEED, IVec2::ZERO, RENDER_DISTANCE);
+        log::info!(
+            "World: generated {} chunks in {} ms",
+            world.chunk_count(),
+            start.elapsed().as_millis()
+        );
         App {
             renderer: None,
+            world,
             camera: Camera::new(start_position(), START_YAW, START_PITCH),
+            selected: Block::HOTBAR[0],
             keys: MoveKeys::default(),
             cursor_grabbed: false,
             debug: DebugSettings::default(),
@@ -79,7 +104,7 @@ impl ApplicationHandler for App {
                 .expect("Failed to create window"),
         );
         let mut renderer = Renderer::new(window, event_loop.owned_display_handle());
-        load_world(&mut renderer);
+        upload_meshes(&self.world, &mut renderer);
 
         // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
         renderer.window().request_redraw();
@@ -101,14 +126,34 @@ impl ApplicationHandler for App {
             }
             // 窗口重新可见了（之前被挡住或最小化）：重新开始连续渲染。
             WindowEvent::Occluded(false) => renderer.window().request_redraw(),
-            // 没锁定时，左键点击窗口就锁定鼠标。已经锁定时左键留给 M4 挖方块，
-            // 用来锁定的这一次点击不算挖。
+            // 没锁定时，左键点击窗口只是锁定鼠标，这一次点击不算挖；右键什么也不做。
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } if !self.cursor_grabbed => {
                 input::grab_cursor(renderer.window(), &mut self.cursor_grabbed);
+            }
+            // 锁定以后，左键挖掉准星对着的方块，右键在它被瞄准的那个面外面放一个方块。
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } if self.cursor_grabbed => {
+                let eye = self.camera.position();
+                let Some(hit) = player::target(&self.world, eye, self.camera.forward()) else {
+                    return;
+                };
+                match button {
+                    MouseButton::Left => {
+                        edit_block(&mut self.world, renderer, hit.block, Block::Air);
+                    }
+                    MouseButton::Right => match player::place_target(&self.world, hit, eye) {
+                        Ok(pos) => edit_block(&mut self.world, renderer, pos, self.selected),
+                        Err(reason) => log::info!("Cannot place {:?}: {reason:?}", self.selected),
+                    },
+                    _ => {}
+                }
             }
             // 按住一个键时系统会不停地发"自动重复"事件。移动只关心按下和松开，
             // 调试开关按一次只切换一次，所以都忽略重复事件。
@@ -133,7 +178,12 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
-                    _ => {}
+                    _ => {
+                        if let Some(slot) = HOTBAR_KEYS.iter().position(|&key| key == code) {
+                            self.selected = Block::HOTBAR[slot];
+                            log::info!("Selected {:?}", self.selected);
+                        }
+                    }
                 }
             }
             // 窗口失去焦点（Alt+Tab 切走等）：释放鼠标，并清空按键状态。
@@ -148,8 +198,13 @@ impl ApplicationHandler for App {
                 let frame_time = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
                 if let Some(report) = self.frame_stats.record(frame_time) {
-                    let stats =
-                        debug::stats_text(&report, renderer.triangle_count(), self.debug.vsync);
+                    let stats = debug::stats_text(
+                        &report,
+                        self.camera.position(),
+                        self.selected,
+                        renderer.triangle_count(),
+                        self.debug.vsync,
+                    );
                     renderer
                         .window()
                         .set_title(&format!("{WINDOW_TITLE} | {stats}"));
@@ -160,6 +215,10 @@ impl ApplicationHandler for App {
                 // 所以移动用的 dt 设个上限，免得相机一下子瞬移出去。
                 let dt = frame_time.min(MAX_FRAME_DT);
                 self.camera.fly(self.keys.move_input(), dt);
+                // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
+                let hit =
+                    player::target(&self.world, self.camera.position(), self.camera.forward());
+                renderer.set_selection(hit.map(|hit| hit.block));
 
                 // 画完一帧马上请求下一帧，这就是"连续渲染"。开着 VSync 时帧率被限制在屏幕刷新率。
                 // 窗口看不见时 render 返回 false，这时先停下，等 `Resized` 或 `Occluded(false)`
@@ -187,42 +246,58 @@ impl ApplicationHandler for App {
     }
 }
 
-/// 相机起点：原点那一列方块的正中间，地面以上 `START_HEIGHT_ABOVE_GROUND` 格。
+/// 相机起点：站在原点那一列方块的正中间、地面上。地面那一格的顶面是 `ground + 1`，脚踩在顶面上。
 fn start_position() -> Vec3 {
     let ground = terrain::surface_height(WORLD_SEED, 0, 0) as f32;
-    Vec3::new(0.5, ground + START_HEIGHT_ABOVE_GROUND, 0.5)
+    player::eye_above_feet(Vec3::new(0.5, ground + 1.0, 0.5))
 }
 
-/// 生成以原点为中心的世界，给要画的每个区块生成网格并上传到 GPU，日志里记下两步各花了多久。
-///
-/// 方块数据比网格多一圈（见 `World::generate`）。M3 生成完网格就不再需要方块数据，
-/// 函数结束时 `world` 被丢掉；M4 挖方块时要改方块，那时再把 `World` 存进 `App`。
-fn load_world(renderer: &mut Renderer) {
-    // 生成数据和生成网格必须用同一个中心和半径："数据比网格多一圈"是对同一个中心说的。
-    let (center, radius) = (IVec2::ZERO, RENDER_DISTANCE);
-    let start = Instant::now();
-    let world = World::generate(WORLD_SEED, center, radius);
-    log::info!(
-        "World: generated {} chunks in {} ms",
-        world.chunk_count(),
-        start.elapsed().as_millis()
-    );
-
+/// 给每个有网格的区块生成网格并上传到 GPU，日志里记下花了多久。
+fn upload_meshes(world: &World, renderer: &mut Renderer) {
     let start = Instant::now();
     let (mut chunks, mut vertices) = (0, 0);
-    for pos in chunks_in_radius(center, radius) {
-        let neighbors = world
-            .neighborhood(pos)
-            .expect("World::generate keeps one extra ring of chunks around the meshed area");
-        let (chunk_vertices, chunk_indices) = mesher::mesh_chunk(pos, neighbors);
-        renderer.set_chunk_mesh(pos, &chunk_vertices, &chunk_indices);
+    for pos in world.meshed_chunks() {
+        vertices += upload_mesh(world, renderer, pos);
         chunks += 1;
-        vertices += chunk_vertices.len();
     }
     log::info!(
         "Meshes: {chunks} chunks, {vertices} vertices, {} triangles in {} ms",
         renderer.triangle_count(),
         start.elapsed().as_millis()
+    );
+}
+
+/// 生成区块 `pos` 的网格并上传到 GPU，替换掉旧的。返回顶点数。
+fn upload_mesh(world: &World, renderer: &mut Renderer, pos: IVec2) -> usize {
+    let (vertices, indices) = world
+        .mesh(pos)
+        .expect("only chunks that have a mesh are uploaded");
+    renderer.set_chunk_mesh(pos, &vertices, &indices);
+    vertices.len()
+}
+
+/// 把 `pos` 那一格改成 `block`，然后在主线程上立即重建受影响区块的网格并上传，
+/// 日志里记下重建了几个区块、花了多久。
+///
+/// 写成自由函数而不是 `&mut self` 方法：`window_event` 里 `renderer` 已经可变借用了
+/// `self.renderer`，这时不能再借用整个 `self`，只能分别借用 `self.world` 等字段。
+fn edit_block(world: &mut World, renderer: &mut Renderer, pos: IVec3, block: Block) {
+    let start = Instant::now();
+    let Some((old, dirty)) = world.set_block(pos, block) else {
+        return;
+    };
+    for &chunk_pos in &dirty {
+        upload_mesh(world, renderer, chunk_pos);
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (verb, shown) = if block == Block::Air {
+        ("Dug", old)
+    } else {
+        ("Placed", block)
+    };
+    log::info!(
+        "{verb} {shown:?} at {pos}: remeshed {} chunks in {ms:.2} ms",
+        dirty.len()
     );
 }
 

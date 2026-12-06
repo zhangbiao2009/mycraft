@@ -14,13 +14,14 @@
 //!             Queue 用来把录制好的命令提交给显卡执行
 //! ```
 
+mod overlay;
 mod pipeline;
 mod texture;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::IVec2;
+use glam::{IVec2, IVec3};
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
@@ -71,6 +72,8 @@ pub struct Renderer {
     /// 代价是每个区块一次 draw call：每次 draw call，CPU 都要准备并提交一批命令。
     /// 289 个区块就是 289 次，对现在的显卡来说完全不是问题；到几千、几万次时才会成为瓶颈。
     meshes: HashMap<IVec2, Mesh>,
+    /// 准星和选中框，画在方块上面。
+    overlay: overlay::Overlay,
 }
 
 /// 已经上传到 GPU 的一份网格。
@@ -162,6 +165,7 @@ impl Renderer {
             texture::create_depth_view(&device, config.width.max(1), config.height.max(1));
         let bind_group_layout = pipeline::create_bind_group_layout(&device);
         let pipelines = pipeline::VoxelPipelines::new(&device, config.format, &bind_group_layout);
+        let overlay = overlay::Overlay::new(&device, config.format, &bind_group_layout);
 
         // uniform buffer：CPU 每帧把相机矩阵写进来，shader 从这里读。一个 4×4 的 f32 矩阵是 64 字节。
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -205,7 +209,13 @@ impl Renderer {
             bind_group,
             camera_buffer,
             meshes: HashMap::new(),
+            overlay,
         }
+    }
+
+    /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
+    pub fn set_selection(&mut self, block: Option<IVec3>) {
+        self.overlay.set_selection(&self.queue, block);
     }
 
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
@@ -294,6 +304,14 @@ impl Renderer {
             // 深度缓冲必须和画布一样大，尺寸不一致时 wgpu 会直接报错。所以和 surface 一起重建。
             self.depth_view =
                 texture::create_depth_view(&self.device, self.config.width, self.config.height);
+            // 准星按像素定大小，窗口尺寸或缩放比例（拖到另一块屏幕上）变了都要重新算。
+            // 缩放比例变化时 winit 也会发 Resized，所以会走到这里。
+            self.overlay.resize(
+                &self.queue,
+                self.config.width,
+                self.config.height,
+                self.window.scale_factor() as f32,
+            );
             self.surface_needs_configure = false;
         }
 
@@ -391,6 +409,9 @@ impl Renderer {
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
+            // 准星和选中框最后画：选中框要和已经画好的方块比深度，准星要盖在所有东西上面。
+            // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
+            self.overlay.draw(&mut pass);
         }
         self.queue.submit([encoder.finish()]);
 

@@ -19,9 +19,21 @@ pub enum Block {
     Sand,
     Wood,
     Leaves,
+    Planks,
 }
 
 impl Block {
+    /// 快捷栏：数字键 1–7 依次选这些方块。就是除了空气以外的所有方块，按编号排列。
+    pub const HOTBAR: [Block; 7] = [
+        Block::Grass,
+        Block::Dirt,
+        Block::Stone,
+        Block::Sand,
+        Block::Wood,
+        Block::Leaves,
+        Block::Planks,
+    ];
+
     /// 透明的方块挡不住视线，所以紧挨着它的面要画出来（见 `mesher.rs` 的面剔除）。
     ///
     /// 树叶虽然是实心方块，但贴图上有镂空，透过它能看到后面的东西，所以也算透明：
@@ -47,6 +59,7 @@ impl Block {
                 _ => TextureLayer::WoodSide,
             },
             Block::Leaves => TextureLayer::Leaves,
+            Block::Planks => TextureLayer::Planks,
             Block::Air => unreachable!("air has no faces"),
         }
     }
@@ -101,11 +114,13 @@ pub enum TextureLayer {
     WoodTop = 6,
     /// 树叶，有镂空（alpha 为 0 的像素）。
     Leaves = 7,
+    /// 木板，横向的木纹。
+    Planks = 8,
 }
 
 impl TextureLayer {
     /// 所有贴图层，按层号排列。
-    pub const ALL: [TextureLayer; 8] = [
+    pub const ALL: [TextureLayer; 9] = [
         TextureLayer::GrassTop,
         TextureLayer::GrassSide,
         TextureLayer::Dirt,
@@ -114,6 +129,7 @@ impl TextureLayer {
         TextureLayer::WoodSide,
         TextureLayer::WoodTop,
         TextureLayer::Leaves,
+        TextureLayer::Planks,
     ];
 }
 
@@ -131,6 +147,7 @@ mod tests {
             Block::Stone,
             Block::Sand,
             Block::Wood,
+            Block::Planks,
         ] {
             assert!(!block.is_transparent(), "{block:?}");
         }
@@ -159,6 +176,7 @@ mod tests {
             (Block::Stone, TextureLayer::Stone),
             (Block::Sand, TextureLayer::Sand),
             (Block::Leaves, TextureLayer::Leaves),
+            (Block::Planks, TextureLayer::Planks),
         ];
         for (block, layer) in blocks {
             for face in Face::ALL {
@@ -190,9 +208,15 @@ mod tests {
             Block::Sand,
             Block::Wood,
             Block::Leaves,
+            Block::Planks,
         ]
         .map(|b| b as u8);
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn the_hotbar_holds_every_block_except_air_in_id_order() {
+        assert_eq!(Block::HOTBAR.map(|b| b as u8), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
