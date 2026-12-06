@@ -19,15 +19,17 @@ use crate::camera::Camera;
 use crate::debug::{self, DebugSettings, FrameStats};
 use crate::input::{self, MoveKeys};
 use crate::renderer::Renderer;
-use crate::world::{mesher, terrain};
+use crate::world::{RENDER_DISTANCE, World, chunks_in_radius, mesher, terrain};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
-/// 相机的起始位置和朝向：在区块的中线上，比地面（y = 64）高 8 格，站在 +Z 一侧区块边缘外 14 格，
-/// 看向 -Z 并略微低头，能同时看到平地的顶面和朝向相机的侧面。
-const START_POSITION: Vec3 = Vec3::new(8.0, 72.0, 30.0);
+/// 世界种子：同一个种子永远生成同一个世界。
+const WORLD_SEED: u32 = 2026;
+/// 相机起点比地面高多少格。
+const START_HEIGHT_ABOVE_GROUND: f32 = 12.0;
+/// 相机的起始朝向：看向 -Z、略微低头，能看到前方的山丘。
 const START_YAW: f32 = 0.0;
 const START_PITCH: f32 = -20f32.to_radians();
 /// 一帧最多按多少秒来算移动，单位：秒。
@@ -51,7 +53,7 @@ impl App {
     pub fn new() -> App {
         App {
             renderer: None,
-            camera: Camera::new(START_POSITION, START_YAW, START_PITCH),
+            camera: Camera::new(start_position(), START_YAW, START_PITCH),
             keys: MoveKeys::default(),
             cursor_grabbed: false,
             debug: DebugSettings::default(),
@@ -77,15 +79,7 @@ impl ApplicationHandler for App {
                 .expect("Failed to create window"),
         );
         let mut renderer = Renderer::new(window, event_loop.owned_display_handle());
-        // M2 场景里唯一的区块：放在区块坐标 (0, 0) 的一块平地。四周没有别的区块，
-        // 所以平地的四个侧面也会生成面，从侧面能看到草、土、石头的分层。
-        let (vertices, indices) = mesher::mesh_isolated(IVec2::ZERO, &terrain::flat_chunk());
-        renderer.set_mesh(&vertices, &indices);
-        log::info!(
-            "Chunk mesh: {} vertices, {} triangles",
-            vertices.len(),
-            renderer.triangle_count()
-        );
+        load_world(&mut renderer);
 
         // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
         renderer.window().request_redraw();
@@ -191,6 +185,45 @@ impl ApplicationHandler for App {
             self.camera.rotate(dx as f32, dy as f32);
         }
     }
+}
+
+/// 相机起点：原点那一列方块的正中间，地面以上 `START_HEIGHT_ABOVE_GROUND` 格。
+fn start_position() -> Vec3 {
+    let ground = terrain::surface_height(WORLD_SEED, 0, 0) as f32;
+    Vec3::new(0.5, ground + START_HEIGHT_ABOVE_GROUND, 0.5)
+}
+
+/// 生成以原点为中心的世界，给要画的每个区块生成网格并上传到 GPU，日志里记下两步各花了多久。
+///
+/// 方块数据比网格多一圈（见 `World::generate`）。M3 生成完网格就不再需要方块数据，
+/// 函数结束时 `world` 被丢掉；M4 挖方块时要改方块，那时再把 `World` 存进 `App`。
+fn load_world(renderer: &mut Renderer) {
+    // 生成数据和生成网格必须用同一个中心和半径："数据比网格多一圈"是对同一个中心说的。
+    let (center, radius) = (IVec2::ZERO, RENDER_DISTANCE);
+    let start = Instant::now();
+    let world = World::generate(WORLD_SEED, center, radius);
+    log::info!(
+        "World: generated {} chunks in {} ms",
+        world.chunk_count(),
+        start.elapsed().as_millis()
+    );
+
+    let start = Instant::now();
+    let (mut chunks, mut vertices) = (0, 0);
+    for pos in chunks_in_radius(center, radius) {
+        let neighbors = world
+            .neighborhood(pos)
+            .expect("World::generate keeps one extra ring of chunks around the meshed area");
+        let (chunk_vertices, chunk_indices) = mesher::mesh_chunk(pos, neighbors);
+        renderer.set_chunk_mesh(pos, &chunk_vertices, &chunk_indices);
+        chunks += 1;
+        vertices += chunk_vertices.len();
+    }
+    log::info!(
+        "Meshes: {chunks} chunks, {vertices} vertices, {} triangles in {} ms",
+        renderer.triangle_count(),
+        start.elapsed().as_millis()
+    );
 }
 
 /// 切换一个调试开关，并在日志里打出新状态。

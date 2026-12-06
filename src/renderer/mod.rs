@@ -17,8 +17,10 @@
 mod pipeline;
 mod texture;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use glam::IVec2;
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
@@ -62,7 +64,13 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     /// 存放相机矩阵的 uniform buffer，每帧更新一次。
     camera_buffer: wgpu::Buffer,
-    mesh: Option<Mesh>,
+    /// 每个区块一份网格，按区块坐标存放。
+    ///
+    /// 为什么每个区块单独一份缓冲，而不是把整个世界拼成一个大网格：M4 挖掉一个方块时，
+    /// 只需要重建那一个区块的网格；M6 卸载远处的区块时，直接扔掉它的缓冲就行。
+    /// 代价是每个区块一次 draw call：每次 draw call，CPU 都要准备并提交一批命令。
+    /// 289 个区块就是 289 次，对现在的显卡来说完全不是问题；到几千、几万次时才会成为瓶颈。
+    meshes: HashMap<IVec2, Mesh>,
 }
 
 /// 已经上传到 GPU 的一份网格。
@@ -196,12 +204,19 @@ impl Renderer {
             pipelines,
             bind_group,
             camera_buffer,
-            mesh: None,
+            meshes: HashMap::new(),
         }
     }
 
-    /// 把网格上传到 GPU，替换掉之前的网格。
-    pub fn set_mesh(&mut self, vertices: &[Vertex], indices: &[u32]) {
+    /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
+    ///
+    /// 网格是空的（整个区块没有一个看得见的面，比如全是空气）时，只删掉旧网格：
+    /// 没有东西可画，也就不用建缓冲、不用多一次 draw call。
+    pub fn set_chunk_mesh(&mut self, chunk_pos: IVec2, vertices: &[Vertex], indices: &[u32]) {
+        if indices.is_empty() {
+            self.meshes.remove(&chunk_pos);
+            return;
+        }
         let vertex_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -216,11 +231,12 @@ impl Renderer {
                 contents: bytemuck::cast_slice(indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
-        self.mesh = Some(Mesh {
+        let mesh = Mesh {
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
-        });
+        };
+        self.meshes.insert(chunk_pos, mesh);
     }
 
     pub fn window(&self) -> &Window {
@@ -232,9 +248,9 @@ impl Renderer {
         self.pipelines.supports_wireframe()
     }
 
-    /// 当前网格有多少个三角形（每 3 个索引是一个三角形），没有网格时为 0。
+    /// 所有区块的网格加起来有多少个三角形（每 3 个索引是一个三角形）。
     pub fn triangle_count(&self) -> u32 {
-        self.mesh.as_ref().map_or(0, |mesh| mesh.index_count / 3)
+        self.meshes.values().map(|mesh| mesh.index_count / 3).sum()
     }
 
     /// 窗口大小变了：只记下新尺寸，真正的 configure 推迟到下一帧开始时再做。
@@ -363,12 +379,14 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            if let Some(mesh) = &self.mesh {
-                pass.set_pipeline(
-                    self.pipelines
-                        .get(settings.wireframe, settings.cull_back_faces),
-                );
-                pass.set_bind_group(0, &self.bind_group, &[]);
+            // 管线和 bind group（相机、贴图）所有区块都一样，只设一次；
+            // 然后每个区块换上自己的顶点、索引缓冲，各画一次。
+            pass.set_pipeline(
+                self.pipelines
+                    .get(settings.wireframe, settings.cull_back_faces),
+            );
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for mesh in self.meshes.values() {
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);

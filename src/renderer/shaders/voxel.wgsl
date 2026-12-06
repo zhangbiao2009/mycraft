@@ -40,5 +40,21 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // 贴图是 sRGB 格式，采样得到的已经是线性值，乘亮度也就在线性空间里进行。
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
+    // alpha 裁剪：树叶贴图上 alpha 为 0 的像素（镂空）直接丢掉，这个像素什么也不画。
+    //
+    // 它和"半透明混合"（玻璃、水那种按 alpha 和后面的颜色混在一起）不一样：
+    // 一个像素要么画、要么不画，没有中间状态。好处是不用把透明的面按远近排序：
+    // 被丢掉的像素不写深度，后面的东西照常通过深度测试画上来；没丢掉的像素就是普通的不透明像素。
+    // 混合就不行：必须先画远的、再画近的，否则后面的东西会被前面写下的深度挡掉。
+    //
+    // 远处树叶的镂空会消失：mipmap 把 2×2 个像素平均成 1 个，树叶只有大约 1/4 的像素是洞，
+    // 4 个里要有 3、4 个是洞，平均出来的 alpha 才小于 0.5。所以第 1 级 mip 只剩很少的洞，
+    // 第 2 级起一个洞都没有，远处的树冠看起来是实心的（spec 说的"透明部分会变稀"）。
+    //
+    // 先采样再 discard：textureSample 要用相邻像素之间 uv 的变化来选 mip 级别，
+    // 必须在所有像素都会走到的地方调用，不能放在 if 后面。
+    if color.a < 0.5 {
+        discard;
+    }
     return vec4<f32>(color.rgb * in.shade, color.a);
 }

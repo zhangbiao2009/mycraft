@@ -16,12 +16,18 @@ pub enum Block {
     Grass,
     Dirt,
     Stone,
+    Sand,
+    Wood,
+    Leaves,
 }
 
 impl Block {
     /// 透明的方块挡不住视线，所以紧挨着它的面要画出来（见 `mesher.rs` 的面剔除）。
+    ///
+    /// 树叶虽然是实心方块，但贴图上有镂空，透过它能看到后面的东西，所以也算透明：
+    /// 挨着树叶的面不能剔除，否则透过树叶的洞会看到"空心"的方块。
     pub fn is_transparent(self) -> bool {
-        self == Block::Air
+        matches!(self, Block::Air | Block::Leaves)
     }
 
     /// 这个方块的 `face` 面用纹理数组里的哪一层贴图。
@@ -34,6 +40,13 @@ impl Block {
             },
             Block::Dirt => TextureLayer::Dirt,
             Block::Stone => TextureLayer::Stone,
+            Block::Sand => TextureLayer::Sand,
+            // 木头：上下两面是年轮，四周是树皮。
+            Block::Wood => match face {
+                Face::PosY | Face::NegY => TextureLayer::WoodTop,
+                _ => TextureLayer::WoodSide,
+            },
+            Block::Leaves => TextureLayer::Leaves,
             Block::Air => unreachable!("air has no faces"),
         }
     }
@@ -81,15 +94,26 @@ pub enum TextureLayer {
     GrassSide = 1,
     Dirt = 2,
     Stone = 3,
+    Sand = 4,
+    /// 树皮，木头的四个侧面。
+    WoodSide = 5,
+    /// 年轮，木头的上下两面。
+    WoodTop = 6,
+    /// 树叶，有镂空（alpha 为 0 的像素）。
+    Leaves = 7,
 }
 
 impl TextureLayer {
     /// 所有贴图层，按层号排列。
-    pub const ALL: [TextureLayer; 4] = [
+    pub const ALL: [TextureLayer; 8] = [
         TextureLayer::GrassTop,
         TextureLayer::GrassSide,
         TextureLayer::Dirt,
         TextureLayer::Stone,
+        TextureLayer::Sand,
+        TextureLayer::WoodSide,
+        TextureLayer::WoodTop,
+        TextureLayer::Leaves,
     ];
 }
 
@@ -98,9 +122,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_air_is_transparent() {
+    fn only_air_and_leaves_are_transparent() {
         assert!(Block::Air.is_transparent());
-        for block in [Block::Grass, Block::Dirt, Block::Stone] {
+        assert!(Block::Leaves.is_transparent());
+        for block in [
+            Block::Grass,
+            Block::Dirt,
+            Block::Stone,
+            Block::Sand,
+            Block::Wood,
+        ] {
             assert!(!block.is_transparent(), "{block:?}");
         }
     }
@@ -122,19 +153,46 @@ mod tests {
     }
 
     #[test]
-    fn dirt_and_stone_look_the_same_on_every_face() {
-        for face in Face::ALL {
+    fn single_texture_blocks_look_the_same_on_every_face() {
+        let blocks = [
+            (Block::Dirt, TextureLayer::Dirt),
+            (Block::Stone, TextureLayer::Stone),
+            (Block::Sand, TextureLayer::Sand),
+            (Block::Leaves, TextureLayer::Leaves),
+        ];
+        for (block, layer) in blocks {
+            for face in Face::ALL {
+                assert_eq!(block.face_texture(face), layer, "{block:?} {face:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wood_has_rings_on_top_and_bottom_and_bark_around() {
+        assert_eq!(Block::Wood.face_texture(Face::PosY), TextureLayer::WoodTop);
+        assert_eq!(Block::Wood.face_texture(Face::NegY), TextureLayer::WoodTop);
+        for face in [Face::PosX, Face::NegX, Face::PosZ, Face::NegZ] {
             assert_eq!(
-                Block::Dirt.face_texture(face),
-                TextureLayer::Dirt,
-                "{face:?}"
-            );
-            assert_eq!(
-                Block::Stone.face_texture(face),
-                TextureLayer::Stone,
+                Block::Wood.face_texture(face),
+                TextureLayer::WoodSide,
                 "{face:?}"
             );
         }
+    }
+
+    #[test]
+    fn block_ids_follow_the_spec_order() {
+        let ids = [
+            Block::Air,
+            Block::Grass,
+            Block::Dirt,
+            Block::Stone,
+            Block::Sand,
+            Block::Wood,
+            Block::Leaves,
+        ]
+        .map(|b| b as u8);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

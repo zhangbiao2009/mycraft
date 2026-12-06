@@ -2,7 +2,9 @@
 //!
 //! 每张贴图 16×16 像素。做法很简单：每个像素用 hash 从一个小调色板里随机挑一种颜色，
 //! 就得到了像素风的"噪点"质感。同样的输入永远得到同样的贴图。
+//! 只有树叶有透明像素（镂空），其它贴图每个像素的 alpha 都是 255。
 
+use crate::hash::hash;
 use crate::world::block::TextureLayer;
 
 /// 每张贴图的边长（像素）。
@@ -18,12 +20,29 @@ const STONE: [[u8; 3]; 4] = [
     [140, 140, 140],
     [104, 104, 104],
 ];
+const SAND: [[u8; 3]; 4] = [
+    [219, 207, 163],
+    [206, 192, 146],
+    [226, 216, 175],
+    [196, 182, 136],
+];
+const BARK: [[u8; 3]; 4] = [[102, 76, 46], [89, 66, 40], [115, 86, 52], [78, 58, 35]];
+/// 年轮的两种颜色，一圈浅一圈深。
+const RINGS: [[u8; 3]; 2] = [[176, 141, 87], [150, 116, 68]];
+const LEAVES: [[u8; 3]; 4] = [[58, 120, 40], [48, 104, 33], [70, 136, 48], [40, 92, 28]];
 
 // 每种图案用不同的种子，免得草、土、石头的噪点长得一模一样。
 const GRASS_SEED: u32 = 1;
 const DIRT_SEED: u32 = 2;
 const FRINGE_SEED: u32 = 3;
 const STONE_SEED: u32 = 4;
+const SAND_SEED: u32 = 5;
+const BARK_SEED: u32 = 6;
+const LEAVES_SEED: u32 = 7;
+const LEAVES_HOLE_SEED: u32 = 8;
+
+/// 年轮贴图上，离中心超过这个距离（像素）的地方是树皮。
+const RING_RADIUS: f32 = 6.5;
 
 /// 生成一张贴图：RGBA8、sRGB 编码，按行从上往下排列（第 0 行是贴图的顶边，对应 v = 0）。
 fn generate(layer: TextureLayer) -> Vec<u8> {
@@ -32,17 +51,37 @@ fn generate(layer: TextureLayer) -> Vec<u8> {
         for x in 0..TEXTURE_SIZE {
             let grass = pick(&GRASS, GRASS_SEED, x, y);
             let dirt = pick(&DIRT, DIRT_SEED, x, y);
+            // 树皮：纵向每 4 个像素共用一个颜色，看起来是一道道竖条纹。木头的侧面和年轮外圈都用它。
+            let bark = pick(&BARK, BARK_SEED, x, y / 4);
             let [r, g, b] = match layer {
                 TextureLayer::GrassTop => grass,
                 TextureLayer::Dirt => dirt,
                 // 草边：底子是土，顶上 3–4 个像素是草，每列的深度用 hash 错开，形成参差的边。
                 TextureLayer::GrassSide => {
-                    let fringe = 3 + hash(FRINGE_SEED, x, 0) % 2;
+                    let fringe = 3 + hash(FRINGE_SEED, x as i32, 0) % 2;
                     if y < fringe { grass } else { dirt }
                 }
                 TextureLayer::Stone => pick(&STONE, STONE_SEED, x, y),
+                TextureLayer::Sand => pick(&SAND, SAND_SEED, x, y),
+                TextureLayer::WoodSide => bark,
+                // 年轮：外面一圈是树皮，里面按到中心的距离一圈浅一圈深。
+                // 像素下标 0..16 的正中间是 7.5，所以中心取 (7.5, 7.5)，图案左右上下对称。
+                TextureLayer::WoodTop => {
+                    let dist = (x as f32 - 7.5).hypot(y as f32 - 7.5);
+                    if dist > RING_RADIUS {
+                        bark
+                    } else {
+                        RINGS[dist as usize % 2]
+                    }
+                }
+                TextureLayer::Leaves => pick(&LEAVES, LEAVES_SEED, x, y),
             };
-            img.extend_from_slice(&[r, g, b, 255]);
+            // 树叶：大约 1/4 的像素是洞（alpha = 0），shader 里会把它们 discard 掉。
+            // 洞的位置照样用上面挑好的绿色：生成 mipmap 时洞会和旁边的像素一起平均，
+            // 洞要是黑色，远处的树叶就会发黑。
+            let hole = layer == TextureLayer::Leaves
+                && hash(LEAVES_HOLE_SEED, x as i32, y as i32).is_multiple_of(4);
+            img.extend_from_slice(&[r, g, b, if hole { 0 } else { 255 }]);
         }
     }
     img
@@ -84,22 +123,7 @@ fn mip_chain(base: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
 
 /// 用 hash 从调色板里挑一种颜色。
 fn pick(palette: &[[u8; 3]], seed: u32, x: u32, y: u32) -> [u8; 3] {
-    palette[(hash(seed, x, y) % palette.len() as u32) as usize]
-}
-
-/// 把 (种子, x, y) 打散成一个看起来随机的整数。输入相同，输出永远相同。
-///
-/// 先把三个数各乘一个大奇数再异或，然后反复"右移异或、乘大奇数"，
-/// 让输入的每一位都影响到输出的每一位。
-fn hash(seed: u32, x: u32, y: u32) -> u32 {
-    let mut h =
-        seed.wrapping_mul(0x9E37_79B9) ^ x.wrapping_mul(0x85EB_CA6B) ^ y.wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    h
+    palette[(hash(seed, x as i32, y as i32) % palette.len() as u32) as usize]
 }
 
 // ───────────────────────── 下面是 GPU 部分 ─────────────────────────
@@ -213,12 +237,51 @@ mod tests {
     }
 
     #[test]
-    fn every_texture_is_16x16_rgba_and_opaque() {
+    fn every_texture_is_16x16_rgba_and_only_leaves_have_holes() {
         for layer in TextureLayer::ALL {
             let img = generate(layer);
             assert_eq!(img.len(), 16 * 16 * 4, "{layer:?}");
-            assert!(img.chunks(4).all(|p| p[3] == 255), "{layer:?}");
+            let opaque = img.chunks(4).all(|p| p[3] == 255);
+            assert_eq!(opaque, layer != TextureLayer::Leaves, "{layer:?}");
         }
+    }
+
+    #[test]
+    fn leaves_have_see_through_holes() {
+        let img = generate(TextureLayer::Leaves);
+        assert!(img.chunks(4).all(|p| p[3] == 0 || p[3] == 255));
+        let holes = img.chunks(4).filter(|p| p[3] == 0).count();
+        assert!(
+            (26..=102).contains(&holes),
+            "{holes} of 256 pixels are holes"
+        );
+        // 洞也保留绿色，生成 mipmap 时远处的树叶才不会发黑。
+        assert!(img.chunks(4).all(|p| p[1] > p[0] && p[1] > p[2]));
+    }
+
+    /// 树叶大约 1/4 的像素是洞。缩小一级时 2×2 取平均，4 个像素里要有 3、4 个是洞，
+    /// 平均出来的 alpha 才会小于 0.5（字节值小于 128）被 shader 丢掉。所以越小的 mip 洞越少，
+    /// 远处的树冠看起来是实心的。
+    #[test]
+    fn leaves_lose_their_holes_in_smaller_mips() {
+        let levels = mip_chain(generate(TextureLayer::Leaves), TEXTURE_SIZE);
+        let holes = |level: &[u8]| level.chunks(4).filter(|p| p[3] < 128).count();
+        // 第 1 级的洞占的比例（洞数 / 64）比第 0 级（洞数 / 256）小。
+        assert!(holes(&levels[1]) * 4 < holes(&levels[0]));
+        assert!(levels[2..].iter().all(|level| holes(level) == 0));
+    }
+
+    #[test]
+    fn sand_is_yellow() {
+        let img = generate(TextureLayer::Sand);
+        assert!(img.chunks(4).all(|p| p[0] > p[2] + 30 && p[1] > p[2] + 20));
+    }
+
+    #[test]
+    fn wood_top_is_lighter_in_the_middle_than_at_the_edge() {
+        let img = generate(TextureLayer::WoodTop);
+        let brightness = |p: [u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+        assert!(brightness(pixel(&img, 7, 7)) > brightness(pixel(&img, 0, 0)));
     }
 
     #[test]

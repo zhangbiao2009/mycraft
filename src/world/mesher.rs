@@ -35,7 +35,7 @@
 use glam::{IVec2, IVec3};
 
 use crate::world::block::{Block, Face};
-use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, Chunk, split_block_pos};
+use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, Chunk, chunk_origin, split_block_pos};
 
 /// 一个顶点的数据，内存布局和 shader 里的顶点输入一一对应。
 ///
@@ -119,14 +119,15 @@ fn push_face(
 /// ```
 pub fn mesh_chunk(chunk_pos: IVec2, chunks: [&Chunk; 9]) -> (Vec<Vertex>, Vec<u32>) {
     let center = chunks[neighbor_index(IVec2::ZERO)];
-    // 区块的最小角在世界里的位置：区块内坐标加上它，就是世界坐标。
-    let origin = IVec3::new(chunk_pos.x * CHUNK_SIZE, 0, chunk_pos.y * CHUNK_SIZE);
+    let origin = chunk_origin(chunk_pos);
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for y in 0..CHUNK_HEIGHT {
         for z in 0..CHUNK_SIZE {
             for x in 0..CHUNK_SIZE {
                 let local = IVec3::new(x, y, z);
                 let block = center.get(local);
+                // 只跳过空气。树叶虽然"透明"，但它自己也要画出来；
+                // 透明只决定"挨着它的面要不要画"（见 `is_face_visible`）。
                 if block == Block::Air {
                     continue;
                 }
@@ -158,18 +159,8 @@ fn is_face_visible(chunks: &[&Chunk; 9], neighbor: IVec3) -> bool {
 }
 
 /// 偏移为 `offset`（x 是 dx，y 是 dz）的区块在 3×3 数组里的下标，见 `mesh_chunk` 的说明。
-fn neighbor_index(offset: IVec2) -> usize {
+pub fn neighbor_index(offset: IVec2) -> usize {
     ((offset.y + 1) * 3 + (offset.x + 1)) as usize
-}
-
-/// 给一个四周全是空气的区块生成网格：8 个邻居都用同一个空区块代替。
-///
-/// 所以区块的四个侧面也会生成面。M2 的场景里只有一个区块，用的就是这个。
-pub fn mesh_isolated(chunk_pos: IVec2, chunk: &Chunk) -> (Vec<Vertex>, Vec<u32>) {
-    let empty = Chunk::new();
-    let mut chunks = [&empty; 9];
-    chunks[neighbor_index(IVec2::ZERO)] = chunk;
-    mesh_chunk(chunk_pos, chunks)
 }
 
 #[cfg(test)]
@@ -178,6 +169,15 @@ mod tests {
     use crate::world::block::{Block, TextureLayer};
     use crate::world::chunk::Chunk;
     use glam::{IVec2, IVec3, Vec3};
+
+    /// 给一个四周全是空气的区块生成网格：8 个邻居都用同一个空区块代替，
+    /// 所以区块的四个侧面也会生成面。
+    fn mesh_isolated(chunk_pos: IVec2, chunk: &Chunk) -> (Vec<Vertex>, Vec<u32>) {
+        let empty = Chunk::new();
+        let mut chunks = [&empty; 9];
+        chunks[neighbor_index(IVec2::ZERO)] = chunk;
+        mesh_chunk(chunk_pos, chunks)
+    }
 
     /// 一个区块，里面只有给出的这些方块。
     fn chunk_with(blocks: &[(IVec3, Block)]) -> Chunk {
@@ -228,6 +228,26 @@ mod tests {
     fn blocks_on_the_top_layer_keep_their_top_face() {
         let chunk = chunk_with(&[(IVec3::new(5, 127, 5), Block::Stone)]);
         assert_eq!(faces(&mesh_isolated(IVec2::ZERO, &chunk).1), 6);
+    }
+
+    #[test]
+    fn leaves_next_to_leaves_keep_the_faces_between_them() {
+        let chunk = chunk_with(&[
+            (IVec3::new(5, 10, 5), Block::Leaves),
+            (IVec3::new(6, 10, 5), Block::Leaves),
+        ]);
+        assert_eq!(faces(&mesh_isolated(IVec2::ZERO, &chunk).1), 12);
+    }
+
+    /// 石头朝树叶的那一面要画（透过树叶的洞能看到它），石头 6 个面全在；
+    /// 树叶朝石头的那一面贴着不透明的石头，谁也看不到，照样剔除，树叶剩 5 个面。
+    #[test]
+    fn a_solid_block_next_to_leaves_keeps_that_face() {
+        let chunk = chunk_with(&[
+            (IVec3::new(5, 10, 5), Block::Stone),
+            (IVec3::new(6, 10, 5), Block::Leaves),
+        ]);
+        assert_eq!(faces(&mesh_isolated(IVec2::ZERO, &chunk).1), 11);
     }
 
     /// 下标写死，不用 `neighbor_index` 自己算：这张表就是 `mesh_chunk` 文档里的布局，
@@ -303,9 +323,17 @@ mod tests {
 
     #[test]
     fn a_flat_chunk_only_draws_its_surface() {
-        // 顶面 16 × 16 = 256 个；四个侧面各 16 列 × 64 层；底面挨着 y < 0（当作实心），不生成。
-        // 如果每个方块都画 6 个面，会是 16 × 16 × 64 × 6 = 98304 个。
-        let (_, indices) = mesh_isolated(IVec2::ZERO, &crate::world::terrain::flat_chunk());
+        // 一块 64 层厚的实心平板。顶面 16 × 16 = 256 个；四个侧面各 16 列 × 64 层；
+        // 底面挨着 y < 0（当作实心），不生成。如果每个方块都画 6 个面，会是 16 × 16 × 64 × 6 = 98304 个。
+        let mut slab = Chunk::new();
+        for y in 0..64 {
+            for z in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    slab.set(IVec3::new(x, y, z), Block::Stone);
+                }
+            }
+        }
+        let (_, indices) = mesh_isolated(IVec2::ZERO, &slab);
         assert_eq!(faces(&indices), 256 + 4 * 16 * 64);
     }
 

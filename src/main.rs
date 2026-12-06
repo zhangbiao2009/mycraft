@@ -5,6 +5,7 @@
 mod app;
 mod camera;
 mod debug;
+mod hash;
 mod input;
 mod renderer;
 mod world;

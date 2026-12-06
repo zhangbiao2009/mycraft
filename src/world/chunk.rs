@@ -17,6 +17,10 @@ const CHUNK_VOLUME: usize = (CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE) as usize;
 /// 一个区块的方块数据：一个扁平数组，每格 1 个字节，一共 32 KB。
 ///
 /// 用 `Box` 放在堆上：区块会被到处传递，放在栈上的话，每次移动都要复制 32 KB。
+///
+/// 能用 `==` 比较（测试里检查"同样的种子生成同样的区块"），但不派生 `Debug`：
+/// 打印 32768 个方块没法看。
+#[derive(PartialEq)]
 pub struct Chunk {
     blocks: Box<[Block; CHUNK_VOLUME]>,
 }
@@ -55,6 +59,12 @@ fn index(local: IVec3) -> usize {
         "block {local} is outside the chunk"
     );
     ((local.y * CHUNK_SIZE + local.z) * CHUNK_SIZE + local.x) as usize
+}
+
+/// 区块 `chunk_pos` 的最小角在世界里的方块坐标（y 为 0）：区块内坐标加上它，就是世界坐标。
+/// 和 `split_block_pos` 正好相反。
+pub fn chunk_origin(chunk_pos: IVec2) -> IVec3 {
+    IVec3::new(chunk_pos.x * CHUNK_SIZE, 0, chunk_pos.y * CHUNK_SIZE)
 }
 
 /// 把方块坐标拆成（区块坐标，区块内坐标）。y 原样保留。
@@ -143,6 +153,18 @@ mod tests {
         ];
         for (pos, chunk, local) in cases {
             assert_eq!(split_block_pos(pos), (chunk, local), "{pos}");
+        }
+    }
+
+    #[test]
+    fn chunk_origin_is_local_zero_of_that_chunk() {
+        assert_eq!(chunk_origin(IVec2::new(-2, 3)), IVec3::new(-32, 0, 48));
+        for pos in [IVec2::ZERO, IVec2::new(1, -1), IVec2::new(-5, 7)] {
+            assert_eq!(
+                split_block_pos(chunk_origin(pos)),
+                (pos, IVec3::ZERO),
+                "{pos}"
+            );
         }
     }
 }
