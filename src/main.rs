@@ -4,6 +4,7 @@
 
 mod app;
 mod camera;
+mod debug;
 mod input;
 mod renderer;
 mod world;

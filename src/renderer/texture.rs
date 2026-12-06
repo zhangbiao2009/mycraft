@@ -3,35 +3,27 @@
 //! 每张贴图 16×16 像素。做法很简单：每个像素用 hash 从一个小调色板里随机挑一种颜色，
 //! 就得到了像素风的"噪点"质感。同样的输入永远得到同样的贴图。
 
+use crate::world::block::TextureLayer;
+
 /// 每张贴图的边长（像素）。
 const TEXTURE_SIZE: u32 = 16;
-
-/// 纹理数组里的每一层贴图。枚举值就是层号。
-#[derive(Clone, Copy, Debug)]
-pub enum TextureLayer {
-    GrassTop = 0,
-    GrassSide = 1,
-    Dirt = 2,
-}
-
-impl TextureLayer {
-    /// 按层号排列，上传到纹理数组时就按这个顺序。
-    const ALL: [TextureLayer; 3] = [
-        TextureLayer::GrassTop,
-        TextureLayer::GrassSide,
-        TextureLayer::Dirt,
-    ];
-}
 
 // 调色板写的是 sRGB 字节值，也就是取色器里看到的数字。
 // 纹理格式是 `Rgba8UnormSrgb`，shader 采样时 GPU 会把它们转成线性值（见 M0 笔记第 5 节）。
 const GRASS: [[u8; 3]; 4] = [[89, 143, 48], [104, 160, 56], [76, 125, 40], [118, 175, 66]];
 const DIRT: [[u8; 3]; 4] = [[134, 96, 67], [121, 85, 58], [150, 108, 75], [108, 76, 52]];
+const STONE: [[u8; 3]; 4] = [
+    [128, 128, 128],
+    [115, 115, 115],
+    [140, 140, 140],
+    [104, 104, 104],
+];
 
-// 每种图案用不同的种子，免得草和土的噪点长得一模一样。
+// 每种图案用不同的种子，免得草、土、石头的噪点长得一模一样。
 const GRASS_SEED: u32 = 1;
 const DIRT_SEED: u32 = 2;
 const FRINGE_SEED: u32 = 3;
+const STONE_SEED: u32 = 4;
 
 /// 生成一张贴图：RGBA8、sRGB 编码，按行从上往下排列（第 0 行是贴图的顶边，对应 v = 0）。
 fn generate(layer: TextureLayer) -> Vec<u8> {
@@ -48,6 +40,7 @@ fn generate(layer: TextureLayer) -> Vec<u8> {
                     let fringe = 3 + hash(FRINGE_SEED, x, 0) % 2;
                     if y < fringe { grass } else { dirt }
                 }
+                TextureLayer::Stone => pick(&STONE, STONE_SEED, x, y),
             };
             img.extend_from_slice(&[r, g, b, 255]);
         }
@@ -253,6 +246,12 @@ mod tests {
             assert!(top[1] > top[0], "column {x}: top should be green");
             assert!(bottom[0] > bottom[1], "column {x}: bottom should be brown");
         }
+    }
+
+    #[test]
+    fn stone_is_gray() {
+        let img = generate(TextureLayer::Stone);
+        assert!(img.chunks(4).all(|p| p[0] == p[1] && p[1] == p[2]));
     }
 
     #[test]

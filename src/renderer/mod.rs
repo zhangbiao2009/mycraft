@@ -15,7 +15,7 @@
 //! ```
 
 mod pipeline;
-pub mod texture;
+mod texture;
 
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::camera::Camera;
+use crate::debug::DebugSettings;
 use crate::world::mesher::Vertex;
 
 /// 天空的颜色：sRGB 天蓝色 (135, 206, 235) 换算到**线性空间**之后的值。
@@ -55,7 +56,8 @@ pub struct Renderer {
     surface_needs_configure: bool,
     /// 深度缓冲，尺寸始终和 surface 一样。
     depth_view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
+    /// 画方块的管线，每种调试开关组合一个。
+    pipelines: pipeline::VoxelPipelines,
     /// 交给 shader 的资源：相机矩阵、方块纹理数组、采样器。
     bind_group: wgpu::BindGroup,
     /// 存放相机矩阵的 uniform buffer，每帧更新一次。
@@ -111,8 +113,17 @@ impl Renderer {
             );
         }
 
+        // 线框模式（F1）要用到可选的 feature POLYGON_MODE_LINE，不是每个后端都支持。
+        // 请求适配器不支持的 feature 会让 request_device 直接失败，所以只请求适配器有的：
+        // features 是一组二进制位，`&` 取交集，不支持时结果就是空集合。
+        let required_features = adapter.features() & wgpu::Features::POLYGON_MODE_LINE;
+        log::info!(
+            "Wireframe (POLYGON_MODE_LINE) supported: {}",
+            !required_features.is_empty()
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("mycraft device"),
+            required_features,
             ..Default::default()
         }))
         .expect("Failed to create GPU device");
@@ -135,14 +146,14 @@ impl Renderer {
                 config.format
             ),
         }
-        // VSync：Fifo 表示等显示器刷新时才换上新画面，帧率被锁在刷新率，画面不会撕裂。
-        config.present_mode = wgpu::PresentMode::Fifo;
+        // present_mode（VSync）不在这里定：每帧 render 都按 F4 开关设置，第一次 configure 之前就会设好。
 
         // 先按当前尺寸建一个深度缓冲（宽高至少为 1，0 尺寸的纹理不合法）；
         // 第一帧 configure surface 时会按实际尺寸重建。
         let depth_view =
             texture::create_depth_view(&device, config.width.max(1), config.height.max(1));
-        let (pipeline, bind_group_layout) = pipeline::create_voxel_pipeline(&device, config.format);
+        let bind_group_layout = pipeline::create_bind_group_layout(&device);
+        let pipelines = pipeline::VoxelPipelines::new(&device, config.format, &bind_group_layout);
 
         // uniform buffer：CPU 每帧把相机矩阵写进来，shader 从这里读。一个 4×4 的 f32 矩阵是 64 字节。
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -182,7 +193,7 @@ impl Renderer {
             config,
             surface_needs_configure: true,
             depth_view,
-            pipeline,
+            pipelines,
             bind_group,
             camera_buffer,
             mesh: None,
@@ -216,6 +227,16 @@ impl Renderer {
         &self.window
     }
 
+    /// 当前显卡和后端能不能画线框（F1）。
+    pub fn supports_wireframe(&self) -> bool {
+        self.pipelines.supports_wireframe()
+    }
+
+    /// 当前网格有多少个三角形（每 3 个索引是一个三角形），没有网格时为 0。
+    pub fn triangle_count(&self) -> u32 {
+        self.mesh.as_ref().map_or(0, |mesh| mesh.index_count / 3)
+    }
+
     /// 窗口大小变了：只记下新尺寸，真正的 configure 推迟到下一帧开始时再做。
     ///
     /// 原因：每次 configure 都要等 GPU 空闲、重建交换链，很贵；而拖动窗口边缘时，
@@ -226,15 +247,30 @@ impl Renderer {
         self.surface_needs_configure = true;
     }
 
-    /// 画一帧。
+    /// 画一帧。`settings` 是调试开关：用哪个管线变体、开不开 VSync。
     ///
     /// 返回 false 表示窗口现在看不见（尺寸为 0，或者被完全挡住），这一帧没画，
     /// 调用方先别急着请求下一帧；等窗口重新可见时会收到事件，到时候再继续。
-    pub fn render(&mut self, camera: &Camera) -> bool {
+    pub fn render(&mut self, camera: &Camera, settings: &DebugSettings) -> bool {
         // 尺寸为 0（比如 Windows 上最小化时）：用 0 去 configure 会 panic，而且也没有东西可画。
         // 等窗口恢复后会收到 Resized，到时候再画。
         if self.config.width == 0 || self.config.height == 0 {
             return false;
+        }
+        // VSync 开关（F4）：
+        // - Fifo：画好的画面排队，等显示器下一次刷新才换上去。不会撕裂，但帧率被锁在刷新率上；
+        // - AutoNoVsync：不等刷新，画好就换（Immediate），或者只保留最新的一帧（Mailbox）。
+        //   帧率能跑多高就多高，这时的帧时间才是一帧真正花的时间。
+        //   Immediate 可能会撕裂：显示器刷到一半时换了画面，上下两半来自不同的帧。
+        // 换 present mode 要重新 configure surface，和窗口改大小一样，标记一下，下面统一处理。
+        let present_mode = if settings.vsync {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode != present_mode {
+            self.config.present_mode = present_mode;
+            self.surface_needs_configure = true;
         }
         // 必须在取纹理之前 configure：手里还拿着交换链纹理时调用 configure 会 panic。
         if self.surface_needs_configure {
@@ -328,7 +364,10 @@ impl Renderer {
                 ..Default::default()
             });
             if let Some(mesh) = &self.mesh {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(
+                    self.pipelines
+                        .get(settings.wireframe, settings.cull_back_faces),
+                );
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -337,8 +376,12 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
 
-        // 告诉 winit 马上要提交画面了（Wayland 上用来安排下一帧的时机）。
-        self.window.pre_present_notify();
+        // 告诉 winit 马上要提交画面了。Wayland 上这会向合成器要一个"帧回调"，回调来之前
+        // winit 不发下一个 RedrawRequested；合成器每次屏幕刷新才发一次回调，帧率就被锁在刷新率上。
+        // 所以只在开 VSync 时调用：关掉 VSync（F4）就是为了看不受刷新率限制的真实帧时间。
+        if settings.vsync {
+            self.window.pre_present_notify();
+        }
         self.queue.present(frame);
         true
     }

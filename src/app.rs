@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{IVec3, Vec3};
+use glam::{IVec2, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -16,19 +16,20 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera::Camera;
+use crate::debug::{self, DebugSettings, FrameStats};
 use crate::input::{self, MoveKeys};
 use crate::renderer::Renderer;
-use crate::renderer::texture::TextureLayer;
-use crate::world::mesher::{Face, Vertex, push_face};
+use crate::world::{mesher, terrain};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
-/// 相机的起始位置和朝向：在方块 (0, 0, 0) 的前上方，略微低头，能同时看到方块的正面和顶面。
-const START_POSITION: Vec3 = Vec3::new(0.5, 1.6, 3.0);
+/// 相机的起始位置和朝向：在区块的中线上，比地面（y = 64）高 8 格，站在 +Z 一侧区块边缘外 14 格，
+/// 看向 -Z 并略微低头，能同时看到平地的顶面和朝向相机的侧面。
+const START_POSITION: Vec3 = Vec3::new(8.0, 72.0, 30.0);
 const START_YAW: f32 = 0.0;
-const START_PITCH: f32 = -15f32.to_radians();
+const START_PITCH: f32 = -20f32.to_radians();
 /// 一帧最多按多少秒来算移动，单位：秒。
 const MAX_FRAME_DT: f32 = 0.1;
 
@@ -38,6 +39,10 @@ pub struct App {
     camera: Camera,
     keys: MoveKeys,
     cursor_grabbed: bool,
+    /// 调试开关（F1 / F2 / F4）的当前状态。
+    debug: DebugSettings,
+    /// 帧率和帧时间统计，定期显示在标题栏。
+    frame_stats: FrameStats,
     /// 上一帧开始的时间，用来算 dt。
     last_frame: Instant,
 }
@@ -49,6 +54,8 @@ impl App {
             camera: Camera::new(START_POSITION, START_YAW, START_PITCH),
             keys: MoveKeys::default(),
             cursor_grabbed: false,
+            debug: DebugSettings::default(),
+            frame_stats: FrameStats::default(),
             last_frame: Instant::now(),
         }
     }
@@ -70,12 +77,22 @@ impl ApplicationHandler for App {
                 .expect("Failed to create window"),
         );
         let mut renderer = Renderer::new(window, event_loop.owned_display_handle());
-        let (vertices, indices) = grass_block_mesh();
+        // M2 场景里唯一的区块：放在区块坐标 (0, 0) 的一块平地。四周没有别的区块，
+        // 所以平地的四个侧面也会生成面，从侧面能看到草、土、石头的分层。
+        let (vertices, indices) = mesher::mesh_isolated(IVec2::ZERO, &terrain::flat_chunk());
         renderer.set_mesh(&vertices, &indices);
+        log::info!(
+            "Chunk mesh: {} vertices, {} triangles",
+            vertices.len(),
+            renderer.triangle_count()
+        );
 
         // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
         renderer.window().request_redraw();
         self.renderer = Some(renderer);
+        // 从现在开始计时：上面创建 GPU 设备、编译管线要花不少时间，不能算进第一帧的帧时间，
+        // 否则标题栏的第一次统计会显示偏低的 FPS。
+        self.last_frame = Instant::now();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -99,15 +116,30 @@ impl ApplicationHandler for App {
             } if !self.cursor_grabbed => {
                 input::grab_cursor(renderer.window(), &mut self.cursor_grabbed);
             }
-            // 按住一个键时系统会不停地发"自动重复"事件，移动只关心按下和松开，所以忽略重复。
+            // 按住一个键时系统会不停地发"自动重复"事件。移动只关心按下和松开，
+            // 调试开关按一次只切换一次，所以都忽略重复事件。
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
                 let pressed = event.state.is_pressed();
                 self.keys.set(code, pressed);
-                if code == KeyCode::Escape && pressed {
-                    input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                if !pressed {
+                    return;
+                }
+                match code {
+                    KeyCode::Escape => {
+                        input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                    }
+                    KeyCode::F1 if renderer.supports_wireframe() => {
+                        toggle(&mut self.debug.wireframe, "Wireframe");
+                    }
+                    KeyCode::F1 => {
+                        log::warn!("Wireframe mode is not supported on this GPU backend")
+                    }
+                    KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
+                    KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    _ => {}
                 }
             }
             // 窗口失去焦点（Alt+Tab 切走等）：释放鼠标，并清空按键状态。
@@ -117,22 +149,29 @@ impl ApplicationHandler for App {
                 self.keys = MoveKeys::default();
             }
             WindowEvent::RedrawRequested => {
-                // dt：距离上一帧过了多少秒，移动距离 = 速度 × dt，这样帧率高低不影响移动速度。
-                // 窗口最小化或被挡住时渲染会暂停，恢复后的第一帧 dt 可能有好几秒，
-                // 所以给它设个上限，免得相机一下子瞬移出去。
+                // 帧时间：距离上一帧过了多少秒。统计用真实值，不加上限，否则卡顿就看不出来了。
                 let now = Instant::now();
-                let dt = now
-                    .duration_since(self.last_frame)
-                    .as_secs_f32()
-                    .min(MAX_FRAME_DT);
+                let frame_time = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
+                if let Some(report) = self.frame_stats.record(frame_time) {
+                    let stats =
+                        debug::stats_text(&report, renderer.triangle_count(), self.debug.vsync);
+                    renderer
+                        .window()
+                        .set_title(&format!("{WINDOW_TITLE} | {stats}"));
+                }
+
+                // dt：移动距离 = 速度 × dt，这样帧率高低不影响移动速度。
+                // 窗口最小化或被挡住时渲染会暂停，恢复后的第一帧可能隔了好几秒，
+                // 所以移动用的 dt 设个上限，免得相机一下子瞬移出去。
+                let dt = frame_time.min(MAX_FRAME_DT);
                 self.camera.fly(self.keys.move_input(), dt);
 
-                // 画完一帧马上请求下一帧，这就是"连续渲染"，帧率由 VSync 限制在屏幕刷新率。
+                // 画完一帧马上请求下一帧，这就是"连续渲染"。开着 VSync 时帧率被限制在屏幕刷新率。
                 // 窗口看不见时 render 返回 false，这时先停下，等 `Resized` 或 `Occluded(false)`
                 // 事件把它重新唤醒，
                 // 免得在没有画面可交的情况下空转、占满 CPU。
-                if renderer.render(&self.camera) {
+                if renderer.render(&self.camera, &self.debug) {
                     renderer.window().request_redraw();
                 }
             }
@@ -154,16 +193,8 @@ impl ApplicationHandler for App {
     }
 }
 
-/// M1 场景里唯一的方块：放在 (0, 0, 0) 的草方块。顶面是草，底面是土，四个侧面是草边。
-fn grass_block_mesh() -> (Vec<Vertex>, Vec<u32>) {
-    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
-    for face in Face::ALL {
-        let layer = match face {
-            Face::PosY => TextureLayer::GrassTop,
-            Face::NegY => TextureLayer::Dirt,
-            _ => TextureLayer::GrassSide,
-        };
-        push_face(&mut vertices, &mut indices, IVec3::ZERO, face, layer as u32);
-    }
-    (vertices, indices)
+/// 切换一个调试开关，并在日志里打出新状态。
+fn toggle(flag: &mut bool, name: &str) {
+    *flag = !*flag;
+    log::info!("{name}: {flag}");
 }
