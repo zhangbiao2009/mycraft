@@ -20,6 +20,7 @@ use crate::debug::{self, DebugSettings, FrameStats};
 use crate::input::{self, MoveKeys};
 use crate::player;
 use crate::renderer::Renderer;
+use crate::watchdog::{Heartbeat, Stage};
 use crate::world::block::Block;
 use crate::world::{RENDER_DISTANCE, World, terrain};
 
@@ -44,6 +45,9 @@ const HOTBAR_KEYS: [KeyCode; Block::HOTBAR.len()] = [
     KeyCode::Digit6,
     KeyCode::Digit7,
 ];
+/// 调试版按 F12 时主线程故意卡住多久：比看门狗的两个阈值（3 秒、10 秒）都长。
+#[cfg(debug_assertions)]
+const SIMULATED_HANG: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// 渲染器里持有窗口，所以 App 不用另外保存窗口。
 pub struct App {
@@ -61,12 +65,14 @@ pub struct App {
     frame_stats: FrameStats,
     /// 上一帧开始的时间，用来算 dt。
     last_frame: Instant,
+    /// 主线程现在在哪一步、上次心跳是什么时候。看门狗线程从另一边读（见 watchdog.rs）。
+    heartbeat: Arc<Heartbeat>,
 }
 
 impl App {
     /// 生成以原点为中心的世界。方块数据比网格多一圈（见 `World::generate`），
     /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成。
-    pub fn new() -> App {
+    pub fn new(heartbeat: Arc<Heartbeat>) -> App {
         let start = Instant::now();
         let world = World::generate(WORLD_SEED, IVec2::ZERO, RENDER_DISTANCE);
         log::info!(
@@ -84,6 +90,7 @@ impl App {
             debug: DebugSettings::default(),
             frame_stats: FrameStats::default(),
             last_frame: Instant::now(),
+            heartbeat,
         }
     }
 }
@@ -112,6 +119,8 @@ impl ApplicationHandler for App {
         // 从现在开始计时：上面创建 GPU 设备、编译管线要花不少时间，不能算进第一帧的帧时间，
         // 否则标题栏的第一次统计会显示偏低的 FPS。
         self.last_frame = Instant::now();
+        // 渲染循环从这里开始：算一次心跳。
+        self.heartbeat.resume();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -123,16 +132,25 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 renderer.resize(size);
                 renderer.window().request_redraw();
+                // 渲染可能刚从暂停（尺寸为 0）中恢复：重新算心跳，免得把暂停的时间算成卡住。
+                self.heartbeat.resume();
             }
             // 窗口重新可见了（之前被挡住或最小化）：重新开始连续渲染。
-            WindowEvent::Occluded(false) => renderer.window().request_redraw(),
+            WindowEvent::Occluded(false) => {
+                renderer.window().request_redraw();
+                self.heartbeat.resume();
+            }
             // 没锁定时，左键点击窗口只是锁定鼠标，这一次点击不算挖；右键什么也不做。
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } if !self.cursor_grabbed => {
-                input::grab_cursor(renderer.window(), &mut self.cursor_grabbed);
+                // 先告诉看门狗"锁着"再去锁：X 服务器一抓上，桌面就被锁住了（见 `Heartbeat::grab`）。
+                self.heartbeat.grab(|| {
+                    input::grab_cursor(renderer.window(), &mut self.cursor_grabbed);
+                    self.cursor_grabbed
+                });
             }
             // 锁定以后，左键挖掉准星对着的方块，右键在它被瞄准的那个面外面放一个方块。
             WindowEvent::MouseInput {
@@ -146,10 +164,22 @@ impl ApplicationHandler for App {
                 };
                 match button {
                     MouseButton::Left => {
-                        edit_block(&mut self.world, renderer, hit.block, Block::Air);
+                        edit_block(
+                            &mut self.world,
+                            renderer,
+                            &self.heartbeat,
+                            hit.block,
+                            Block::Air,
+                        );
                     }
                     MouseButton::Right => match player::place_target(&self.world, hit, eye) {
-                        Ok(pos) => edit_block(&mut self.world, renderer, pos, self.selected),
+                        Ok(pos) => edit_block(
+                            &mut self.world,
+                            renderer,
+                            &self.heartbeat,
+                            pos,
+                            self.selected,
+                        ),
                         Err(reason) => log::info!("Cannot place {:?}: {reason:?}", self.selected),
                     },
                     _ => {}
@@ -168,7 +198,10 @@ impl ApplicationHandler for App {
                 }
                 match code {
                     KeyCode::Escape => {
-                        input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                        self.heartbeat.calling_window_system(|| {
+                            input::release_cursor(renderer.window(), &mut self.cursor_grabbed)
+                        });
+                        self.heartbeat.set_grabbed(self.cursor_grabbed);
                     }
                     KeyCode::F1 if renderer.supports_wireframe() => {
                         toggle(&mut self.debug.wireframe, "Wireframe");
@@ -178,6 +211,17 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    // 只在调试版里有：故意让主线程卡住，用来检查看门狗（见 watchdog.rs）。
+                    #[cfg(debug_assertions)]
+                    KeyCode::F12 => {
+                        log::warn!(
+                            "F12: simulating a stuck main thread for {} s",
+                            SIMULATED_HANG.as_secs()
+                        );
+                        self.heartbeat.enter(Stage::SimulatedHang);
+                        std::thread::sleep(SIMULATED_HANG);
+                        self.heartbeat.enter(Stage::Waiting);
+                    }
                     _ => {
                         if let Some(slot) = HOTBAR_KEYS.iter().position(|&key| key == code) {
                             self.selected = Block::HOTBAR[slot];
@@ -189,10 +233,14 @@ impl ApplicationHandler for App {
             // 窗口失去焦点（Alt+Tab 切走等）：释放鼠标，并清空按键状态。
             // 失去焦点以后收不到按键松开的事件，不清空的话相机会一直飞下去。
             WindowEvent::Focused(false) => {
-                input::release_cursor(renderer.window(), &mut self.cursor_grabbed);
+                self.heartbeat.calling_window_system(|| {
+                    input::release_cursor(renderer.window(), &mut self.cursor_grabbed)
+                });
+                self.heartbeat.set_grabbed(self.cursor_grabbed);
                 self.keys = MoveKeys::default();
             }
             WindowEvent::RedrawRequested => {
+                self.heartbeat.enter(Stage::Update);
                 // 帧时间：距离上一帧过了多少秒。统计用真实值，不加上限，否则卡顿就看不出来了。
                 let now = Instant::now();
                 let frame_time = now.duration_since(self.last_frame).as_secs_f32();
@@ -205,9 +253,9 @@ impl ApplicationHandler for App {
                         renderer.triangle_count(),
                         self.debug.vsync,
                     );
-                    renderer
-                        .window()
-                        .set_title(&format!("{WINDOW_TITLE} | {stats}"));
+                    let title = format!("{WINDOW_TITLE} | {stats}");
+                    self.heartbeat
+                        .calling_window_system(|| renderer.window().set_title(&title));
                 }
 
                 // dt：移动距离 = 速度 × dt，这样帧率高低不影响移动速度。
@@ -224,7 +272,12 @@ impl ApplicationHandler for App {
                 // 窗口看不见时 render 返回 false，这时先停下，等 `Resized` 或 `Occluded(false)`
                 // 事件把它重新唤醒，
                 // 免得在没有画面可交的情况下空转、占满 CPU。
-                if renderer.render(&self.camera, &self.debug) {
+                let keep_going = renderer.render(&self.camera, &self.debug, &self.heartbeat);
+                // 这一帧处理完了：记一次心跳，并告诉看门狗渲染是继续还是暂停。
+                self.heartbeat.set_rendering(keep_going);
+                self.heartbeat.beat();
+                self.heartbeat.enter(Stage::Waiting);
+                if keep_going {
                     renderer.window().request_redraw();
                 }
             }
@@ -277,18 +330,27 @@ fn upload_mesh(world: &World, renderer: &mut Renderer, pos: IVec2) -> usize {
 }
 
 /// 把 `pos` 那一格改成 `block`，然后在主线程上立即重建受影响区块的网格并上传，
-/// 日志里记下重建了几个区块、花了多久。
+/// 日志里记下重建了几个区块、花了多久。重建期间 `heartbeat` 的阶段是 `Remesh`，
+/// 卡在这里时看门狗的日志能看出来。
 ///
 /// 写成自由函数而不是 `&mut self` 方法：`window_event` 里 `renderer` 已经可变借用了
 /// `self.renderer`，这时不能再借用整个 `self`，只能分别借用 `self.world` 等字段。
-fn edit_block(world: &mut World, renderer: &mut Renderer, pos: IVec3, block: Block) {
+fn edit_block(
+    world: &mut World,
+    renderer: &mut Renderer,
+    heartbeat: &Heartbeat,
+    pos: IVec3,
+    block: Block,
+) {
     let start = Instant::now();
     let Some((old, dirty)) = world.set_block(pos, block) else {
         return;
     };
+    heartbeat.enter(Stage::Remesh);
     for &chunk_pos in &dirty {
         upload_mesh(world, renderer, chunk_pos);
     }
+    heartbeat.enter(Stage::Waiting);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     let (verb, shown) = if block == Block::Air {
         ("Dug", old)

@@ -29,6 +29,7 @@ use winit::window::Window;
 
 use crate::camera::Camera;
 use crate::debug::DebugSettings;
+use crate::watchdog::{Heartbeat, Stage};
 use crate::world::mesher::Vertex;
 
 /// 天空的颜色：sRGB 天蓝色 (135, 206, 235) 换算到**线性空间**之后的值。
@@ -277,7 +278,14 @@ impl Renderer {
     ///
     /// 返回 false 表示窗口现在看不见（尺寸为 0，或者被完全挡住），这一帧没画，
     /// 调用方先别急着请求下一帧；等窗口重新可见时会收到事件，到时候再继续。
-    pub fn render(&mut self, camera: &Camera, settings: &DebugSettings) -> bool {
+    ///
+    /// 每进入一步（配置、取纹理、绘制、交画面）都记进 `heartbeat`：卡住时看门狗能报出卡在哪一步。
+    pub fn render(
+        &mut self,
+        camera: &Camera,
+        settings: &DebugSettings,
+        heartbeat: &Heartbeat,
+    ) -> bool {
         // 尺寸为 0（比如 Windows 上最小化时）：用 0 去 configure 会 panic，而且也没有东西可画。
         // 等窗口恢复后会收到 Resized，到时候再画。
         if self.config.width == 0 || self.config.height == 0 {
@@ -300,6 +308,7 @@ impl Renderer {
         }
         // 必须在取纹理之前 configure：手里还拿着交换链纹理时调用 configure 会 panic。
         if self.surface_needs_configure {
+            heartbeat.enter(Stage::Configure);
             self.surface.configure(&self.device, &self.config);
             // 深度缓冲必须和画布一样大，尺寸不一致时 wgpu 会直接报错。所以和 surface 一起重建。
             self.depth_view =
@@ -317,6 +326,7 @@ impl Renderer {
 
         // 从 surface 取一张交换链纹理来画。交换链是几张轮流使用的画布：
         // 显示器显示其中一张的同时，我们往另一张里画，画完再交换。
+        heartbeat.enter(Stage::Acquire);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             // 画面能显示，但配置已经不是最佳：这一帧照常画，下一帧开始前重新配置。
@@ -351,6 +361,7 @@ impl Renderer {
             }
         };
 
+        heartbeat.enter(Stage::Draw);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -415,6 +426,7 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
 
+        heartbeat.enter(Stage::Present);
         // 告诉 winit 马上要提交画面了。Wayland 上这会向合成器要一个"帧回调"，回调来之前
         // winit 不发下一个 RedrawRequested；合成器每次屏幕刷新才发一次回调，帧率就被锁在刷新率上。
         // 所以只在开 VSync 时调用：关掉 VSync（F4）就是为了看不受刷新率限制的真实帧时间。

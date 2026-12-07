@@ -1,26 +1,34 @@
 //! mycraft：用 Rust + wgpu 从零写的简易体素沙盒游戏。
 //!
-//! 程序入口：初始化日志，创建 winit 事件循环，然后把控制权交给 `App`。
+//! 程序入口：初始化日志和看门狗，创建 winit 事件循环，然后把控制权交给 `App`。
 
 mod app;
 mod camera;
 mod debug;
 mod hash;
 mod input;
+mod logging;
 mod player;
 mod raycast;
 mod renderer;
+mod watchdog;
 mod world;
+
+use std::sync::Arc;
 
 use winit::event_loop::EventLoop;
 
+use crate::watchdog::Heartbeat;
+
 fn main() -> Result<(), winit::error::EventLoopError> {
-    // 默认只显示本程序的 info 日志和其他 crate 的 warn 日志。
-    // 想看 wgpu 的详细日志时，运行 `RUST_LOG=info cargo run`。
-    env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn,mycraft=info"));
+    // 日志同时写到终端和 mycraft.log（见 logging.rs）。
+    let log_file = logging::init();
+    // 看门狗：主线程锁着鼠标卡住时结束进程，免得整个桌面跟着卡死（见 watchdog.rs）。
+    let heartbeat = Arc::new(Heartbeat::default());
+    watchdog::spawn(heartbeat.clone(), log_file);
 
     // 事件循环：操作系统把键盘、鼠标、窗口变化等事件放进队列，
     // winit 逐个取出来，调用 `App` 上对应的方法。程序运行期间一直待在这个循环里。
     let event_loop = EventLoop::new()?;
-    event_loop.run_app(&mut app::App::new())
+    event_loop.run_app(&mut app::App::new(heartbeat))
 }
