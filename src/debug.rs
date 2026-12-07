@@ -5,6 +5,7 @@
 
 use glam::Vec3;
 
+use crate::player::Mode;
 use crate::world::block::Block;
 
 /// 调试开关的当前状态。F1 / F2 / F4 分别切换其中一项。
@@ -77,20 +78,26 @@ impl FrameStats {
 }
 
 /// 标题栏里的统计文字，例如
-/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | Planks | 8704 triangles | VSync on`。
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 8704 triangles | VSync on`。
 ///
-/// `position` 是玩家（相机）的位置，`selected` 是数字键选中、右键要放的方块。
+/// `position` 是玩家（相机）的位置，`mode` 是行走还是飞行，`selected` 是数字键选中、右键要放的方块。
 pub fn stats_text(
     report: &FrameReport,
     position: Vec3,
+    mode: Mode,
     selected: Block,
     triangles: u32,
     vsync: bool,
 ) -> String {
     let vsync = if vsync { "on" } else { "off" };
     format!(
-        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {selected:?} | {triangles} triangles | VSync {vsync}",
-        report.fps, report.frame_ms, position.x, position.y, position.z
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {triangles} triangles | VSync {vsync}",
+        report.fps,
+        report.frame_ms,
+        position.x,
+        position.y,
+        position.z,
+        mode.name()
     )
 }
 
@@ -159,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_text_shows_fps_frame_time_position_block_triangles_and_vsync() {
+    fn stats_text_shows_fps_frame_time_position_mode_block_triangles_and_vsync() {
         let report = FrameReport {
             fps: 64.0,
             frame_ms: 15.625,
@@ -168,15 +175,16 @@ mod tests {
             stats_text(
                 &report,
                 Vec3::new(0.5, 66.62, -3.27),
+                Mode::Walk,
                 Block::Planks,
                 8704,
                 true
             ),
-            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | Planks | 8704 triangles | VSync on"
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 8704 triangles | VSync on"
         );
         assert_eq!(
-            stats_text(&report, Vec3::ZERO, Block::Grass, 0, false),
-            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | Grass | 0 triangles | VSync off"
+            stats_text(&report, Vec3::ZERO, Mode::Fly, Block::Grass, 0, false),
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 triangles | VSync off"
         );
     }
 }

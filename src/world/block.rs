@@ -42,6 +42,13 @@ impl Block {
         matches!(self, Block::Air | Block::Leaves)
     }
 
+    /// 实心的方块会挡住人、能站在上面，也能被准星选中。除了空气都是实心的。
+    ///
+    /// 和"透明"是两回事：树叶透明（挨着它的面要画），但它是实心的。
+    pub fn is_solid(self) -> bool {
+        self != Block::Air
+    }
+
     /// 这个方块的 `face` 面用纹理数组里的哪一层贴图。
     pub fn face_texture(self, face: Face) -> TextureLayer {
         match self {
@@ -136,6 +143,14 @@ impl TextureLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 树叶透明但是实心（能站在上面、会挡住人），空气既透明又不实心。
+    #[test]
+    fn everything_except_air_is_solid_even_transparent_leaves() {
+        assert!(!Block::Air.is_solid());
+        assert!(Block::HOTBAR.iter().all(|block| block.is_solid()));
+        assert!(Block::Leaves.is_solid() && Block::Leaves.is_transparent());
+    }
 
     #[test]
     fn only_air_and_leaves_are_transparent() {

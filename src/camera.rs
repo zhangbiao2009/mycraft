@@ -18,8 +18,6 @@
 use glam::camera::rh;
 use glam::{Mat4, Vec3};
 
-/// 飞行速度，单位：格/秒。
-const FLY_SPEED: f32 = 11.0;
 /// 鼠标灵敏度：鼠标移动 1 个单位，视角转多少弧度。手感参数，可以随意调。
 const MOUSE_SENSITIVITY: f32 = 0.002;
 /// 垂直视角。
@@ -31,22 +29,19 @@ const Z_FAR: f32 = 1000.0;
 /// view 矩阵就算不出哪边是左、哪边是右，画面会突然翻转。所以停在 89°。
 const MAX_PITCH: f32 = 89f32.to_radians();
 
+/// 水平转角 `yaw` 朝向的水平方向（单位向量）：yaw = 0 时是 -Z，yaw 增大向右转（yaw = 90° 时是 +X）。
+/// 相机的视线和玩家走路的方向都从这里算，两边的约定才不会对不上。
+pub fn heading(yaw: f32) -> Vec3 {
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    Vec3::new(sin_yaw, 0.0, -cos_yaw)
+}
+
 pub struct Camera {
     position: Vec3,
     /// 水平转角（弧度）。0 表示看向 -Z，增大表示向右转。
     yaw: f32,
     /// 俯仰角（弧度）。0 表示平视，正值抬头，负值低头。
     pitch: f32,
-}
-
-/// 这一帧想往哪个方向飞。每个分量取 -1、0 或 1。
-pub struct MoveInput {
-    /// W 为 1，S 为 -1。
-    pub forward: f32,
-    /// D 为 1，A 为 -1。
-    pub right: f32,
-    /// 空格为 1，Shift 为 -1。
-    pub up: f32,
 }
 
 impl Camera {
@@ -69,30 +64,22 @@ impl Camera {
         self.position
     }
 
+    /// 把相机放到眼睛的位置 `eye`。相机自己不移动，每帧跟着玩家的眼睛走。
+    pub fn set_position(&mut self, eye: Vec3) {
+        self.position = eye;
+    }
+
+    /// 水平转角（弧度）。玩家走路的方向只看它。
+    pub fn yaw(&self) -> f32 {
+        self.yaw
+    }
+
     /// 视线方向（单位向量）。射线拾取也沿这个方向。
     ///
     /// 先在水平面上按 yaw 转（yaw = 0 时是 (0, 0, -1)），再按 pitch 抬高或压低。
     pub fn forward(&self) -> Vec3 {
-        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
-        Vec3::new(sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)
-    }
-
-    /// 相机右手边的方向，永远是水平的（单位向量）。
-    fn right(&self) -> Vec3 {
-        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
-        Vec3::new(cos_yaw, 0.0, sin_yaw)
-    }
-
-    /// 自由飞行：WASD 在水平面上移动（只看 yaw，抬头时按 W 也不会往天上飞），
-    /// 空格和 Shift 直接上下移动。
-    pub fn fly(&mut self, input: MoveInput, dt: f32) {
-        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
-        let flat_forward = Vec3::new(sin_yaw, 0.0, -cos_yaw);
-        let direction =
-            flat_forward * input.forward + self.right() * input.right + Vec3::Y * input.up;
-        // 同时按 W 和 D 时，direction 的长度是 √2。限制长度不超过 1，斜着走就不会更快。
-        self.position += direction.clamp_length_max(1.0) * FLY_SPEED * dt;
+        heading(self.yaw) * cos_pitch + Vec3::Y * sin_pitch
     }
 
     /// view 矩阵和 projection 矩阵的乘积。`aspect` 是窗口的宽 / 高。
@@ -117,14 +104,12 @@ mod tests {
     fn looks_down_negative_z_by_default() {
         let cam = Camera::new(Vec3::ZERO, 0.0, 0.0);
         assert!(cam.forward().abs_diff_eq(Vec3::NEG_Z, 1e-6));
-        assert!(cam.right().abs_diff_eq(Vec3::X, 1e-6));
     }
 
     #[test]
     fn yaw_90_degrees_looks_down_positive_x() {
         let cam = Camera::new(Vec3::ZERO, 90f32.to_radians(), 0.0);
         assert!(cam.forward().abs_diff_eq(Vec3::X, 1e-6));
-        assert!(cam.right().abs_diff_eq(Vec3::Z, 1e-6));
     }
 
     #[test]
@@ -161,62 +146,5 @@ mod tests {
         let m = Camera::new(Vec3::ZERO, 0.0, 0.0).view_proj(1.0);
         let top_edge = Vec3::new(0.0, 35f32.to_radians().tan() * 5.0, -5.0);
         assert!((m.project_point3(top_edge).y - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn flying_forward_stays_horizontal_even_when_looking_up() {
-        let mut cam = Camera::new(Vec3::ZERO, 0.0, 45f32.to_radians());
-        cam.fly(
-            MoveInput {
-                forward: 1.0,
-                right: 0.0,
-                up: 0.0,
-            },
-            1.0,
-        );
-        assert!(
-            cam.position
-                .abs_diff_eq(Vec3::new(0.0, 0.0, -FLY_SPEED), 1e-4)
-        );
-    }
-
-    #[test]
-    fn diagonal_flying_is_not_faster() {
-        let mut cam = Camera::new(Vec3::ZERO, 0.0, 0.0);
-        cam.fly(
-            MoveInput {
-                forward: 1.0,
-                right: 1.0,
-                up: 0.0,
-            },
-            1.0,
-        );
-        assert!((cam.position.length() - FLY_SPEED).abs() < 1e-4);
-    }
-
-    #[test]
-    fn space_and_shift_fly_straight_up_and_down() {
-        let mut cam = Camera::new(Vec3::ZERO, 0.0, 0.0);
-        cam.fly(
-            MoveInput {
-                forward: 0.0,
-                right: 0.0,
-                up: 1.0,
-            },
-            0.5,
-        );
-        assert!(
-            cam.position
-                .abs_diff_eq(Vec3::new(0.0, FLY_SPEED * 0.5, 0.0), 1e-4)
-        );
-        cam.fly(
-            MoveInput {
-                forward: 0.0,
-                right: 0.0,
-                up: -1.0,
-            },
-            0.5,
-        );
-        assert!(cam.position.abs_diff_eq(Vec3::ZERO, 1e-4));
     }
 }

@@ -4,6 +4,7 @@
 
 mod app;
 mod camera;
+mod collision;
 mod debug;
 mod hash;
 mod input;
@@ -11,6 +12,7 @@ mod logging;
 mod player;
 mod raycast;
 mod renderer;
+mod timestep;
 mod watchdog;
 mod world;
 

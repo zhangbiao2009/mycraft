@@ -66,8 +66,17 @@ impl World {
     ///
     /// 最外一圈缺邻居，只有数据、没有网格，当作"没加载"：它只是给网格生成器当邻居用的，
     /// 画面上看不见。如果它也能选中、能改，飞到世界边上时就会选中、挖掉看不见的方块。
-    fn is_meshed(&self, chunk_pos: IVec2) -> bool {
+    ///
+    /// 这也正是 spec 里"玩家所在区块和它的 3×3 邻居加载完了"的条件（见 `player::update`）。
+    pub fn is_meshed(&self, chunk_pos: IVec2) -> bool {
         self.neighborhood(chunk_pos).is_some()
+    }
+
+    /// 这一列最高的实心方块的 y。这一列没加载或者全是空气时返回 `None`。
+    pub fn highest_solid(&self, x: i32, z: i32) -> Option<i32> {
+        (0..CHUNK_HEIGHT)
+            .rev()
+            .find(|&y| self.block(IVec3::new(x, y, z)).is_some_and(Block::is_solid))
     }
 
     /// 所有有网格的区块。
@@ -302,6 +311,14 @@ mod tests {
         }
         assert_eq!(faces(&world, center), before.0 + 5);
         assert_eq!(faces(&world, west), before.1 + 1);
+    }
+
+    #[test]
+    fn the_highest_solid_block_counts_anything_that_is_not_air() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        world.set_block(IVec3::new(0, 120, 0), Block::Planks);
+        assert_eq!(world.highest_solid(0, 0), Some(120));
+        assert_eq!(world.highest_solid(1000, 0), None);
     }
 
     /// 数一个区块里看得见的面：每个面挨着的那一格，用世界坐标到 `world.chunks` 里直接查。

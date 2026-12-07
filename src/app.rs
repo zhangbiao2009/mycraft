@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{IVec2, IVec3, Vec3};
+use glam::{IVec2, IVec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -18,11 +18,12 @@ use winit::window::{Window, WindowId};
 use crate::camera::Camera;
 use crate::debug::{self, DebugSettings, FrameStats};
 use crate::input::{self, MoveKeys};
-use crate::player;
+use crate::player::{self, Player};
 use crate::renderer::Renderer;
+use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::block::Block;
-use crate::world::{RENDER_DISTANCE, World, terrain};
+use crate::world::{RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
@@ -33,8 +34,6 @@ const WORLD_SEED: u32 = 2026;
 /// 相机的起始朝向：看向 -Z、略微低头，能看到前方几格的地面。
 const START_YAW: f32 = 0.0;
 const START_PITCH: f32 = -20f32.to_radians();
-/// 一帧最多按多少秒来算移动，单位：秒。
-const MAX_FRAME_DT: f32 = 0.1;
 /// 数字键 1–7，依次对应 `Block::HOTBAR` 里的方块。长度写成 `HOTBAR.len()`，两边对不上时编译不过。
 const HOTBAR_KEYS: [KeyCode; Block::HOTBAR.len()] = [
     KeyCode::Digit1,
@@ -54,6 +53,10 @@ pub struct App {
     renderer: Option<Renderer>,
     /// 方块数据。挖、放方块时改它，再按它重建网格。
     world: World,
+    /// 玩家的物理状态（位置、速度、行走 / 飞行）。相机每帧跟着玩家的眼睛走。
+    player: Player,
+    /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
+    timestep: FixedTimestep,
     camera: Camera,
     /// 右键要放的方块，数字键 1–7 切换。
     selected: Block,
@@ -80,10 +83,14 @@ impl App {
             world.chunk_count(),
             start.elapsed().as_millis()
         );
+        let spawn = player::spawn_point(&world).expect("the spawn column is generated");
+        let player = Player::new(spawn);
         App {
             renderer: None,
+            camera: Camera::new(player.eye(), START_YAW, START_PITCH),
             world,
-            camera: Camera::new(start_position(), START_YAW, START_PITCH),
+            player,
+            timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
             keys: MoveKeys::default(),
             cursor_grabbed: false,
@@ -158,8 +165,9 @@ impl ApplicationHandler for App {
                 button,
                 ..
             } if self.cursor_grabbed => {
-                let eye = self.camera.position();
-                let Some(hit) = player::target(&self.world, eye, self.camera.forward()) else {
+                let Some(hit) =
+                    player::target(&self.world, self.camera.position(), self.camera.forward())
+                else {
                     return;
                 };
                 match button {
@@ -172,16 +180,21 @@ impl ApplicationHandler for App {
                             Block::Air,
                         );
                     }
-                    MouseButton::Right => match player::place_target(&self.world, hit, eye) {
-                        Ok(pos) => edit_block(
-                            &mut self.world,
-                            renderer,
-                            &self.heartbeat,
-                            pos,
-                            self.selected,
-                        ),
-                        Err(reason) => log::info!("Cannot place {:?}: {reason:?}", self.selected),
-                    },
+                    // 检查会不会放进身体里时，用物理上的真实位置，不用插值后的相机位置。
+                    MouseButton::Right => {
+                        match player::place_target(&self.world, hit, &self.player.aabb()) {
+                            Ok(pos) => edit_block(
+                                &mut self.world,
+                                renderer,
+                                &self.heartbeat,
+                                pos,
+                                self.selected,
+                            ),
+                            Err(reason) => {
+                                log::info!("Cannot place {:?}: {reason:?}", self.selected)
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -211,6 +224,10 @@ impl ApplicationHandler for App {
                     }
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    KeyCode::KeyF => {
+                        player::toggle_mode(&mut self.player, &self.world);
+                        log::info!("Mode: {}", self.player.mode().name());
+                    }
                     // 只在调试版里有：故意让主线程卡住，用来检查看门狗（见 watchdog.rs）。
                     #[cfg(debug_assertions)]
                     KeyCode::F12 => {
@@ -231,7 +248,7 @@ impl ApplicationHandler for App {
                 }
             }
             // 窗口失去焦点（Alt+Tab 切走等）：释放鼠标，并清空按键状态。
-            // 失去焦点以后收不到按键松开的事件，不清空的话相机会一直飞下去。
+            // 失去焦点以后收不到按键松开的事件，不清空的话玩家会一直走下去。
             WindowEvent::Focused(false) => {
                 self.heartbeat.calling_window_system(|| {
                     input::release_cursor(renderer.window(), &mut self.cursor_grabbed)
@@ -249,6 +266,7 @@ impl ApplicationHandler for App {
                     let stats = debug::stats_text(
                         &report,
                         self.camera.position(),
+                        self.player.mode(),
                         self.selected,
                         renderer.triangle_count(),
                         self.debug.vsync,
@@ -258,11 +276,21 @@ impl ApplicationHandler for App {
                         .calling_window_system(|| renderer.window().set_title(&title));
                 }
 
-                // dt：移动距离 = 速度 × dt，这样帧率高低不影响移动速度。
-                // 窗口最小化或被挡住时渲染会暂停，恢复后的第一帧可能隔了好几秒，
-                // 所以移动用的 dt 设个上限，免得相机一下子瞬移出去。
-                let dt = frame_time.min(MAX_FRAME_DT);
-                self.camera.fly(self.keys.move_input(), dt);
+                // 物理用固定步长：这一帧的时间攒够几步就跑几步（最多 5 步），每步 1/60 秒。
+                // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
+                let input = self.keys.move_input();
+                for _ in 0..self.timestep.advance(frame_time) {
+                    player::update(
+                        &mut self.player,
+                        &self.world,
+                        &input,
+                        self.camera.yaw(),
+                        PHYSICS_DT,
+                    );
+                }
+                // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
+                self.camera
+                    .set_position(self.player.interpolated_eye(self.timestep.alpha()));
                 // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());
@@ -297,12 +325,6 @@ impl ApplicationHandler for App {
             self.camera.rotate(dx as f32, dy as f32);
         }
     }
-}
-
-/// 相机起点：站在原点那一列方块的正中间、地面上。地面那一格的顶面是 `ground + 1`，脚踩在顶面上。
-fn start_position() -> Vec3 {
-    let ground = terrain::surface_height(WORLD_SEED, 0, 0) as f32;
-    player::eye_above_feet(Vec3::new(0.5, ground + 1.0, 0.5))
 }
 
 /// 给每个有网格的区块生成网格并上传到 GPU，日志里记下花了多久。

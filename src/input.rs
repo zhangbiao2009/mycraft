@@ -3,7 +3,7 @@
 use winit::keyboard::KeyCode;
 use winit::window::{CursorGrabMode, Window};
 
-use crate::camera::MoveInput;
+use crate::player::MoveInput;
 
 /// 哪些移动键正被按着。按下时设为 true，松开时设为 false。
 #[derive(Default)]
