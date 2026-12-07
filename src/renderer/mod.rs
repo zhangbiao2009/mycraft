@@ -225,7 +225,7 @@ impl Renderer {
     /// 没有东西可画，也就不用建缓冲、不用多一次 draw call。
     pub fn set_chunk_mesh(&mut self, chunk_pos: IVec2, vertices: &[Vertex], indices: &[u32]) {
         if indices.is_empty() {
-            self.meshes.remove(&chunk_pos);
+            self.remove_chunk_mesh(chunk_pos);
             return;
         }
         let vertex_buffer = self
@@ -248,6 +248,14 @@ impl Renderer {
             index_count: indices.len() as u32,
         };
         self.meshes.insert(chunk_pos, mesh);
+    }
+
+    /// 删掉区块 `chunk_pos` 的网格（区块卸载了）。
+    ///
+    /// 不用手动释放显存：`Mesh` 里的 `wgpu::Buffer` 被 drop 时，wgpu 会释放它占的 GPU 内存
+    /// （如果 GPU 还在用这一帧的缓冲，就等它用完再释放）。
+    pub fn remove_chunk_mesh(&mut self, chunk_pos: IVec2) {
+        self.meshes.remove(&chunk_pos);
     }
 
     pub fn window(&self) -> &Window {

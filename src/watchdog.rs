@@ -51,6 +51,8 @@ pub enum Stage {
     Present,
     /// 挖、放方块以后重建网格。
     Remesh,
+    /// 按玩家的位置加载、卸载区块：生成方块数据和网格，上传到 GPU 或者删掉。
+    Load,
     /// 调用窗口系统：改标题、锁定或放开鼠标。这几步要和 X 服务器来回通信，服务器不回话就会卡住。
     WindowSystem,
     /// 调试版按 F12 故意卡住，用来检查看门狗。
@@ -59,7 +61,7 @@ pub enum Stage {
 
 impl Stage {
     /// 所有阶段，下标就是 `stage as u8` 的值：原子变量里存的是这个数，读回来时用它查表。
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 10] = [
         Stage::Waiting,
         Stage::Update,
         Stage::Configure,
@@ -67,6 +69,7 @@ impl Stage {
         Stage::Draw,
         Stage::Present,
         Stage::Remesh,
+        Stage::Load,
         Stage::WindowSystem,
         Stage::SimulatedHang,
     ];
@@ -81,6 +84,7 @@ impl Stage {
             Stage::Draw => "recording and submitting draw commands",
             Stage::Present => "presenting the frame",
             Stage::Remesh => "remeshing after a block edit",
+            Stage::Load => "loading and unloading chunks around the player",
             Stage::WindowSystem => "calling the window system (title or mouse grab)",
             Stage::SimulatedHang => "simulated hang (F12)",
         }

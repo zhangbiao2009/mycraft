@@ -5,18 +5,18 @@
 
 pub mod block;
 pub mod chunk;
+pub mod loader;
 pub mod mesher;
 pub mod noise;
 pub mod terrain;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::{IVec2, IVec3};
 
 use crate::world::block::{Block, Face};
 use crate::world::chunk::{CHUNK_HEIGHT, Chunk, split_block_pos};
 use crate::world::mesher::{Vertex, mesh_chunk, neighbor_index};
-use crate::world::terrain::generate_chunk;
 
 /// 渲染距离 R：以相机所在的区块为中心，画 (2R + 1)² 个区块。R = 8 时是 17 × 17 = 289 个。
 pub const RENDER_DISTANCE: i32 = 8;
@@ -29,26 +29,110 @@ fn chunks_in_radius(center: IVec2, radius: i32) -> impl Iterator<Item = IVec2> {
         .flat_map(move |dz| (-radius..=radius).map(move |dx| center + IVec2::new(dx, dz)))
 }
 
-/// 已经生成好的方块数据，按区块坐标存放。
+/// 世界：方块数据、哪些区块已经加载了，还有玩家改过的方块。
+///
+/// 一个区块要走两步才算"加载了"：
+/// 1. 方块数据：按种子生成出来，存进来（`insert_chunk`）；
+/// 2. 网格：它和周围 8 个邻居的数据都齐了，才能建网格；建好以后记下来（`mark_meshed`）。
+///
+/// 只有走完第 2 步的区块算加载了：看得见、选得中、改得了，碰撞时按里面的方块算。
+/// 只有数据的区块看不见，当作没加载：碰撞时是实心，拾取时是空气。
+///
+/// 规矩：**有网格的区块，3×3 的数据一定都在**（挖方块以后重建网格要用）。
+/// `mark_meshed` 和 `remove_chunk` 都会检查这一条。
 pub struct World {
+    seed: u32,
+    /// 已经生成的方块数据，按区块坐标存放。
     chunks: HashMap<IVec2, Chunk>,
+    /// 网格已经建好的区块：只有它们算"加载了"。
+    meshed: HashSet<IVec2>,
+    /// 玩家改过的方块：区块坐标 → (区块内坐标 → 方块)。区块卸载以后还留着，重新生成时放回去。
+    edits: HashMap<IVec2, HashMap<IVec3, Block>>,
 }
 
 impl World {
-    /// 生成以 `center` 为中心、半径 `render_distance + 1` 的全部区块数据。
+    /// 什么都还没加载的空世界。
+    pub fn new(seed: u32) -> World {
+        World {
+            seed,
+            chunks: HashMap::new(),
+            meshed: HashSet::new(),
+            edits: HashMap::new(),
+        }
+    }
+
+    /// 生成以 `center` 为中心的世界：半径 `render_distance` 以内的区块全部加载，
+    /// 方块数据多生成一圈（半径 `render_distance + 1`）。
     ///
     /// 为什么数据要比网格多一圈：区块边上的面挨着邻居区块里的方块，生成网格时要看邻居。
     /// 最外面那一圈只当邻居用、不画，这样要画的每个区块，3×3 邻居都是齐的。
+    ///
+    /// 和游戏里每帧的加载是同一套代码（`loader::load_around`），只是不限数量，一次加载齐。
     pub fn generate(seed: u32, center: IVec2, render_distance: i32) -> World {
-        let chunks = chunks_in_radius(center, render_distance + 1)
-            .map(|pos| (pos, generate_chunk(seed, pos)))
-            .collect();
-        World { chunks }
+        let mut world = World::new(seed);
+        loader::load_around(&mut world, center, render_distance, usize::MAX);
+        world
+    }
+
+    /// 世界种子：区块卸载以后再生成，要用同一个种子才能得到同样的地形。
+    pub fn seed(&self) -> u32 {
+        self.seed
     }
 
     /// 一共有多少个区块的数据。
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    /// 有多少个区块加载了（网格建好了）。标题栏显示的就是它。
+    pub fn meshed_count(&self) -> usize {
+        self.meshed.len()
+    }
+
+    /// `chunk_pos` 这个区块有没有方块数据。
+    pub fn has_data(&self, chunk_pos: IVec2) -> bool {
+        self.chunks.contains_key(&chunk_pos)
+    }
+
+    /// 所有有方块数据的区块。
+    pub fn data_chunks(&self) -> impl Iterator<Item = IVec2> + '_ {
+        self.chunks.keys().copied()
+    }
+
+    /// 存下刚生成的区块 `chunk`，再把玩家在这个区块里改过的方块放回去：
+    /// 区块卸载以后再生成，按种子生成出来的是原来的地形，改动要从清单里补上。
+    pub fn insert_chunk(&mut self, chunk_pos: IVec2, mut chunk: Chunk) {
+        if let Some(edits) = self.edits.get(&chunk_pos) {
+            for (&local, &block) in edits {
+                chunk.set(local, block);
+            }
+        }
+        self.chunks.insert(chunk_pos, chunk);
+    }
+
+    /// 删掉 `chunk_pos` 的方块数据（卸载）。改动清单不删：重新生成时还要放回去。
+    ///
+    /// 它和 8 个邻居都不能有网格，否则就破坏了"有网格的区块，3×3 的数据一定都在"。
+    pub fn remove_chunk(&mut self, chunk_pos: IVec2) {
+        assert!(
+            chunks_in_radius(chunk_pos, 1).all(|pos| !self.is_meshed(pos)),
+            "chunk {chunk_pos} is still needed by a meshed chunk"
+        );
+        self.chunks.remove(&chunk_pos);
+    }
+
+    /// `chunk_pos` 的网格建好了：从现在起它算加载了。它和 8 个邻居的数据必须都在。
+    pub fn mark_meshed(&mut self, chunk_pos: IVec2) {
+        assert!(
+            self.neighborhood(chunk_pos).is_some(),
+            "chunk {chunk_pos} cannot be meshed without the data of its 3x3 neighborhood"
+        );
+        self.meshed.insert(chunk_pos);
+    }
+
+    /// `chunk_pos` 的网格删掉了：从现在起它算没加载（数据还在）。
+    pub fn unmark_meshed(&mut self, chunk_pos: IVec2) {
+        self.meshed.remove(&chunk_pos);
     }
 
     /// 以 `chunk_pos` 为中心的 3×3 个区块，按 `mesher::mesh_chunk` 要求的顺序排好。
@@ -62,14 +146,15 @@ impl World {
         Some(chunks)
     }
 
-    /// `chunk_pos` 这个区块有没有网格：3×3 个区块都有数据，才生成得了它的网格。
+    /// `chunk_pos` 这个区块加载了没有：网格建好了（`mark_meshed`）才算。
     ///
-    /// 最外一圈缺邻居，只有数据、没有网格，当作"没加载"：它只是给网格生成器当邻居用的，
-    /// 画面上看不见。如果它也能选中、能改，飞到世界边上时就会选中、挖掉看不见的方块。
+    /// 只有数据、还没有网格的区块（最外一圈，或者还没轮到建网格的）当作"没加载"：
+    /// 画面上看不见它。如果它也能选中、能改，就会选中、挖掉看不见的方块。
     ///
-    /// 这也正是 spec 里"玩家所在区块和它的 3×3 邻居加载完了"的条件（见 `player::update`）。
+    /// 有网格就说明 3×3 的数据都在，所以这也正是 spec 里"玩家所在区块和它的 3×3 邻居加载完了"的条件
+    /// （见 `player::update`）。
     pub fn is_meshed(&self, chunk_pos: IVec2) -> bool {
-        self.neighborhood(chunk_pos).is_some()
+        self.meshed.contains(&chunk_pos)
     }
 
     /// 这一列最高的实心方块的 y。这一列没加载或者全是空气时返回 `None`。
@@ -79,15 +164,12 @@ impl World {
             .find(|&y| self.block(IVec3::new(x, y, z)).is_some_and(Block::is_solid))
     }
 
-    /// 所有有网格的区块。
-    pub fn meshed_chunks(&self) -> impl Iterator<Item = IVec2> {
-        self.chunks
-            .keys()
-            .copied()
-            .filter(|&pos| self.is_meshed(pos))
+    /// 所有加载了（有网格）的区块。
+    pub fn meshed_chunks(&self) -> impl Iterator<Item = IVec2> + '_ {
+        self.meshed.iter().copied()
     }
 
-    /// 生成 `chunk_pos` 这个区块的网格。没有网格的区块（最外一圈、没生成的）返回 `None`。
+    /// 生成 `chunk_pos` 这个区块的网格。它和 8 个邻居的数据不全时返回 `None`。
     pub fn mesh(&self, chunk_pos: IVec2) -> Option<(Vec<Vertex>, Vec<u32>)> {
         let neighbors = self.neighborhood(chunk_pos)?;
         Some(mesh_chunk(chunk_pos, neighbors))
@@ -123,6 +205,11 @@ impl World {
             .expect("every meshed chunk has data");
         let old = chunk.get(local);
         chunk.set(local, block);
+        // 记进改动清单：这个区块卸载以后再生成时，要把这一格改回来。
+        self.edits
+            .entry(chunk_pos)
+            .or_default()
+            .insert(local, block);
 
         // 这一格的 6 个面各挨着一格：挨着的那一格在别的区块里，那个区块也要重建。
         // 上下两面挨着的格子总在同一个区块里（区块在 y 方向不分块）。
@@ -150,6 +237,7 @@ mod tests {
     use crate::world::block::{Block, Face};
     use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, chunk_origin, split_block_pos};
     use crate::world::mesher::{mesh_chunk, neighbor_index};
+    use crate::world::terrain::generate_chunk;
     use glam::IVec3;
     use std::collections::HashSet;
 
@@ -300,7 +388,6 @@ mod tests {
     #[test]
     fn digging_on_a_chunk_border_updates_both_meshes() {
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
-        let faces = |world: &World, pos: IVec2| world.mesh(pos).unwrap().1.len() / 6;
         let (center, west) = (IVec2::ZERO, IVec2::new(-1, 0));
         let before = (faces(&world, center), faces(&world, west));
         // 挖掉区块 (0, 0) 最西边一列地下深处的一块石头：自己区块里露出 5 个面（上、下、南、北、东），
@@ -319,6 +406,115 @@ mod tests {
         world.set_block(IVec3::new(0, 120, 0), Block::Planks);
         assert_eq!(world.highest_solid(0, 0), Some(120));
         assert_eq!(world.highest_solid(1000, 0), None);
+    }
+
+    /// 加载时按世界自己的种子生成：区块卸载以后再生成，才是原来的地形。
+    #[test]
+    fn chunks_are_generated_with_the_world_seed() {
+        let seed = 7;
+        let world = World::generate(seed, IVec2::ZERO, 1);
+        assert_eq!(world.seed(), seed);
+        for pos in chunks_in_radius(IVec2::ZERO, 2) {
+            assert!(world.chunks[&pos] == generate_chunk(seed, pos), "{pos}");
+        }
+    }
+
+    #[test]
+    fn a_chunk_with_all_its_data_but_no_mesh_is_not_loaded() {
+        let mut world = World::new(SEED);
+        assert_eq!((world.chunk_count(), world.meshed_count()), (0, 0));
+        for pos in chunks_in_radius(IVec2::ZERO, 1) {
+            world.insert_chunk(pos, generate_chunk(SEED, pos));
+        }
+        let stone = IVec3::new(5, DEEP, 5);
+        assert!(world.has_data(IVec2::ZERO));
+        assert!(!world.is_meshed(IVec2::ZERO));
+        assert_eq!(world.block(stone), None); // 碰撞时实心、拾取时空气
+        world.mark_meshed(IVec2::ZERO);
+        assert!(world.is_meshed(IVec2::ZERO));
+        assert_eq!(world.block(stone), Some(Block::Stone));
+        assert_eq!(world.meshed_count(), 1);
+    }
+
+    #[test]
+    fn unmarking_a_mesh_unloads_the_chunk_but_keeps_its_data() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        world.unmark_meshed(IVec2::ZERO);
+        assert!(!world.is_meshed(IVec2::ZERO));
+        assert_eq!(world.block(IVec3::new(5, DEEP, 5)), None);
+        assert_eq!(world.meshed_count(), 8);
+        assert!(!world.meshed_chunks().any(|pos| pos == IVec2::ZERO));
+        assert!(world.has_data(IVec2::ZERO));
+    }
+
+    #[test]
+    fn edits_are_put_back_when_a_chunk_is_generated_again() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let dug = IVec3::new(5, DEEP, 5);
+        let placed = IVec3::new(6, 120, 6);
+        world.set_block(dug, Block::Air).unwrap();
+        world.set_block(placed, Block::Stone).unwrap();
+        world.set_block(placed, Block::Planks).unwrap(); // 同一格改两次，以最后一次为准
+        for pos in chunks_in_radius(IVec2::ZERO, 1) {
+            world.unmark_meshed(pos);
+        }
+        world.remove_chunk(IVec2::ZERO);
+        assert!(!world.has_data(IVec2::ZERO));
+        world.insert_chunk(IVec2::ZERO, generate_chunk(SEED, IVec2::ZERO));
+        world.mark_meshed(IVec2::ZERO);
+        assert_eq!(world.block(dug), Some(Block::Air));
+        assert_eq!(world.block(placed), Some(Block::Planks));
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_chunk_without_all_its_neighbors_data_cannot_be_meshed() {
+        let mut world = World::new(SEED);
+        world.insert_chunk(IVec2::ZERO, generate_chunk(SEED, IVec2::ZERO));
+        world.mark_meshed(IVec2::ZERO);
+    }
+
+    #[test]
+    #[should_panic]
+    fn data_next_to_a_meshed_chunk_cannot_be_removed() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        world.remove_chunk(IVec2::new(2, 0)); // 区块 (1, 0) 有网格，它要用 (2, 0) 的数据
+    }
+
+    /// 区块 (1, 0) 最东边挖一个洞，这时区块 (2, 0) 还没有网格。之后建它的网格，要按挖过以后的数据建：
+    /// 洞深埋在地下、四周都是石头，它的东侧壁是区块 (2, 0) 的一个面，比没挖过时正好多 1 个。
+    #[test]
+    fn a_chunk_meshed_after_an_edit_next_to_it_shows_the_edit() {
+        let hole = IVec3::new(31, DEEP, 7); // 区块 (1, 0) 最东边一列
+        let east = IVec2::new(2, 0);
+        // 有网格的是 x 方向的区块 -1..=1；区块 (2, 0) 只有数据。
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        world.set_block(hole, Block::Air).unwrap();
+        let changes = loader::load_around(&mut world, IVec2::new(1, 0), 1, usize::MAX);
+        assert!(changes.meshed.contains(&east));
+        assert_eq!(world.block(hole), Some(Block::Air));
+        let untouched = World::generate(SEED, IVec2::new(1, 0), 1);
+        assert_eq!(faces(&world, east), faces(&untouched, east) + 1);
+        assert_eq!(faces(&world, east), brute_force_faces(&world, east));
+    }
+
+    #[test]
+    fn a_border_edit_still_shows_on_both_sides_after_walking_away_and_back() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let border = IVec3::new(0, DEEP, 7); // 区块 (0, 0) 最西边一列，挨着区块 (-1, 0)
+        world.set_block(border, Block::Air).unwrap();
+        let sides = [IVec2::ZERO, IVec2::new(-1, 0)];
+        let expected = sides.map(|pos| faces(&world, pos));
+        loader::load_around(&mut world, IVec2::new(20, 0), 1, usize::MAX);
+        assert!(sides.iter().all(|&pos| !world.has_data(pos)));
+        loader::load_around(&mut world, IVec2::ZERO, 1, usize::MAX);
+        assert_eq!(world.block(border), Some(Block::Air));
+        assert_eq!(sides.map(|pos| faces(&world, pos)), expected);
+    }
+
+    /// 区块 `pos` 的网格里有几个面（每个面 2 个三角形、6 个索引）。
+    fn faces(world: &World, pos: IVec2) -> usize {
+        world.mesh(pos).unwrap().1.len() / 6
     }
 
     /// 数一个区块里看得见的面：每个面挨着的那一格，用世界坐标到 `world.chunks` 里直接查。

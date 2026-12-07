@@ -23,6 +23,7 @@ use crate::renderer::Renderer;
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::block::Block;
+use crate::world::loader::{self, MESHES_PER_FRAME};
 use crate::world::{RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
@@ -51,7 +52,7 @@ const SIMULATED_HANG: std::time::Duration = std::time::Duration::from_secs(15);
 /// 渲染器里持有窗口，所以 App 不用另外保存窗口。
 pub struct App {
     renderer: Option<Renderer>,
-    /// 方块数据。挖、放方块时改它，再按它重建网格。
+    /// 方块数据，以及哪些区块加载了。挖、放方块时改它，再按它重建网格；每帧跟着玩家加载、卸载区块。
     world: World,
     /// 玩家的物理状态（位置、速度、行走 / 飞行）。相机每帧跟着玩家的眼睛走。
     player: Player,
@@ -73,8 +74,8 @@ pub struct App {
 }
 
 impl App {
-    /// 生成以原点为中心的世界。方块数据比网格多一圈（见 `World::generate`），
-    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成。
+    /// 开局先把以原点为中心的区块一次加载齐（见 `World::generate`），再算出生点。
+    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载（见 `RedrawRequested`）。
     pub fn new(heartbeat: Arc<Heartbeat>) -> App {
         let start = Instant::now();
         let world = World::generate(WORLD_SEED, IVec2::ZERO, RENDER_DISTANCE);
@@ -268,6 +269,7 @@ impl ApplicationHandler for App {
                         self.camera.position(),
                         self.player.mode(),
                         self.selected,
+                        self.world.meshed_count(),
                         renderer.triangle_count(),
                         self.debug.vsync,
                     );
@@ -288,6 +290,14 @@ impl ApplicationHandler for App {
                         PHYSICS_DT,
                     );
                 }
+
+                // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
+                load_chunks(
+                    &mut self.world,
+                    renderer,
+                    &self.heartbeat,
+                    self.player.chunk(),
+                );
                 // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
                 self.camera
                     .set_position(self.player.interpolated_eye(self.timestep.alpha()));
@@ -330,16 +340,43 @@ impl ApplicationHandler for App {
 /// 给每个有网格的区块生成网格并上传到 GPU，日志里记下花了多久。
 fn upload_meshes(world: &World, renderer: &mut Renderer) {
     let start = Instant::now();
-    let (mut chunks, mut vertices) = (0, 0);
-    for pos in world.meshed_chunks() {
-        vertices += upload_mesh(world, renderer, pos);
-        chunks += 1;
-    }
+    let vertices: usize = world
+        .meshed_chunks()
+        .map(|pos| upload_mesh(world, renderer, pos))
+        .sum();
     log::info!(
-        "Meshes: {chunks} chunks, {vertices} vertices, {} triangles in {} ms",
+        "Meshes: {} chunks, {vertices} vertices, {} triangles in {} ms",
+        world.meshed_count(),
         renderer.triangle_count(),
         start.elapsed().as_millis()
     );
+}
+
+/// 以 `center`（玩家脚下的区块）为中心加载、卸载区块（规则见 `world::loader`）：
+/// 先删掉卸载了的网格（释放显存），再给新加载的区块建网格、上传。
+/// 每帧最多建 `MESHES_PER_FRAME` 个，剩下的下一帧接着补，不会一下子卡住。
+/// 这期间 `heartbeat` 的阶段是 `Load`，卡在这里时看门狗的日志能看出来。
+///
+/// 和 `edit_block` 一样写成自由函数：`renderer` 借用着 `self.renderer` 时，只能分别借用别的字段。
+fn load_chunks(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, center: IVec2) {
+    heartbeat.enter(Stage::Load);
+    let start = Instant::now();
+    let changes = loader::load_around(world, center, RENDER_DISTANCE, MESHES_PER_FRAME);
+    for &pos in &changes.unloaded {
+        renderer.remove_chunk_mesh(pos);
+    }
+    for &pos in &changes.meshed {
+        upload_mesh(world, renderer, pos);
+    }
+    if !changes.meshed.is_empty() || !changes.unloaded.is_empty() {
+        log::debug!(
+            "Loaded {} chunks, unloaded {} in {:.2} ms",
+            changes.meshed.len(),
+            changes.unloaded.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    heartbeat.enter(Stage::Update);
 }
 
 /// 生成区块 `pos` 的网格并上传到 GPU，替换掉旧的。返回顶点数。

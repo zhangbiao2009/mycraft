@@ -78,20 +78,22 @@ impl FrameStats {
 }
 
 /// 标题栏里的统计文字，例如
-/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 8704 triangles | VSync on`。
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 289 chunks | 8704 triangles | VSync on`。
 ///
-/// `position` 是玩家（相机）的位置，`mode` 是行走还是飞行，`selected` 是数字键选中、右键要放的方块。
+/// `position` 是玩家（相机）的位置，`mode` 是行走还是飞行，`selected` 是数字键选中、右键要放的方块，
+/// `chunks` 是已经加载了（网格建好了）的区块数。
 pub fn stats_text(
     report: &FrameReport,
     position: Vec3,
     mode: Mode,
     selected: Block,
+    chunks: usize,
     triangles: u32,
     vsync: bool,
 ) -> String {
     let vsync = if vsync { "on" } else { "off" };
     format!(
-        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {triangles} triangles | VSync {vsync}",
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {chunks} chunks | {triangles} triangles | VSync {vsync}",
         report.fps,
         report.frame_ms,
         position.x,
@@ -166,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_text_shows_fps_frame_time_position_mode_block_triangles_and_vsync() {
+    fn stats_text_shows_fps_frame_time_position_mode_block_chunks_triangles_and_vsync() {
         let report = FrameReport {
             fps: 64.0,
             frame_ms: 15.625,
@@ -177,14 +179,15 @@ mod tests {
                 Vec3::new(0.5, 66.62, -3.27),
                 Mode::Walk,
                 Block::Planks,
+                289,
                 8704,
                 true
             ),
-            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 8704 triangles | VSync on"
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 289 chunks | 8704 triangles | VSync on"
         );
         assert_eq!(
-            stats_text(&report, Vec3::ZERO, Mode::Fly, Block::Grass, 0, false),
-            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 triangles | VSync off"
+            stats_text(&report, Vec3::ZERO, Mode::Fly, Block::Grass, 0, 0, false),
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 chunks | 0 triangles | VSync off"
         );
     }
 }
