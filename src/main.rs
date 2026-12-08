@@ -6,6 +6,7 @@ mod app;
 mod body;
 mod camera;
 mod collision;
+mod combat;
 mod debug;
 mod frustum;
 mod hash;

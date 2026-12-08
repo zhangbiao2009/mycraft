@@ -245,8 +245,13 @@ impl Renderer {
     }
 
     /// 换上这一帧所有怪物的顶点（世界坐标，见 mobs/model.rs）。
-    pub fn set_entities(&mut self, vertices: &[EntityVertex]) {
-        self.entities.set(&self.device, &self.queue, vertices);
+    pub fn set_mobs(&mut self, vertices: &[EntityVertex]) {
+        self.entities.set_mobs(&self.device, &self.queue, vertices);
+    }
+
+    /// 换上这一帧右手里那把剑的顶点（已经换到世界坐标，见 `mobs::model::sword_vertices`）。
+    pub fn set_sword(&mut self, vertices: &[EntityVertex]) {
+        self.entities.set_sword(&self.device, &self.queue, vertices);
     }
 
     /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
@@ -446,32 +451,15 @@ impl Renderer {
                 label: Some("frame encoder"),
             });
         {
-            // render pass：一段往同一组目标纹理上画东西的命令。
-            // 颜色：load = Clear，开始时先用 SKY_COLOR 把整张纹理填满，这就是"清屏"；
-            //       store = Store，画完以后把结果保存下来，用来显示。
-            // 深度：每帧开始时清成 1.0（最远），这样第一个画上去的东西一定能通过深度测试；
-            //       画完就不再需要深度了，所以 store = Discard，省掉写回内存。
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(SKY_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+            // 第一个 pass：方块、怪物、准星和选中框。
+            // 颜色 load = Clear：开始时先用 SKY_COLOR 把整张纹理填满，这就是"清屏"。
+            let mut pass = begin_pass(
+                &mut encoder,
+                "main pass",
+                &view,
+                &self.depth_view,
+                wgpu::LoadOp::Clear(SKY_COLOR),
+            );
             // 管线和 bind group（相机、贴图）所有区块都一样，只设一次；
             // 然后视锥里的每个区块换上自己的顶点、索引缓冲，各画一次。
             pass.set_pipeline(
@@ -493,11 +481,28 @@ impl Renderer {
             self.drawn = drawn;
             // 怪物：和方块一样做深度测试、写深度，被方块挡住的部分不画。
             // 它用的 bind group 0（相机矩阵）上面已经设好了。
-            self.entities.draw(&mut pass);
-            // 准星和选中框最后画：选中框要和已经画好的方块比深度，准星要盖在所有东西上面。
+            self.entities.draw_mobs(&mut pass);
+            // 准星和选中框：选中框要和已经画好的方块比深度，准星要盖在方块和怪物上面。
             // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
             self.overlay.draw(&mut pass);
-            // 心和闪屏盖在最上面。闪屏也会盖住准星，不过只是半透明的红，准星还看得见。
+        }
+        {
+            // 第二个 pass：右手里的剑，和盖在最上面的闪屏、心。
+            // 颜色 load = Load：接着第一个 pass 画好的画面往上画，不清屏。
+            // 深度照样重新清成 1.0（见 `begin_pass`）。剑离眼睛 0.7–1.3 格，比玩家身体的半宽（0.3）远得多，
+            // 贴着墙站时，剑的一大半其实在墙"里面"；要是还用方块留下的深度，这一半就被墙挡住了。
+            // 清掉以后剑只和自己比深度，永远画在世界的前面。
+            let mut pass = begin_pass(
+                &mut encoder,
+                "hand pass",
+                &view,
+                &self.depth_view,
+                wgpu::LoadOp::Load,
+            );
+            // bind group 不会从上一个 pass 带过来，要重新设（剑用里面的相机矩阵）。
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            self.entities.draw_sword(&mut pass);
+            // 心和闪屏盖在最上面：受伤闪红也盖住剑。闪屏也会盖住准星，不过只是半透明的红，准星还看得见。
             self.hud.draw(&mut pass);
         }
         self.queue.submit([encoder.finish()]);
@@ -512,4 +517,40 @@ impl Renderer {
         self.queue.present(frame);
         true
     }
+}
+
+/// 开一个往 `view` 上画的 render pass（一段往同一组目标纹理上画东西的命令）。
+///
+/// - 颜色：开始时按 `color_load` 处理（`Clear` 填满一种颜色 / `Load` 接着已有的画面画），
+///   store = Store，画完以后把结果保存下来，用来显示；
+/// - 深度：开始时清成 1.0（最远），这样第一个画上去的东西一定能通过深度测试；
+///   画完就不再需要深度了，所以 store = Discard，省掉写回内存。
+fn begin_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    color_load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: color_load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
 }

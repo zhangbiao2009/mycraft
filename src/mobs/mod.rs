@@ -39,6 +39,15 @@
 //! 玩家复活时，移除复活点 16 格以内的怪物，免得一复活就被围住。
 //! "复活"这件事发生在 `player::update` 里面，`Mobs` 看不到，所以每一步记下玩家是不是死着：
 //! 上一步还死着、这一步活了，就是刚复活。
+//!
+//! ## 挨剑（`Mobs::swing`）
+//!
+//! 从眼睛沿视线射一条射线，和每个没在倒下的怪物的碰撞盒求交（见 combat.rs），
+//! 取 `reach` 以内最近的那个：扣 5 点血、变红 0.3 秒、沿视线的水平方向击退。
+//! 泥巴人 20 点血，4 下砍死。砍死的那一下击杀数加 1，然后它向自己的左边倒下（0.5 秒转 90°，
+//! 一直是红的），倒完就移除。倒下的时候不追、不打、不再受伤，射线也直接穿过它
+//! （不挡住后面的活怪物；只对着它时这一下什么也不做，不挖它身后的方块）；
+//! 但还受重力，致命一击的击退也照常衰减，所以会被推着倒下。
 
 pub mod model;
 
@@ -49,6 +58,7 @@ use glam::{IVec3, Vec3};
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
+use crate::combat::{Sword, ray_aabb};
 use crate::player::Player;
 use crate::rng::Rng;
 use crate::world::World;
@@ -72,9 +82,10 @@ const WANDER_MAX: f32 = 6.0;
 const REACH_MARGIN: f32 = 0.3;
 /// 打一下以后隔多久（秒）才能再打。
 const ATTACK_COOLDOWN: f32 = 1.0;
-/// 泥巴人碰撞盒的宽和高。（生命值 20 等 M9c 有了剑、有东西扣它时再加。）
+/// 泥巴人碰撞盒的宽和高、生命值。
 const MUDLING_WIDTH: f32 = 0.7;
 const MUDLING_HEIGHT: f32 = 1.6;
+const MUDLING_HEALTH: u32 = 20;
 /// 一步里水平移动超过这么多格才算"在走"（四肢摆不摆用它判断）。
 const MOVING_EPSILON: f32 = 1e-4;
 /// 走路时四肢最多摆多少（弧度）。
@@ -96,10 +107,32 @@ const HIT_DAMAGE: u32 = 2;
 const HIT_PUSH: f32 = 6.0;
 const HIT_UP: f32 = 5.0;
 
+/// 剑砍一下：伤害、水平击退速度、向上的速度（格/秒）。
+const SWORD_DAMAGE: u32 = 5;
+const STRIKE_PUSH: f32 = 8.0;
+const STRIKE_UP: f32 = 5.0;
+/// 被砍中以后身体红多久（秒）。
+const RED_TIME: f32 = 0.3;
+/// 死了以后倒下要多久（秒），倒完就移除。
+const FALL_TIME: f32 = 0.5;
+
 /// 怪物的种类。M9b 只有泥巴人，M9d 再加火药桶。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
     Mudling,
+}
+
+/// 挥一下剑的结果（见 `Mobs::swing`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swing {
+    /// 没对着怪物：调用方照常挖方块。
+    Miss,
+    /// 对着怪物，但剑还在冷却：只挥剑，不扣血，也不挖它身后的方块。
+    Cooldown,
+    /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，也不挖它身后的方块。
+    Falling,
+    /// 砍中了，怪物还剩 `health` 点血（0 就是砍死了）。
+    Hit { health: u32 },
 }
 
 /// 怪物现在在干什么。
@@ -131,13 +164,19 @@ struct Mob {
     bumped: bool,
     /// 攻击还要冷却多久（秒）。
     cooldown: f32,
+    /// 还剩多少点血。
+    health: u32,
+    /// 被砍中以后还要红多久（秒）。
+    red_left: f32,
+    /// 死了以后倒下了多久（秒）；活着时是 `None`。
+    dying: Option<f32>,
 }
 
 impl Mob {
     /// 脚底在 `feet` 的新怪物。一开始是"游荡、这次决定还剩 0 秒"，第一步就会做决定。
     fn new(kind: MobKind, feet: Vec3) -> Mob {
-        let (width, height) = match kind {
-            MobKind::Mudling => (MUDLING_WIDTH, MUDLING_HEIGHT),
+        let (width, height, health) = match kind {
+            MobKind::Mudling => (MUDLING_WIDTH, MUDLING_HEIGHT, MUDLING_HEALTH),
         };
         Mob {
             kind,
@@ -147,6 +186,9 @@ impl Mob {
             behavior: Behavior::DECIDE_NOW,
             bumped: false,
             cooldown: 0.0,
+            health,
+            red_left: 0.0,
+            dying: None,
         }
     }
 
@@ -156,6 +198,27 @@ impl Mob {
 
     fn is_chasing(&self) -> bool {
         matches!(self.behavior, Behavior::Chase)
+    }
+
+    /// 倒完了，该移除了。
+    fn fallen(&self) -> bool {
+        self.dying.is_some_and(|time| time >= FALL_TIME)
+    }
+
+    /// 被剑砍中（视线方向 `look`）：扣血、变红、沿视线的水平方向击退，血到 0 就开始倒下。
+    /// 返回还剩多少血。
+    fn strike(&mut self, look: Vec3) -> u32 {
+        self.health = self.health.saturating_sub(SWORD_DAMAGE);
+        self.red_left = RED_TIME;
+        // 正对着上下看时没有水平方向：只往上弹，不会算出 NaN。
+        self.body.knock(
+            horizontal(look).normalize_or_zero() * STRIKE_PUSH,
+            STRIKE_UP,
+        );
+        if self.health == 0 {
+            self.dying = Some(0.0);
+        }
+        self.health
     }
 
     /// 画这个怪物用的姿势：位置在上一步和这一步之间按 `alpha`（0..1）插值，画面才平滑。
@@ -168,11 +231,18 @@ impl Mob {
         } else {
             0.0
         };
+        // 倒下的时候一直是红的，四肢不摆（就算被击退推着滑）。
+        let (red, fall, swing) = match self.dying {
+            Some(time) => (true, (time / FALL_TIME).min(1.0), 0.0),
+            None => (self.red_left > 0.0, 0.0, swing),
+        };
         Pose {
             kind: self.kind,
             feet: self.body.interpolated_feet(alpha),
             yaw: self.yaw,
             swing,
+            red,
+            fall,
         }
     }
 
@@ -187,6 +257,13 @@ impl Mob {
     ) -> bool {
         // 先记下现在的位置：渲染时从这里插值到这一步走完的位置（见 `pose`）。
         self.body.begin_step();
+        // 倒下的时候自己不走、不打，只受重力和击退。
+        if let Some(time) = &mut self.dying {
+            *time += dt;
+            self.body.walk(Vec3::ZERO, false, dt, is_solid);
+            return false;
+        }
+        self.red_left = (self.red_left - dt).max(0.0);
         // 怪物指向玩家的水平向量。
         let to_player = target.map(|player| horizontal(feet_of(player) - self.body.feet()));
         // 已经够得着玩家了（见 `touches`）：追的时候就站住打，不往玩家身体里钻。
@@ -283,6 +360,8 @@ pub struct Mobs {
     spawn_timer: f32,
     /// 上一步结束时玩家是不是死着（见模块注释"生成和消失"）。
     player_was_dead: bool,
+    /// 一共砍死了几个。
+    kills: u32,
 }
 
 impl Mobs {
@@ -294,7 +373,43 @@ impl Mobs {
             enabled: true,
             spawn_timer: 0.0,
             player_was_dead: false,
+            kills: 0,
         }
+    }
+
+    pub fn kills(&self) -> u32 {
+        self.kills
+    }
+
+    /// 从眼睛 `eye` 沿视线 `look` 挥一下剑：`reach` 以内最近的、没在倒下的怪物挨砍（见模块注释）。
+    /// `sword` 还在冷却时对着怪物也不扣血；砍中了才开始冷却（挥空、挖方块都不算）。
+    pub fn swing(&mut self, eye: Vec3, look: Vec3, reach: f32, sword: &mut Sword) -> Swing {
+        // 射线从眼睛到这个怪物的碰撞盒有多远；在 reach 以外就算没对着。
+        let distance = |mob: &Mob| ray_aabb(eye, look, &mob.body.aabb()).filter(|&d| d <= reach);
+        let nearest = self
+            .list
+            .iter_mut()
+            .filter(|mob| mob.dying.is_none())
+            .filter_map(|mob| Some((distance(mob)?, mob)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, mob)) = nearest else {
+            // 射线穿过倒下的怪物（不挡住后面的活怪物）；可要是只对着倒下的怪物，
+            // 它还在眼前，这一下不能当成"没对着怪物"去挖它身后的方块。
+            return if self.list.iter().any(|mob| distance(mob).is_some()) {
+                Swing::Falling
+            } else {
+                Swing::Miss
+            };
+        };
+        if !sword.ready() {
+            return Swing::Cooldown;
+        }
+        sword.struck();
+        let health = mob.strike(look);
+        if health == 0 {
+            self.kills += 1;
+        }
+        Swing::Hit { health }
     }
 
     pub fn count(&self) -> usize {
@@ -358,8 +473,9 @@ impl Mobs {
             }
         }
 
-        self.list
-            .retain(|mob| near_player(mob, DESPAWN_DISTANCE) && world.is_meshed(mob.body.chunk()));
+        self.list.retain(|mob| {
+            !mob.fallen() && near_player(mob, DESPAWN_DISTANCE) && world.is_meshed(mob.body.chunk())
+        });
         self.player_was_dead = player.health().is_dead();
     }
 }
@@ -390,6 +506,7 @@ fn spawn_feet(world: &World, x: i32, z: i32) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::{SWORD_REACH, sword_reach};
     use crate::player::{MoveInput, spawn_point};
     use glam::IVec2;
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -584,6 +701,176 @@ mod tests {
         };
         mob.step(None, &mut Rng::new(1), DT, ground);
         assert!((mob.pose(1.0).swing + 0.6 * FRAC_PI_4.sin()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_unhurt_mudling_is_neither_red_nor_fallen() {
+        let mut mob = mudling_at(0.5, 0.5);
+        mob.step(None, &mut Rng::new(1), DT, ground);
+        let pose = mob.pose(1.0);
+        assert!(!pose.red);
+        assert_eq!(pose.fall, 0.0);
+    }
+
+    // ---- 挨剑（Mobs::swing）----
+
+    /// 挥剑的眼睛：地面 64 上方 0.8 格，正好对着泥巴人的身体（64..65.6），
+    /// 也不在方块 y = 64..65 的边界上。
+    const EYE: Vec3 = Vec3::new(0.5, 64.8, 0.5);
+
+    fn mobs_with(list: Vec<Mob>) -> Mobs {
+        let mut mobs = Mobs::new(1);
+        mobs.list = list;
+        mobs
+    }
+
+    /// 从 `EYE` 沿 −Z 平视，用一把冷却好了的剑挥一下。
+    fn swing_at(mobs: &mut Mobs, reach: f32) -> Swing {
+        mobs.swing(EYE, Vec3::NEG_Z, reach, &mut Sword::default())
+    }
+
+    #[test]
+    fn four_sword_hits_kill_a_mudling() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        let hits: Vec<Swing> = (0..4).map(|_| swing_at(&mut mobs, SWORD_REACH)).collect();
+        assert_eq!(hits, [15, 10, 5, 0].map(|health| Swing::Hit { health }));
+        assert_eq!(mobs.kills(), 1);
+    }
+
+    #[test]
+    fn a_struck_mudling_turns_red_for_0_3_s_and_is_pushed_along_the_view() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        // 往下 45° 看：击退只用视线的水平方向（−Z）。
+        let look = Vec3::new(0.0, -1.0, -1.0).normalize();
+        assert_eq!(
+            mobs.swing(
+                Vec3::new(0.5, 66.5, 1.0),
+                look,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::Hit { health: 15 }
+        );
+        let mob = &mut mobs.list[0];
+        assert!(mob.pose(1.0).red);
+        let mut rng = Rng::new(1);
+        let before = mob.feet();
+        mob.step(None, &mut rng, DT, ground);
+        let moved = mob.feet() - before;
+        assert!(moved.z < -0.05, "{moved}");
+        assert!(moved.y > 0.0, "{moved}");
+        // 游荡一步最多走 0.02 格。
+        assert!(moved.x.abs() < 0.03, "{moved}");
+        for _ in 1..17 {
+            mob.step(None, &mut rng, DT, ground);
+        }
+        assert!(mob.pose(1.0).red, "still red after 17 steps");
+        for _ in 17..19 {
+            mob.step(None, &mut rng, DT, ground);
+        }
+        assert!(!mob.pose(1.0).red, "red after 19 steps");
+    }
+
+    #[test]
+    fn the_sword_misses_a_mudling_beyond_reach() {
+        // 近面在 z = −3.1，离眼睛 3.6。
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -3.45)]);
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Miss);
+        assert_eq!(mobs.list[0].health, 20);
+        // 近面在 z = −2.9，离眼睛 3.4。
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -3.25)]);
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Hit { health: 15 });
+    }
+
+    #[test]
+    fn the_nearer_of_two_mudlings_in_line_takes_the_hit() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -2.5), mudling_at(0.5, -1.5)]);
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Hit { health: 15 });
+        assert_eq!(mobs.list[0].health, 20);
+        assert_eq!(mobs.list[1].health, 15);
+    }
+
+    #[test]
+    fn a_swing_in_cooldown_at_a_mudling_neither_hurts_nor_counts_as_a_miss() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        let mut sword = Sword::default();
+        sword.struck();
+        assert_eq!(
+            mobs.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
+            Swing::Cooldown
+        );
+        assert_eq!(mobs.list[0].health, 20);
+        assert!(!mobs.list[0].pose(1.0).red);
+    }
+
+    #[test]
+    fn only_a_hit_starts_the_sword_s_cooldown() {
+        let mut sword = Sword::default();
+        let mut nobody = mobs_with(vec![]);
+        assert_eq!(
+            nobody.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
+            Swing::Miss
+        );
+        assert!(sword.ready());
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        assert_eq!(
+            mobs.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
+            Swing::Hit { health: 15 }
+        );
+        assert_eq!(
+            mobs.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
+            Swing::Cooldown
+        );
+        sword.update(0.4);
+        assert_eq!(
+            mobs.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
+            Swing::Hit { health: 10 }
+        );
+    }
+
+    #[test]
+    fn a_mudling_behind_the_targeted_block_is_not_hit() {
+        let swing_past = |block: IVec3| {
+            let mut mobs = mobs_with(vec![mudling_at(0.5, -2.5)]);
+            let reach = sword_reach(EYE, Vec3::NEG_Z, Some(block));
+            swing_at(&mut mobs, reach)
+        };
+        // 方块 (0, 64, −2) 的近面离眼睛 1.5，泥巴人的近面 2.65：躲在方块后面。
+        assert_eq!(swing_past(IVec3::new(0, 64, -2)), Swing::Miss);
+        // 方块在泥巴人后面：砍得到。
+        assert_eq!(swing_past(IVec3::new(0, 64, -5)), Swing::Hit { health: 15 });
+    }
+
+    #[test]
+    fn a_falling_mudling_is_skipped_by_the_sword_and_counted_once() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5), mudling_at(0.5, -2.5)]);
+        for _ in 0..4 {
+            swing_at(&mut mobs, SWORD_REACH);
+        }
+        assert_eq!(mobs.list[0].health, 0);
+        // 倒下的那个不挡路，第 5 下砍到它后面的。
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Hit { health: 15 });
+        assert_eq!(mobs.kills(), 1);
+        assert_eq!(mobs.list[0].health, 0);
+        assert_eq!(mobs.list[1].health, 15);
+    }
+
+    #[test]
+    fn a_click_on_a_falling_mudling_digs_nothing_behind_it() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        for _ in 0..4 {
+            swing_at(&mut mobs, SWORD_REACH);
+        }
+        // 砍死以后马上再点（剑还在冷却），和冷却好了再点：都不是"没对着怪物"，不挖它身后的方块。
+        let mut cooling = Sword::default();
+        cooling.struck();
+        assert_eq!(
+            mobs.swing(EYE, Vec3::NEG_Z, SWORD_REACH, &mut cooling),
+            Swing::Falling
+        );
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Falling);
+        assert_eq!(mobs.kills(), 1);
+        assert_eq!(mobs.list[0].health, 0);
     }
 
     // ---- 所有怪物（Mobs）----
@@ -868,5 +1155,59 @@ mod tests {
                 .iter()
                 .any(|mob| horizontal_distance(mob.feet(), thirty) < 4.0)
         );
+    }
+
+    /// 出生点 +X 方向的两列和出生点一样高：泥巴人放在那里，眼睛稍微往下看就对着它的身体。
+    fn kill_the_mudling_at(mobs: &mut Mobs, player: &Player) {
+        let look = Vec3::new(1.0, -0.3, 0.0).normalize();
+        for health in [15, 10, 5, 0] {
+            assert_eq!(
+                mobs.swing(player.eye(), look, SWORD_REACH, &mut Sword::default()),
+                Swing::Hit { health }
+            );
+        }
+    }
+
+    #[test]
+    fn a_killed_mudling_falls_over_in_half_a_second_then_disappears() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let mut mobs = Mobs::new(1);
+        mobs.list.push(mudling_near(&player, Vec3::X * 2.0));
+        kill_the_mudling_at(&mut mobs, &player);
+        assert_eq!(mobs.kills(), 1);
+        for step in 1..=31 {
+            mobs.update(&world, &mut player, DT);
+            if step == 15 {
+                let pose = mobs.list[0].pose(1.0);
+                assert!((pose.fall - 0.5).abs() < 0.05, "fall {}", pose.fall);
+                assert!(pose.red);
+            }
+            if step == 29 {
+                assert_eq!(mobs.count(), 1, "gone too early");
+            }
+        }
+        assert_eq!(mobs.count(), 0);
+        assert_eq!(mobs.kills(), 1);
+    }
+
+    #[test]
+    fn a_falling_mudling_neither_attacks_nor_chases() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let mut mobs = Mobs::new(1);
+        // 贴身：一下就能打到玩家。
+        mobs.list.push(mudling_near(&player, Vec3::X * 0.9));
+        kill_the_mudling_at(&mut mobs, &player);
+        let mut distance = horizontal_distance(mobs.list[0].feet(), player.feet());
+        for step in 0..25 {
+            mobs.update(&world, &mut player, DT);
+            let mob = &mobs.list[0];
+            let now = horizontal_distance(mob.feet(), player.feet());
+            assert!(now >= distance - 1e-6, "step {step}: came closer");
+            distance = now;
+            assert_eq!(mob.pose(1.0).swing, 0.0);
+        }
+        assert_eq!(player.health().points(), 20);
     }
 }

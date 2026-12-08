@@ -16,7 +16,7 @@
 //! 两个矩阵乘在一起就是 `view_proj`，每帧传给 shader 一次。
 
 use glam::camera::rh;
-use glam::{Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec3};
 
 /// 鼠标灵敏度：鼠标移动 1 个单位，视角转多少弧度。手感参数，可以随意调。
 const MOUSE_SENSITIVITY: f32 = 0.002;
@@ -82,6 +82,16 @@ impl Camera {
         heading(self.yaw) * cos_pitch + Vec3::Y * sin_pitch
     }
 
+    /// 相机坐标 → 世界坐标：相机坐标里相机在原点，x 向右、y 向上、看向 −Z（和 view 矩阵变过去的一样）。
+    /// 先绕 X 转 pitch（抬头、低头），再绕 Y 转 −yaw（转身），最后搬到相机的位置；
+    /// 所以它正好是 view 矩阵的逆：view 把世界搬到相机面前，它把相机面前的东西搬回世界。
+    /// 剑在相机坐标里摆好（右下角），用它换到世界坐标，就能和怪物用同一个相机矩阵画。
+    pub fn to_world(&self) -> Affine3A {
+        Affine3A::from_translation(self.position)
+            * Affine3A::from_rotation_y(-self.yaw)
+            * Affine3A::from_rotation_x(self.pitch)
+    }
+
     /// view 矩阵和 projection 矩阵的乘积。`aspect` 是窗口的宽 / 高。
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y);
@@ -139,6 +149,41 @@ mod tests {
         // wgpu 的深度范围是 0..1：near 平面映射到 0（OpenGL 式的矩阵会给 -1），far 平面映射到 1
         assert!(m.project_point3(Vec3::new(10.0, 20.0, 29.9)).z.abs() < 1e-4);
         assert!((m.project_point3(Vec3::new(10.0, 20.0, -970.0)).z - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn to_world_puts_the_camera_s_axes_where_it_looks() {
+        let cam = Camera::new(Vec3::new(3.0, 70.0, -2.0), 1.0, -0.3);
+        let to_world = cam.to_world();
+        assert!(
+            to_world
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(cam.position(), 1e-5)
+        );
+        assert!(
+            to_world
+                .transform_vector3(Vec3::NEG_Z)
+                .abs_diff_eq(cam.forward(), 1e-5)
+        );
+        // 相机的右边是水平的：低头、抬头不会让它歪。
+        assert!(
+            to_world
+                .transform_vector3(Vec3::X)
+                .abs_diff_eq(heading(1.0 + std::f32::consts::FRAC_PI_2), 1e-5)
+        );
+    }
+
+    #[test]
+    fn a_point_ahead_in_camera_space_lands_in_the_middle_of_the_screen() {
+        let cam = Camera::new(Vec3::new(3.0, 70.0, -2.0), 1.0, -0.3);
+        let m = cam.view_proj(16.0 / 9.0);
+        let ahead = m.project_point3(cam.to_world().transform_point3(Vec3::new(0.0, 0.0, -2.0)));
+        assert!(ahead.x.abs() < 1e-4 && ahead.y.abs() < 1e-4, "{ahead}");
+        assert!(ahead.z > 0.0 && ahead.z < 1.0, "{ahead}");
+        // 相机坐标的右下，就是屏幕的右下。
+        let lower_right =
+            m.project_point3(cam.to_world().transform_point3(Vec3::new(0.5, -0.3, -2.0)));
+        assert!(lower_right.x > 0.0 && lower_right.y < 0.0, "{lower_right}");
     }
 
     #[test]

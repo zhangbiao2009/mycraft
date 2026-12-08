@@ -1,0 +1,234 @@
+//! 战斗用的纯函数：射线打盒子、剑能砍多远、剑的计时。
+//!
+//! ## 射线和盒子求交：slab 方法
+//!
+//! 和坐标轴对齐的盒子，可以看成三对平行平面夹出来的三块"板"（slab）的公共部分：
+//! x 在 min.x..max.x 之间的一块、y 的一块、z 的一块。射线 `origin + t · dir` 穿过每一块板
+//! 都对应 t 的一段区间（进板、出板）；三段区间的**交集**就是射线在盒子里的那一段。
+//!
+//! ```text
+//!            x 板
+//!          │     │
+//!   ───────┼─────┼─────── z 板的上沿
+//!          │ ┌───┼──╱      射线先进 x 板（t₁），再进 z 板（t₂），
+//!          │ │盒子│ ╱       先出 z 板（t₃）……
+//!          │ └───┼╱         进盒子 = 最晚的"进"（max），出盒子 = 最早的"出"（min）。
+//!   ───────┼────╱┼─────── z 板的下沿   max(进) ≤ min(出) 才真的穿过了盒子。
+//!          │  ╱  │
+//!          │╱    │
+//!         ╱│     │
+//! ```
+//!
+//! 再要求"出"不在身后（`min(出) ≥ 0`），盒子才在前面；进的那一刻在身后（起点在盒子里）时算 0。
+//!
+//! **方向某个分量是 0**（比如正对着 −Z 看，x、y 分量都是 0）：射线和这个轴的平面平行，
+//! 永远进不了、也出不了这块板。不能照公式除：(min − origin) / 0 是 ±∞ 还好，
+//! 起点正好在平面上时是 0 / 0 = NaN，比较全都变成 false，结果就乱了。
+//! 所以单独处理：起点在这块板里（含边界），这个轴就不限制 t；在板外面，就永远碰不到。
+
+use glam::{IVec3, Vec3};
+
+use crate::collision::Aabb;
+
+/// 剑最远能砍到多远（格），从眼睛量起。
+pub const SWORD_REACH: f32 = 3.5;
+/// 挥一下剑的动画多长（秒）。
+const SWING_TIME: f32 = 0.25;
+/// 砍中以后多久（秒）才能再造成伤害。
+const ATTACK_COOLDOWN: f32 = 0.4;
+
+/// 射线 `origin + t · dir` 进入 `aabb` 时的 t（`dir` 是单位向量时就是距离）。
+/// 起点在盒子里面（含边界）时是 0；盒子在身后、或者碰不到时是 `None`。
+/// 边界算碰到：正好擦着面、棱走也算打中。原理见模块注释。
+pub fn ray_aabb(origin: Vec3, dir: Vec3, aabb: &Aabb) -> Option<f32> {
+    let mut enter = f32::NEG_INFINITY;
+    let mut exit = f32::INFINITY;
+    for axis in 0..3 {
+        let (min, max) = (aabb.min[axis], aabb.max[axis]);
+        if dir[axis] == 0.0 {
+            // 和这块板平行：在板里就不限制，在板外就永远碰不到。
+            if origin[axis] < min || origin[axis] > max {
+                return None;
+            }
+            continue;
+        }
+        let t_min = (min - origin[axis]) / dir[axis];
+        let t_max = (max - origin[axis]) / dir[axis];
+        // 方向是负的时，先碰到的是 max 那个平面。
+        enter = enter.max(t_min.min(t_max));
+        exit = exit.min(t_min.max(t_max));
+    }
+    (enter <= exit && exit >= 0.0).then_some(enter.max(0.0))
+}
+
+/// 剑这一下最远能砍到多远：3.5 格，但不能隔着准星对着的方块 `block` 砍（怪物要比它近）。
+/// 方块的距离用同一个 `ray_aabb` 和那一格的单位立方体求。
+pub fn sword_reach(eye: Vec3, look: Vec3, block: Option<IVec3>) -> f32 {
+    let block_distance = block.and_then(|block| {
+        let min = block.as_vec3();
+        ray_aabb(
+            eye,
+            look,
+            &Aabb {
+                min,
+                max: min + Vec3::ONE,
+            },
+        )
+    });
+    block_distance.map_or(SWORD_REACH, |distance| distance.min(SWORD_REACH))
+}
+
+/// 剑的两个计时：挥砍动画、攻击冷却。
+///
+/// 两个是分开的：每次按左键都挥一下（动画从头开始），但只有**砍中**怪物才开始冷却。
+/// 对着方块挖、对着空气挥，都不用等冷却。
+#[derive(Default)]
+pub struct Sword {
+    /// 挥砍动画还剩多久（秒），0 表示没在挥。
+    swing_left: f32,
+    /// 还要冷却多久（秒）才能再造成伤害。
+    cooldown: f32,
+}
+
+impl Sword {
+    /// 按下左键：挥一下，动画从头开始。
+    pub fn swing(&mut self) {
+        self.swing_left = SWING_TIME;
+    }
+
+    /// 挥砍进度：刚按下是 0，挥完是 1；没在挥时是 `None`。
+    pub fn progress(&self) -> Option<f32> {
+        (self.swing_left > 0.0).then(|| 1.0 - self.swing_left / SWING_TIME)
+    }
+
+    /// 冷却好了，这一下能造成伤害。
+    pub fn ready(&self) -> bool {
+        self.cooldown <= 0.0
+    }
+
+    /// 砍中了怪物：开始冷却。
+    pub fn struck(&mut self) {
+        self.cooldown = ATTACK_COOLDOWN;
+    }
+
+    /// 过了 `dt` 秒。
+    pub fn update(&mut self, dt: f32) {
+        self.swing_left = (self.swing_left - dt).max(0.0);
+        self.cooldown = (self.cooldown - dt).max(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 脚底在原点、1 格宽 1 格高的盒子：(−0.5, 0, −0.5)..(0.5, 1, 0.5)。
+    fn unit() -> Aabb {
+        Aabb {
+            min: Vec3::new(-0.5, 0.0, -0.5),
+            max: Vec3::new(0.5, 1.0, 0.5),
+        }
+    }
+
+    fn close(a: Option<f32>, b: f32, eps: f32) -> bool {
+        a.is_some_and(|a| (a - b).abs() < eps)
+    }
+
+    #[test]
+    fn a_ray_straight_at_a_box_enters_at_its_near_face() {
+        let hit = ray_aabb(Vec3::new(0.0, 0.5, 5.0), Vec3::NEG_Z, &unit());
+        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
+        let hit = ray_aabb(Vec3::new(0.0, 0.5, -5.0), Vec3::Z, &unit());
+        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
+    }
+
+    #[test]
+    fn a_ray_grazing_the_edge_hits_and_one_just_outside_misses() {
+        // 正好贴着 x = 0.5 那个面走：边界算碰到。
+        let hit = ray_aabb(Vec3::new(0.5, 0.5, 5.0), Vec3::NEG_Z, &unit());
+        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
+        assert_eq!(
+            ray_aabb(Vec3::new(0.51, 0.5, 5.0), Vec3::NEG_Z, &unit()),
+            None
+        );
+        // 斜着擦过 (−0.5, ·, 0.5) 那条竖着的棱。
+        let dir = Vec3::new(1.0, 0.0, -1.0).normalize();
+        let hit = ray_aabb(Vec3::new(-1.5, 0.5, 1.5), dir, &unit());
+        assert!(close(hit, 2f32.sqrt(), 1e-4), "{hit:?}");
+    }
+
+    #[test]
+    fn a_box_behind_the_ray_is_missed() {
+        assert_eq!(ray_aabb(Vec3::new(0.0, 0.5, 5.0), Vec3::Z, &unit()), None);
+    }
+
+    #[test]
+    fn a_direction_with_zero_components_hits_inside_the_slab_and_misses_outside() {
+        // 往正下方看：x、z 分量都是 0。
+        let hit = ray_aabb(Vec3::new(0.2, 3.0, 0.2), Vec3::NEG_Y, &unit());
+        assert!(close(hit, 2.0, 1e-5), "{hit:?}");
+        assert_eq!(
+            ray_aabb(Vec3::new(0.7, 3.0, 0.2), Vec3::NEG_Y, &unit()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_ray_starting_inside_a_box_hits_at_zero() {
+        let inside = Vec3::new(0.0, 0.5, 0.0);
+        for dir in [Vec3::X, Vec3::NEG_Y, Vec3::new(0.3, -0.4, 0.5).normalize()] {
+            assert_eq!(ray_aabb(inside, dir, &unit()), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn the_sword_reaches_3_5_blocks_or_up_to_the_targeted_block() {
+        let eye = Vec3::new(0.5, 0.5, 0.5);
+        assert_eq!(sword_reach(eye, Vec3::NEG_Z, None), SWORD_REACH);
+        assert_eq!(SWORD_REACH, 3.5);
+        // 方块 (0, 0, −2) 占 z −2..−1，近面在 z = −1：离眼睛 1.5。
+        let near = sword_reach(eye, Vec3::NEG_Z, Some(IVec3::new(0, 0, -2)));
+        assert!((near - 1.5).abs() < 1e-5, "{near}");
+        let far = sword_reach(eye, Vec3::NEG_Z, Some(IVec3::new(0, 0, -6)));
+        assert_eq!(far, SWORD_REACH);
+    }
+
+    #[test]
+    fn a_swing_lasts_a_quarter_second() {
+        let mut sword = Sword::default();
+        assert_eq!(sword.progress(), None);
+        sword.swing();
+        assert_eq!(sword.progress(), Some(0.0));
+        sword.update(0.125);
+        assert!(close(sword.progress(), 0.5, 1e-5), "{:?}", sword.progress());
+        sword.update(0.13);
+        assert_eq!(sword.progress(), None);
+    }
+
+    #[test]
+    fn clicking_again_mid_swing_restarts_the_swing() {
+        let mut sword = Sword::default();
+        sword.swing();
+        sword.update(0.2);
+        sword.swing();
+        assert_eq!(sword.progress(), Some(0.0));
+    }
+
+    #[test]
+    fn swinging_at_nothing_starts_no_cooldown() {
+        let mut sword = Sword::default();
+        sword.swing();
+        assert!(sword.ready());
+    }
+
+    #[test]
+    fn the_sword_is_ready_again_0_4_s_after_a_hit() {
+        let mut sword = Sword::default();
+        sword.struck();
+        assert!(!sword.ready());
+        sword.update(0.39);
+        assert!(!sword.ready());
+        sword.update(0.02);
+        assert!(sword.ready());
+    }
+}

@@ -16,10 +16,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera::Camera;
-use crate::debug::{self, DebugSettings, FrameStats, PlayerStatus};
+use crate::combat::{self, Sword};
+use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
-use crate::mobs::Mobs;
+use crate::mobs::{Mobs, Swing, model};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
@@ -67,6 +68,8 @@ pub struct App {
     player: Player,
     /// 所有怪物（见 mobs/mod.rs）。和玩家一起按固定步长更新。
     mobs: Mobs,
+    /// 右手里的剑：挥砍动画和攻击冷却的计时（见 combat.rs）。每帧更新一次。
+    sword: Sword,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
     timestep: FixedTimestep,
     camera: Camera,
@@ -111,6 +114,7 @@ impl App {
             player,
             // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
             mobs: Mobs::new(WORLD_SEED as u64),
+            sword: Sword::default(),
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
             keys: MoveKeys::default(),
@@ -180,8 +184,9 @@ impl ApplicationHandler for App {
                     self.cursor_grabbed
                 });
             }
-            // 锁定以后，左键挖掉准星对着的方块，右键在它被瞄准的那个面外面放一个方块。
-            // 死了的时候不能挖也不能放。
+            // 锁定以后，左键挥剑：对着近处的怪物就砍它，否则挖掉准星对着的方块；
+            // 右键在准星对着的方块被瞄准的那个面外面放一个方块。
+            // 死了的时候不能砍、不能挖也不能放。
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
@@ -190,23 +195,45 @@ impl ApplicationHandler for App {
                 if self.player.health().is_dead() {
                     return;
                 }
-                let Some(hit) =
-                    player::target(&self.world, self.camera.position(), self.camera.forward())
-                else {
-                    return;
-                };
+                let (eye, look) = (self.camera.position(), self.camera.forward());
+                let hit = player::target(&self.world, eye, look);
                 match button {
                     MouseButton::Left => {
-                        edit_block(
-                            &mut self.world,
-                            renderer,
-                            &self.heartbeat,
-                            hit.block,
-                            Block::Air,
-                        );
+                        // 每次按下都挥一下剑；砍不砍得到怪物，看下面。
+                        self.sword.swing();
+                        // 怪物要在 3.5 格以内，并且比准星对着的方块近（不能隔着方块砍）。
+                        let reach = combat::sword_reach(eye, look, hit.map(|hit| hit.block));
+                        match self.mobs.swing(eye, look, reach, &mut self.sword) {
+                            // 没对着怪物：和原来一样挖方块。
+                            Swing::Miss => {
+                                if let Some(hit) = hit {
+                                    edit_block(
+                                        &mut self.world,
+                                        renderer,
+                                        &self.heartbeat,
+                                        hit.block,
+                                        Block::Air,
+                                    );
+                                }
+                            }
+                            // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
+                            // 只挥剑，不扣血，也不挖它身后的方块。
+                            Swing::Cooldown | Swing::Falling => {}
+                            // 砍中了（剑的冷却已经在 `Mobs::swing` 里开始了）。
+                            Swing::Hit { health } => {
+                                log::info!("Hit a mob, {health} health left");
+                                if health == 0 {
+                                    log::info!("Killed a mob ({} kills)", self.mobs.kills());
+                                }
+                            }
+                        }
                     }
                     // 检查会不会放进身体里时，用物理上的真实位置，不用插值后的相机位置。
+                    // 没对着方块时什么也不放。
                     MouseButton::Right => {
+                        let Some(hit) = hit else {
+                            return;
+                        };
                         match player::place_target(&self.world, hit, &self.player.aabb()) {
                             Ok(pos) => edit_block(
                                 &mut self.world,
@@ -304,7 +331,10 @@ impl ApplicationHandler for App {
                     let stats = debug::stats_text(
                         &report,
                         player,
-                        self.mobs.enabled().then_some(self.mobs.count()),
+                        MobStatus {
+                            count: self.mobs.enabled().then_some(self.mobs.count()),
+                            kills: self.mobs.kills(),
+                        },
                         self.selected,
                         self.world.meshed_count(),
                         renderer.drawn(),
@@ -332,6 +362,8 @@ impl ApplicationHandler for App {
                 }
                 log_health_change(&before, self.player.health());
                 renderer.set_health(self.player.health());
+                // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
+                self.sword.update(frame_time);
 
                 // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
                 load_chunks(
@@ -346,7 +378,12 @@ impl ApplicationHandler for App {
                 let alpha = self.timestep.alpha();
                 self.camera
                     .set_position(self.player.interpolated_eye(alpha));
-                renderer.set_entities(&self.mobs.vertices(alpha));
+                renderer.set_mobs(&self.mobs.vertices(alpha));
+                // 剑跟着这一帧的相机（插值以后的位置）走。
+                renderer.set_sword(&model::sword_vertices(
+                    self.camera.to_world(),
+                    self.sword.progress(),
+                ));
                 // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());

@@ -1,4 +1,4 @@
-//! 怪物的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
+//! 怪物和剑的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
 //!
 //! ## 层级变换
 //!
@@ -13,6 +13,21 @@
 //! 从右往左作用在顶点上。转身用 −yaw，是因为 heading(yaw) = (sin yaw, 0, −cos yaw)：
 //! 把本地的前方 (0, 0, −1) 绕 Y 转 −yaw，正好得到它。
 //!
+//! ## 倒下
+//!
+//! 死了的怪物绕本地 Z 轴（前后方向）转 90°，往自己的左边（本地 −X）倒。
+//! 转轴不放在脚底中心，而放在最左边那条线上（x = −0.42，手臂的外侧）：
+//! 绕中心转的话，身体的左半边会转到地面以下；绕左边缘转，整个身体都在地面以上，
+//! 像一块木板从左边那条棱倒下去。这一步夹在"转身"和"四肢摆动"之间：
+//! `平移(脚底) · 绕 Y 转(−yaw) · 平移(转轴) · 绕 Z 转(倒下的角度) · 平移(−转轴) · 四肢`。
+//!
+//! ## 剑
+//!
+//! 剑一直拿在右手，跟着视角走，所以它在**相机坐标**里摆好：相机在原点，x 向右、y 向上、看向 −Z。
+//! 剑先在自己的坐标里搭好（握柄上端是原点，剑刃朝 +Y），再往前倾、往屏幕中间斜一点，
+//! 挥砍时绕握柄往前下方劈，最后搬到右下角。最后乘上 `Camera::to_world()` 换到世界坐标，
+//! 就能和怪物用同一条管线、同一个相机矩阵画（view 矩阵正好把它变回相机坐标）。
+//!
 //! ## 绕序和背面剔除
 //!
 //! 每个面的 4 个角和方块用同一张表（`mesher::face_corners`），也一样拆成 0-1-2、0-2-3
@@ -20,6 +35,8 @@
 //! 旋转和平移不会把盒子翻成镜像，变换以后从外面看还是逆时针，
 //! 所以背面剔除照样对。（只有缩放成负数这种"照镜子"的变换才会翻转绕序；
 //! 这里只把单位立方体按 min..max 正向拉伸。）
+
+use std::f32::consts::{FRAC_PI_2, PI};
 
 use glam::{Affine3A, Vec3};
 
@@ -38,6 +55,25 @@ const MUD: [f32; 3] = [0.156, 0.076, 0.030];
 const LEG: [f32; 3] = [0.102, 0.048, 0.019];
 const EYE: [f32; 3] = [1.0, 0.305, 0.013];
 
+/// 剑的颜色（线性值）：剑刃浅灰 sRGB (200, 200, 205)，护手深灰 (70, 70, 75)，剑柄棕色 (110, 70, 40)。
+const BLADE: [f32; 3] = [0.578, 0.578, 0.610];
+const GUARD: [f32; 3] = [0.061, 0.061, 0.070];
+const HANDLE: [f32; 3] = [0.156, 0.061, 0.021];
+/// 握柄上端在相机坐标里的位置：右下角，眼睛前方 0.8 格。
+const GRIP: Vec3 = Vec3::new(0.5, -0.42, -0.8);
+/// 静止时剑刃往前倾多少（弧度，绕 X 轴；负的让朝上的剑刃转向前方 −Z）。
+const TILT: f32 = -0.9;
+/// 静止时剑刃往屏幕中间斜多少（弧度，绕 Z 轴；正的让剑尖往左）。
+const LEAN: f32 = 0.35;
+/// 挥砍时最多往前下方劈多少（弧度）。
+const CHOP: f32 = 1.0;
+
+/// 被砍中时变红：颜色和纯红各取一半（再按面的朝向变暗）。
+const HURT_RED: [f32; 3] = [1.0, 0.0, 0.0];
+
+/// 倒下时绕这条（平行于 Z 轴的）线转：身体最左边（手臂外侧）贴地的那条线。
+const FALL_PIVOT: Vec3 = Vec3::new(-0.42, 0.0, 0.0);
+
 /// 髋和肩：腿、手臂绕这两条（平行于 X 轴的）线摆。
 const HIP: Vec3 = Vec3::new(0.0, 0.5, 0.0);
 const SHOULDER: Vec3 = Vec3::new(0.0, 1.05, 0.0);
@@ -50,12 +86,15 @@ pub struct EntityVertex {
     pub color: [f32; 3],
 }
 
-/// 画一个怪物需要知道的全部：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）。
+/// 画一个怪物需要知道的全部：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）、
+/// 是不是红的（刚挨了一剑）、倒下了多少（0 站着，1 躺平）。
 pub(super) struct Pose {
     pub kind: MobKind,
     pub feet: Vec3,
     pub yaw: f32,
     pub swing: f32,
+    pub red: bool,
+    pub fall: f32,
 }
 
 /// 模型的一个部件：本地坐标里 `min`..`max` 的长方体，绕过 `pivot` 的 X 轴转 `angle`。
@@ -122,25 +161,56 @@ fn mudling(swing: f32) -> [Part; 8] {
     ]
 }
 
+/// 剑的 3 个部件，剑自己的坐标：握柄上端（护手底面中心）是原点，剑刃朝 +Y。
+fn sword_parts() -> [Part; 3] {
+    [
+        Part::fixed([-0.02, -0.14, -0.02], [0.02, 0.0, 0.02], HANDLE),
+        Part::fixed([-0.08, 0.0, -0.025], [0.08, 0.03, 0.025], GUARD),
+        Part::fixed([-0.03, 0.03, -0.008], [0.03, 0.55, 0.008], BLADE),
+    ]
+}
+
+/// 绕 `pivot` 这一点转：先把它移到原点、转、再移回去。
+fn about(pivot: Vec3, rotation: Affine3A) -> Affine3A {
+    Affine3A::from_translation(pivot) * rotation * Affine3A::from_translation(-pivot)
+}
+
+/// 右手里的剑的顶点（世界坐标）。`to_world` 是 `Camera::to_world()`；
+/// `progress` 是挥砍进度（0..1），没在挥时是 `None`。挥砍的角度按 sin(π·进度) 变：
+/// 从静止的位置劈下去，进度一半时劈得最深，再回到静止的位置。
+pub fn sword_vertices(to_world: Affine3A, progress: Option<f32>) -> Vec<EntityVertex> {
+    let chop = progress.map_or(0.0, |p| CHOP * (PI * p).sin());
+    // 从右往左：先往前倾，再往中间斜，再绕握柄往前下方劈，最后搬到右下角、换到世界坐标。
+    let hand = to_world
+        * Affine3A::from_translation(GRIP)
+        * Affine3A::from_rotation_x(-chop)
+        * Affine3A::from_rotation_z(LEAN)
+        * Affine3A::from_rotation_x(TILT);
+    let parts = sword_parts();
+    let mut out = Vec::with_capacity(parts.len() * BOX_VERTICES);
+    for part in parts {
+        box_vertices(part.min, part.max, hand, part.color, part.shaded, &mut out);
+    }
+    out
+}
+
 /// 把一个怪物的所有长方体加到 `out` 后面（世界坐标）。
 pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
     let parts = match pose.kind {
         MobKind::Mudling => mudling(pose.swing),
     };
-    // 转身、搬到脚底：所有部件都一样。
-    let body = Affine3A::from_translation(pose.feet) * Affine3A::from_rotation_y(-pose.yaw);
+    // 倒下、转身、搬到脚底：所有部件都一样（见模块注释）。
+    let body = Affine3A::from_translation(pose.feet)
+        * Affine3A::from_rotation_y(-pose.yaw)
+        * about(FALL_PIVOT, Affine3A::from_rotation_z(pose.fall * FRAC_PI_2));
     for part in parts {
-        let limb = Affine3A::from_translation(part.pivot)
-            * Affine3A::from_rotation_x(part.angle)
-            * Affine3A::from_translation(-part.pivot);
-        box_vertices(
-            part.min,
-            part.max,
-            body * limb,
-            part.color,
-            part.shaded,
-            out,
-        );
+        let limb = about(part.pivot, Affine3A::from_rotation_x(part.angle));
+        let color = if pose.red {
+            std::array::from_fn(|i| (part.color[i] + HURT_RED[i]) / 2.0)
+        } else {
+            part.color
+        };
+        box_vertices(part.min, part.max, body * limb, color, part.shaded, out);
     }
 }
 
@@ -175,18 +245,39 @@ mod tests {
     use super::*;
     use crate::camera::heading;
 
+    /// 脚底在原点、面朝 −Z、四肢直着、没变红也没倒下的泥巴人。
+    fn standing() -> Pose {
+        Pose {
+            kind: MobKind::Mudling,
+            feet: Vec3::ZERO,
+            yaw: 0.0,
+            swing: 0.0,
+            red: false,
+            fall: 0.0,
+        }
+    }
+
     /// 脚底在原点的泥巴人。
     fn pose(yaw: f32, swing: f32) -> Vec<EntityVertex> {
+        vertices_of(Pose {
+            yaw,
+            swing,
+            ..standing()
+        })
+    }
+
+    /// 脚底在原点、面朝 −Z、四肢直着，变红 / 倒下的泥巴人。
+    fn pose_with(red: bool, fall: f32) -> Vec<EntityVertex> {
+        vertices_of(Pose {
+            red,
+            fall,
+            ..standing()
+        })
+    }
+
+    fn vertices_of(pose: Pose) -> Vec<EntityVertex> {
         let mut out = Vec::new();
-        mob_vertices(
-            &Pose {
-                kind: MobKind::Mudling,
-                feet: Vec3::ZERO,
-                yaw,
-                swing,
-            },
-            &mut out,
-        );
+        mob_vertices(&pose, &mut out);
         out
     }
 
@@ -338,5 +429,119 @@ mod tests {
             }
         }
         assert!(tops > 0 && sides > 0);
+    }
+
+    #[test]
+    fn a_red_mudling_is_red_all_over() {
+        let reddish =
+            |v: &EntityVertex| v.color[0] > 5.0 * v.color[1] && v.color[0] > 5.0 * v.color[2];
+        assert!(pose_with(true, 0.0).iter().all(reddish));
+        // 对照：不红的时候，泥的颜色红绿只差两倍，不是每个顶点都满足。
+        assert!(!pose_with(false, 0.0).iter().all(reddish));
+    }
+
+    #[test]
+    fn a_fallen_mudling_lies_on_its_left_side_above_the_ground() {
+        let vertices = pose_with(false, 1.0);
+        for v in &vertices {
+            let p = position(v);
+            assert!(p.y >= -1e-5 && p.y <= 0.9, "{p}");
+        }
+        // 面朝 −Z 时它自己的左边是 −X。
+        let center = average(vertices.iter().map(position));
+        assert!(center.x < -0.5, "{center}");
+    }
+
+    // ---- 剑 ----
+
+    /// 相机坐标里的剑（相机在原点，看向 −Z）。
+    fn sword(progress: Option<f32>) -> Vec<EntityVertex> {
+        sword_vertices(Affine3A::IDENTITY, progress)
+    }
+
+    /// 这个顶点是剑的哪个部件：颜色是 BLADE、GUARD、HANDLE 之一乘上某个面的亮度。
+    fn part_color(v: &EntityVertex) -> [f32; 3] {
+        *[BLADE, GUARD, HANDLE]
+            .iter()
+            .find(|base| {
+                Face::ALL.iter().any(|&face| {
+                    let shade = face_shade(face);
+                    (0..3).all(|i| (v.color[i] - base[i] * shade).abs() < 1e-6)
+                })
+            })
+            .unwrap_or_else(|| panic!("not a sword colour: {:?}", v.color))
+    }
+
+    /// 剑尖（相机坐标里的剑）：离握柄超过 0.5 的顶点只有剑刃最远那一端的角
+    /// （剑刃长 0.55，护手、柄离握柄都不到 0.15；挥砍是绕握柄转，距离不变），取平均。
+    fn tip(vertices: &[EntityVertex]) -> Vec3 {
+        average(
+            vertices
+                .iter()
+                .map(position)
+                .filter(|p| p.distance(GRIP) > 0.5),
+        )
+    }
+
+    fn same_positions(a: &[EntityVertex], b: &[EntityVertex], eps: f32) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| position(a).abs_diff_eq(position(b), eps))
+    }
+
+    #[test]
+    fn the_sword_rests_in_the_lower_right_in_front_of_the_near_plane() {
+        for v in sword(None) {
+            let p = position(&v);
+            assert!(p.x > 0.0 && p.y < 0.0, "{p}");
+            // 近裁剪面在 0.1：比它近的部分会被裁掉。
+            assert!(p.z < -0.1, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_blade_tip_is_on_screen_at_4_3_and_16_9() {
+        let tip = tip(&sword(None));
+        // 垂直视角 70°：上下看得到 y / −z < tan 35°；4:3 的窗口左右再乘 4/3（16:9 更宽）。
+        let half = 35f32.to_radians().tan();
+        assert!((tip.x / -tip.z).abs() < half * 4.0 / 3.0, "{tip}");
+        assert!((tip.y / -tip.z).abs() < half, "{tip}");
+    }
+
+    #[test]
+    fn a_swing_chops_forward_and_down_then_comes_back() {
+        let rest = sword(None);
+        let chop = tip(&sword(Some(0.5)));
+        assert!(chop.y < tip(&rest).y - 0.2, "{chop} vs {}", tip(&rest));
+        assert!(same_positions(&sword(Some(0.0)), &rest, 1e-5));
+        assert!(same_positions(&sword(Some(1.0)), &rest, 1e-5));
+    }
+
+    #[test]
+    fn the_sword_has_a_light_blade_a_dark_guard_and_a_brown_handle() {
+        let vertices = sword(None);
+        assert_eq!(vertices.len(), 3 * BOX_VERTICES);
+        for base in [BLADE, GUARD, HANDLE] {
+            let count = vertices.iter().filter(|v| part_color(v) == base).count();
+            assert_eq!(count, BOX_VERTICES, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn the_sword_follows_the_camera() {
+        let to_world = crate::camera::Camera::new(Vec3::new(3.0, 70.0, -2.0), 1.0, -0.3).to_world();
+        let moved: Vec<EntityVertex> = sword(None)
+            .into_iter()
+            .map(|v| EntityVertex {
+                position: to_world.transform_point3(position(&v)).to_array(),
+                ..v
+            })
+            .collect();
+        assert!(same_positions(
+            &sword_vertices(to_world, None),
+            &moved,
+            1e-4
+        ));
     }
 }
