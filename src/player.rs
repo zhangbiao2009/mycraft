@@ -2,27 +2,8 @@
 //!
 //! 身体是一个 AABB（见 `collision.rs`）：放方块时不能放进身体里，行走时身体碰到方块就停下。
 //!
-//! ## 每一步物理怎么算（半隐式欧拉）
-//!
-//! 物理每一步过 `dt` = 1/60 秒（见 `timestep.rs`）。每一步先用加速度更新速度，
-//! 再用**新的**速度更新位置：
-//!
-//! ```text
-//! velocity.y = velocity.y - GRAVITY · dt     // 先更新速度
-//! position   = position + velocity · dt      // 再用新速度更新位置
-//! ```
-//!
-//! 这叫半隐式欧拉（semi-implicit / symplectic Euler）。反过来（先用旧速度走、再更新速度）
-//! 叫显式欧拉，它每一步都会多算一点能量，跳起来一次比一次高；半隐式欧拉能量基本守恒，又一样简单。
-//!
-//! 跳多高：起跳速度 v = 9、重力 g = 32 时，连续的物理公式给出最高点 v² / 2g = 81 / 64 ≈ 1.27 格。
-//! 按 1/60 秒一步离散地算，第一步就先减掉了一点速度，实际大约 1.19 格：比 1 格高（能跳上台阶），
-//! 比 2 格矮（跳不上两格高的墙）。
-//!
-//! 着地怎么判断：每一步都往下推（重力让竖直速度小于 0），如果 Y 轴被方块挡住了，说明脚下有东西，
-//! 就是着地。所以着地状态每一步都重新算，脚下的方块被挖掉，下一步就开始往下掉。
-//! Y 轴被挡住时（落地或者头撞到天花板）都把竖直速度清零：撞头时不清零的话，
-//! 速度还是向上的，人会"贴"在天花板上，直到重力把速度慢慢减成负的才往下掉。
+//! 身体的物理（重力、碰撞、跳跃、着地怎么判断、击退）和怪物共用，在 body.rs。
+//! 这里管的是"玩家"特有的东西：按键怎么变成走路的方向、飞行、生命值和摔伤、复活。
 //!
 //! ## 生命值和摔伤（M9a）
 //!
@@ -44,13 +25,14 @@
 
 use glam::{IVec2, IVec3, Vec3};
 
+use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
-use crate::collision::{Aabb, move_and_collide, overlaps_solid};
+use crate::collision::{Aabb, overlaps_solid};
 use crate::health::{Health, fall_damage};
 use crate::raycast::{RayHit, raycast};
 use crate::world::World;
 use crate::world::block::Block;
-use crate::world::chunk::{CHUNK_HEIGHT, split_block_pos};
+use crate::world::chunk::CHUNK_HEIGHT;
 
 /// 眼睛离脚底多高。相机的位置就是眼睛的位置。
 const EYE_HEIGHT: f32 = 1.62;
@@ -61,16 +43,10 @@ const PLAYER_HEIGHT: f32 = 1.8;
 /// 最远能挖、放多远的方块，单位：格。
 const REACH: f32 = 6.0;
 
-/// 重力加速度，单位：格/秒²。
-const GRAVITY: f32 = 32.0;
-/// 起跳时的竖直速度，单位：格/秒。
-const JUMP_SPEED: f32 = 9.0;
 /// 行走速度，单位：格/秒。
 const WALK_SPEED: f32 = 4.3;
 /// 飞行速度，单位：格/秒。
 const FLY_SPEED: f32 = 11.0;
-/// 下落速度的上限，单位：格/秒（相当于空气阻力，从很高的地方掉下来也不会无限加速）。
-const MAX_FALL_SPEED: f32 = 60.0;
 /// 出生点所在的那一列的中心（x, z）：出生和复活都在这里。
 const SPAWN_X: f32 = 0.5;
 const SPAWN_Z: f32 = 0.5;
@@ -113,12 +89,8 @@ impl Mode {
 
 /// 玩家的物理状态。位置用脚底中心表示（眼睛在它上面 `EYE_HEIGHT`）。
 pub struct Player {
-    feet: Vec3,
-    /// 上一步物理结束时的脚底位置。渲染时在它和 `feet` 之间插值。
-    previous_feet: Vec3,
-    /// 竖直速度，单位：格/秒，向上为正。水平速度每一步直接按输入算，不用存。
-    vertical_speed: f32,
-    on_ground: bool,
+    /// 身体：位置、竖直速度、着地、击退（见 body.rs）。水平速度每一步直接按输入算，不用存。
+    body: Body,
     mode: Mode,
     health: Health,
     /// 离开地面以后到过的最高脚底高度，落地时用它算落差。站在地上时等于脚底高度。
@@ -131,10 +103,7 @@ impl Player {
     /// 脚底在 `feet`、行走模式、静止、满血、还没着地（第一步物理会判断）。
     pub fn new(feet: Vec3) -> Player {
         Player {
-            feet,
-            previous_feet: feet,
-            vertical_speed: 0.0,
-            on_ground: false,
+            body: Body::new(feet, PLAYER_WIDTH, PLAYER_HEIGHT),
             mode: Mode::Walk,
             health: Health::default(),
             fall_start: feet.y,
@@ -142,19 +111,24 @@ impl Player {
         }
     }
 
-    /// 脚底所在的区块。区块只按 x、z 分，y 是多少都一样（跳到 128 以上也行）。
+    /// 脚底所在的区块。
     pub fn chunk(&self) -> IVec2 {
-        split_block_pos(self.feet.floor().as_ivec3()).0
+        self.body.chunk()
     }
 
     /// 身体的 AABB（放方块时检查会不会放进身体里）。
     pub fn aabb(&self) -> Aabb {
-        aabb_at_feet(self.feet)
+        self.body.aabb()
     }
 
     /// 眼睛（相机）的位置。
     pub fn eye(&self) -> Vec3 {
-        eye_above_feet(self.feet)
+        eye_above_feet(self.body.feet())
+    }
+
+    /// 脚底中心的位置。
+    pub fn feet(&self) -> Vec3 {
+        self.body.feet()
     }
 
     pub fn mode(&self) -> Mode {
@@ -176,31 +150,20 @@ impl Player {
                 // 同时按 W 和 D 时方向的长度是 √2，限制成 1，斜着走就不会更快。
                 let horizontal = wish.clamp_length_max(1.0) * WALK_SPEED;
                 // 按着空格就跳：着地时才能起跳，所以按住空格会落地后再跳。
-                if input.up > 0.0 && self.on_ground {
-                    self.vertical_speed = JUMP_SPEED;
-                }
-                // 半隐式欧拉：先更新速度，再用新速度移动。
-                self.vertical_speed = (self.vertical_speed - GRAVITY * dt).max(-MAX_FALL_SPEED);
-                let velocity = horizontal.with_y(self.vertical_speed);
-                let moved = move_and_collide(self.aabb(), velocity * dt, is_solid);
-                self.feet += moved.offset;
-                self.on_ground = moved.blocked.y && self.vertical_speed < 0.0;
-                if moved.blocked.y {
-                    self.vertical_speed = 0.0;
-                }
+                self.body.walk(horizontal, input.up > 0.0, dt, is_solid);
                 // 摔伤（见模块注释）：着地时按落差扣血，再从脚下重新算起；在空中时记住最高点。
-                if self.on_ground {
-                    self.health
-                        .damage(fall_damage(self.fall_start - self.feet.y));
-                    self.fall_start = self.feet.y;
+                let feet_y = self.body.feet().y;
+                if self.body.on_ground() {
+                    self.health.damage(fall_damage(self.fall_start - feet_y));
+                    self.fall_start = feet_y;
                 } else {
-                    self.fall_start = self.fall_start.max(self.feet.y);
+                    self.fall_start = self.fall_start.max(feet_y);
                 }
             }
             Mode::Fly => {
                 // 和行走同样的水平方向，再加上空格 / Shift 的上下。
                 let direction = (wish + Vec3::Y * input.up).clamp_length_max(1.0);
-                self.feet += direction * FLY_SPEED * dt;
+                self.body.fly(direction * FLY_SPEED * dt);
             }
         }
     }
@@ -211,27 +174,44 @@ impl Player {
         if self.health.is_dead() {
             return;
         }
+        let mut feet = self.body.feet();
         self.mode = match self.mode {
             Mode::Walk => Mode::Fly,
             Mode::Fly => {
                 if overlaps_solid(&self.aabb(), &is_solid) {
-                    self.feet.y = free_height_above(self.feet, &is_solid);
+                    feet.y = free_height_above(&self.body, &is_solid);
                 }
                 Mode::Walk
             }
         };
         // 原地"瞬移"一下：停下来；挪出方块时不要从旧位置插值过去；落差从现在的高度算起。
-        self.teleport(self.feet);
+        self.teleport(feet);
     }
 
-    /// 瞬移到 `feet`：停下来（竖直速度清零、离地，下一步再判断落没落地），
+    /// 瞬移到 `feet`：停下来（竖直速度和击退清零、离地，下一步再判断落没落地），
     /// 画面不从旧位置插值过去，落差也从这里重新算。
     fn teleport(&mut self, feet: Vec3) {
-        self.feet = feet;
-        self.previous_feet = feet;
+        self.body.teleport(feet);
         self.fall_start = feet.y;
-        self.vertical_speed = 0.0;
-        self.on_ground = false;
+    }
+
+    /// 能不能被打：活着、并且在行走。飞行相当于创造模式，不受伤害。
+    /// 怪物只追、只打能被打的玩家；`hurt` 也先看它。这条规则只写这一处。
+    pub fn vulnerable(&self) -> bool {
+        self.mode == Mode::Walk && !self.health.is_dead()
+    }
+
+    /// 被怪物打：`amount` 点伤害，击退 `push`（水平速度，格/秒）、向上 `up`（格/秒）。
+    ///
+    /// 不能被打（见 `vulnerable`）时什么也不发生；伤害没生效（无敌时间里）时也不击退，
+    /// 免得被一群怪物围着时一直被推来推去。返回伤害有没有生效。
+    /// 以后所有"被打"的来源（怪物、爆炸）都走这里。
+    pub fn hurt(&mut self, amount: u32, push: Vec3, up: f32) -> bool {
+        if !self.vulnerable() || !self.health.damage(amount) {
+            return false;
+        }
+        self.body.knock(push, up);
+        true
     }
 
     /// 死了 3 秒，复活：满血，先挪到出生点那一列上（高度不变），
@@ -239,12 +219,12 @@ impl Player {
     fn begin_respawn(&mut self) {
         self.health = Health::default();
         self.respawning = true;
-        self.teleport(Vec3::new(SPAWN_X, self.feet.y, SPAWN_Z));
+        self.teleport(Vec3::new(SPAWN_X, self.body.feet().y, SPAWN_Z));
     }
 
     /// 渲染用的眼睛位置：在上一步和这一步之间按 `alpha`（0..1）插值。
     pub fn interpolated_eye(&self, alpha: f32) -> Vec3 {
-        eye_above_feet(self.previous_feet.lerp(self.feet, alpha))
+        eye_above_feet(self.body.interpolated_feet(alpha))
     }
 }
 
@@ -257,45 +237,19 @@ fn horizontal_direction(input: &MoveInput, yaw: f32) -> Vec3 {
     forward * input.forward + right * input.right
 }
 
-/// 从 `feet` 往上，第一个身体不和实心方块重叠的整数高度。
+/// 从身体现在的位置往上，第一个身体不和实心方块重叠的整数高度。
 /// 最多找到世界顶上（y = 128，碰撞时那里一律是空气），所以一定会停下。
-fn free_height_above(feet: Vec3, is_solid: impl Fn(IVec3) -> bool) -> f32 {
+fn free_height_above(body: &Body, is_solid: impl Fn(IVec3) -> bool) -> f32 {
+    let feet = body.feet();
     let start = feet.y.floor() as i32 + 1;
     (start..CHUNK_HEIGHT)
-        .find(|&y| !overlaps_solid(&aabb_at_feet(feet.with_y(y as f32)), &is_solid))
+        .find(|&y| !overlaps_solid(&body.aabb_at(feet.with_y(y as f32)), &is_solid))
         .unwrap_or(CHUNK_HEIGHT) as f32
-}
-
-/// 脚底在 `feet` 时身体的 AABB：x、z 方向以脚底为中心。
-fn aabb_at_feet(feet: Vec3) -> Aabb {
-    let half = Vec3::new(PLAYER_WIDTH / 2.0, 0.0, PLAYER_WIDTH / 2.0);
-    Aabb {
-        min: feet - half,
-        max: feet + half + Vec3::new(0.0, PLAYER_HEIGHT, 0.0),
-    }
 }
 
 /// 脚踩在 `feet` 时，眼睛（相机）的位置。
 fn eye_above_feet(feet: Vec3) -> Vec3 {
     feet + Vec3::new(0.0, EYE_HEIGHT, 0.0)
-}
-
-/// 碰撞时，世界坐标 `pos` 那一格算不算实心。
-///
-/// 世界外面的规则和射线拾取（`target`）正好相反：
-/// - 碰撞时，y < 0 和没加载的区块都当**实心**：宁可走不过去，也不能掉出世界。
-///   没加载的区块就像一堵看不见的墙，走到世界边上会被它挡住；
-/// - 拾取时，它们都当**空气**：看不见的东西不该被选中、被挖掉。
-///
-/// y ≥ 128 两边都当空气：天上什么也没有，跳到最高处也不该撞到"天花板"。
-fn is_solid_for_collision(world: &World, pos: IVec3) -> bool {
-    if pos.y < 0 {
-        return true;
-    }
-    if pos.y >= CHUNK_HEIGHT {
-        return false;
-    }
-    world.block(pos).is_none_or(Block::is_solid)
 }
 
 /// 出生点：x = 0.5、z = 0.5，脚站在这一列最高的实心方块上面。
@@ -323,7 +277,7 @@ pub fn spawn_point(world: &World) -> Option<Vec3> {
 /// 先挪到出生点那一列上；那一列还没加载（死在很远的地方，出生点早就卸载了）时，
 /// 这一步到此为止，等加载器把那里加载好了，再放到地面上。
 pub fn update(player: &mut Player, world: &World, input: &MoveInput, yaw: f32, dt: f32) {
-    player.previous_feet = player.feet;
+    player.body.begin_step();
     player.health.tick(dt);
     if player.health.respawn_due() {
         player.begin_respawn();
@@ -387,10 +341,12 @@ pub fn place_target(world: &World, hit: RayHit, body: &Aabb) -> Result<IVec3, Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::MAX_FALL_SPEED;
     use crate::collision::SKIN;
     use glam::IVec2;
 
     const SEED: u32 = 2026;
+
     /// y = 30 在任何地方都是石头（地面最低 40，表面 4 层以下全是石头）。
     const DEEP: i32 = 30;
 
@@ -406,11 +362,9 @@ mod tests {
     fn standing_on_a_block_at_any_height_does_not_overlap_it() {
         for y in 0..=128 {
             assert!(
-                !aabb_at_feet(Vec3::new(0.5, y as f32, 0.5)).overlaps_block(IVec3::new(
-                    0,
-                    y - 1,
-                    0
-                )),
+                !Player::new(Vec3::new(0.5, y as f32, 0.5))
+                    .aabb()
+                    .overlaps_block(IVec3::new(0, y - 1, 0)),
                 "feet at {y}"
             );
         }
@@ -448,7 +402,7 @@ mod tests {
     #[test]
     fn a_block_goes_into_the_empty_cell_outside_the_aimed_face() {
         let (world, hit, hole) = world_with_a_hole();
-        let far_away = aabb_at_feet(Vec3::splat(100.0));
+        let far_away = Player::new(Vec3::splat(100.0)).aabb();
         assert_eq!(place_target(&world, hit, &far_away), Ok(hole));
     }
 
@@ -456,19 +410,19 @@ mod tests {
     fn a_block_cannot_go_inside_the_player_but_can_go_under_the_feet() {
         let (world, hit, hole) = world_with_a_hole();
         let center = hole.as_vec3() + Vec3::new(0.5, 0.0, 0.5);
-        let standing_in_the_hole = aabb_at_feet(center);
+        let standing_in_the_hole = Player::new(center).aabb();
         assert_eq!(
             place_target(&world, hit, &standing_in_the_hole),
             Err(PlaceError::OverlapsPlayer)
         );
-        let standing_on_the_hole = aabb_at_feet(center + Vec3::Y);
+        let standing_on_the_hole = Player::new(center + Vec3::Y).aabb();
         assert_eq!(place_target(&world, hit, &standing_on_the_hole), Ok(hole));
     }
 
     #[test]
     fn a_block_cannot_replace_another_block_or_leave_the_world() {
         let world = World::generate(SEED, IVec2::ZERO, 1);
-        let far_away = aabb_at_feet(Vec3::splat(100.0));
+        let far_away = Player::new(Vec3::splat(100.0)).aabb();
         // 相机在石头里面时，射线忽略起始格，瞄准的面外面就是相机所在的那块石头。
         let into_stone = RayHit {
             block: IVec3::new(5, DEEP, 7),
@@ -526,25 +480,25 @@ mod tests {
     fn a_player_in_the_air_falls_and_lands_on_the_ground() {
         let mut p = Player::new(Vec3::new(0.5, 70.0, 0.5));
         run(&mut p, 120, &STILL, 0.0, ground);
-        assert!((p.feet.y - (64.0 + SKIN)).abs() < 1e-4);
-        assert!(p.on_ground);
+        assert!((p.feet().y - (64.0 + SKIN)).abs() < 1e-4);
+        assert!(p.body.on_ground());
     }
 
     #[test]
     fn falling_speed_is_capped_at_60_blocks_per_second() {
         let mut p = Player::new(Vec3::new(0.5, 1000.0, 0.5));
         run(&mut p, 300, &STILL, 0.0, |_| false);
-        let before = p.feet.y;
+        let before = p.feet().y;
         p.step(&STILL, 0.0, DT, |_| false);
-        assert!((before - p.feet.y - MAX_FALL_SPEED * DT).abs() < 1e-3);
+        assert!((before - p.feet().y - MAX_FALL_SPEED * DT).abs() < 1e-3);
     }
 
     #[test]
     fn walking_forward_moves_4_3_blocks_per_second_toward_negative_z() {
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 60, &input(1.0, 0.0, 0.0), 0.0, ground);
-        assert!((p.feet.z - (0.5 - WALK_SPEED)).abs() < 0.01);
-        assert!((p.feet.x - 0.5).abs() < 1e-4);
+        assert!((p.feet().z - (0.5 - WALK_SPEED)).abs() < 0.01);
+        assert!((p.feet().x - 0.5).abs() < 1e-4);
     }
 
     #[test]
@@ -557,10 +511,10 @@ mod tests {
             90f32.to_radians(),
             ground,
         );
-        assert!((p.feet.x - (0.5 + WALK_SPEED)).abs() < 0.01);
+        assert!((p.feet().x - (0.5 + WALK_SPEED)).abs() < 0.01);
         let mut q = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut q, 60, &input(1.0, 1.0, 0.0), 0.0, ground);
-        let moved = (q.feet - Vec3::new(0.5, q.feet.y, 0.5)).length();
+        let moved = (q.feet() - Vec3::new(0.5, q.feet().y, 0.5)).length();
         assert!((moved - WALK_SPEED).abs() < 0.01);
     }
 
@@ -570,10 +524,10 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         p.step(&STILL, 0.0, DT, ground); // 先站稳
         p.step(&input(0.0, 0.0, 1.0), 0.0, DT, ground);
-        let mut top = p.feet.y;
+        let mut top = p.feet().y;
         for _ in 0..40 {
             p.step(&STILL, 0.0, DT, ground);
-            top = top.max(p.feet.y);
+            top = top.max(p.feet().y);
         }
         assert!(
             top - 64.0 > 1.0 && top - 64.0 < 2.0,
@@ -588,8 +542,8 @@ mod tests {
         let step = |p: IVec3| p.y <= 63 || (p.x >= 2 && p.y == 64);
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 60, &input(1.0, 0.0, 1.0), 90f32.to_radians(), step);
-        assert!(p.feet.x > 2.0);
-        assert!(p.feet.y >= 65.0);
+        assert!(p.feet().x > 2.0);
+        assert!(p.feet().y >= 65.0);
     }
 
     #[test]
@@ -597,7 +551,7 @@ mod tests {
         let wall = |p: IVec3| p.y <= 63 || (p.x >= 2 && p.y <= 65);
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 120, &input(1.0, 0.0, 1.0), 90f32.to_radians(), wall);
-        assert!(p.feet.x <= 2.0 - PLAYER_WIDTH / 2.0);
+        assert!(p.feet().x <= 2.0 - PLAYER_WIDTH / 2.0);
     }
 
     /// 飞行时斜着飞（W + D）或者边飞边升（W + 空格）也不会更快。
@@ -608,7 +562,7 @@ mod tests {
             let mut p = Player::new(start);
             p.toggle_mode(ground);
             run(&mut p, 60, &inp, 0.0, ground);
-            let distance = (p.feet - start).length();
+            let distance = (p.feet() - start).length();
             assert!((distance - FLY_SPEED).abs() < 0.01, "distance = {distance}");
         }
     }
@@ -619,9 +573,9 @@ mod tests {
         p.toggle_mode(ground);
         assert_eq!(p.mode(), Mode::Fly);
         run(&mut p, 60, &STILL, 0.0, ground);
-        assert_eq!(p.feet, Vec3::new(0.5, 70.0, 0.5));
+        assert_eq!(p.feet(), Vec3::new(0.5, 70.0, 0.5));
         run(&mut p, 60, &input(0.0, 0.0, -1.0), 0.0, ground); // Shift：往下飞进地里
-        assert!((p.feet.y - (70.0 - FLY_SPEED)).abs() < 0.01);
+        assert!((p.feet().y - (70.0 - FLY_SPEED)).abs() < 0.01);
     }
 
     #[test]
@@ -631,7 +585,7 @@ mod tests {
         run(&mut p, 60, &input(0.0, 0.0, -1.0), 0.0, ground); // 飞到 y ≈ 59，埋在地里
         p.toggle_mode(ground);
         assert_eq!(p.mode(), Mode::Walk);
-        assert_eq!(p.feet.y, 64.0);
+        assert_eq!(p.feet().y, 64.0);
         assert_eq!(p.interpolated_eye(0.0), p.eye());
     }
 
@@ -640,7 +594,7 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 70.0, 0.5));
         p.toggle_mode(ground);
         p.toggle_mode(ground);
-        assert_eq!(p.feet, Vec3::new(0.5, 70.0, 0.5));
+        assert_eq!(p.feet(), Vec3::new(0.5, 70.0, 0.5));
     }
 
     #[test]
@@ -661,8 +615,8 @@ mod tests {
     fn strafing_right_moves_toward_positive_x() {
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 60, &input(0.0, 1.0, 0.0), 0.0, ground);
-        assert!((p.feet.x - (0.5 + WALK_SPEED)).abs() < 0.01);
-        assert!((p.feet.z - 0.5).abs() < 1e-4);
+        assert!((p.feet().x - (0.5 + WALK_SPEED)).abs() < 0.01);
+        assert!((p.feet().z - 0.5).abs() < 1e-4);
     }
 
     /// 飞到一块悬空的板（y = 72）下面、头伸进板里，再按 F：往**上**挪到板的上面，
@@ -674,7 +628,7 @@ mod tests {
         p.toggle_mode(slab);
         p.toggle_mode(slab);
         assert_eq!(p.mode(), Mode::Walk);
-        assert_eq!(p.feet.y, 73.0);
+        assert_eq!(p.feet().y, 73.0);
     }
 
     // ---- Review Focus ----
@@ -683,10 +637,10 @@ mod tests {
     fn walking_across_flat_ground_never_catches_on_block_edges() {
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 180, &input(1.0, 1.0, 0.0), 0.3, ground);
-        let moved = (p.feet - Vec3::new(0.5, p.feet.y, 0.5)).length();
+        let moved = (p.feet() - Vec3::new(0.5, p.feet().y, 0.5)).length();
         assert!((moved - WALK_SPEED * 3.0).abs() < 0.05, "moved {moved}");
-        assert!((p.feet.y - 64.0).abs() <= SKIN + 1e-4);
-        assert!(p.on_ground);
+        assert!((p.feet().y - 64.0).abs() <= SKIN + 1e-4);
+        assert!(p.body.on_ground());
     }
 
     /// 墙在 x ≥ 3；斜着朝 +X、-Z 走（yaw = 45°）：x 被墙挡住，z 照样往前。
@@ -695,8 +649,8 @@ mod tests {
         let wall = |p: IVec3| p.y <= 63 || p.x >= 3;
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         run(&mut p, 60, &input(1.0, 0.0, 0.0), 45f32.to_radians(), wall);
-        assert!(p.feet.x <= 3.0 - PLAYER_WIDTH / 2.0);
-        assert!(p.feet.z < 0.5 - 2.5);
+        assert!(p.feet().x <= 3.0 - PLAYER_WIDTH / 2.0);
+        assert!(p.feet().z < 0.5 - 2.5);
     }
 
     /// 只有 x ≤ 0 那一列有地面；脚底中心在 x = 1.2，身体（0.9..1.5）只压住 0.1 格。
@@ -705,7 +659,7 @@ mod tests {
         let ledge = |p: IVec3| p.y <= 63 && p.x <= 0;
         let mut p = Player::new(Vec3::new(1.2, 64.0, 0.5));
         run(&mut p, 60, &STILL, 0.0, ledge);
-        assert!((p.feet.y - 64.0).abs() <= SKIN + 1e-4);
+        assert!((p.feet().y - 64.0).abs() <= SKIN + 1e-4);
     }
 
     /// 天花板的底面在 y = 66，站着时头顶在 65.8，只有 0.2 格空隙。
@@ -715,10 +669,10 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
         p.step(&STILL, 0.0, DT, room);
         p.step(&input(0.0, 0.0, 1.0), 0.0, DT, room);
-        let mut heights = vec![p.feet.y];
+        let mut heights = vec![p.feet().y];
         for _ in 0..30 {
             p.step(&STILL, 0.0, DT, room);
-            heights.push(p.feet.y);
+            heights.push(p.feet().y);
         }
         let top = heights.iter().copied().fold(f32::MIN, f32::max);
         assert!(top <= 66.0 - PLAYER_HEIGHT);
@@ -728,7 +682,7 @@ mod tests {
             heights[peak + 1] < heights[peak] - 0.001,
             "stuck at the ceiling: {heights:?}"
         );
-        assert!(p.on_ground);
+        assert!(p.body.on_ground());
     }
 
     /// 站着不动时每一步都被地面挡住、竖直速度清零，不会越攒越快：
@@ -740,10 +694,10 @@ mod tests {
         run(&mut p, 300, &STILL, 0.0, ledge);
         let mut first_drop = None;
         for _ in 0..60 {
-            let before = p.feet.y;
+            let before = p.feet().y;
             p.step(&input(1.0, 0.0, 0.0), 90f32.to_radians(), DT, ledge);
-            if p.feet.y < before - 1e-6 {
-                first_drop = Some(before - p.feet.y);
+            if p.feet().y < before - 1e-6 {
+                first_drop = Some(before - p.feet().y);
                 break;
             }
         }
@@ -757,7 +711,7 @@ mod tests {
         run(&mut p, 10, &STILL, 0.0, ground);
         let dug = |q: IVec3| ground(q) && !(q.x == 0 && q.z == 0 && q.y >= 60);
         run(&mut p, 30, &STILL, 0.0, dug);
-        assert!(p.feet.y < 63.0);
+        assert!(p.feet().y < 63.0);
     }
 
     // ---- 世界的规则 ----
@@ -791,8 +745,8 @@ mod tests {
         for _ in 0..120 {
             update(&mut p, &world, &STILL, 0.0, DT);
         }
-        assert!((p.feet.y - 121.0).abs() <= SKIN + 1e-4);
-        assert!(p.on_ground);
+        assert!((p.feet().y - 121.0).abs() <= SKIN + 1e-4);
+        assert!(p.body.on_ground());
     }
 
     #[test]
@@ -803,7 +757,7 @@ mod tests {
         for _ in 0..30 {
             update(&mut p, &world, &input(1.0, 0.0, 0.0), 0.0, DT);
         }
-        assert_eq!(p.feet, far);
+        assert_eq!(p.feet(), far);
     }
 
     /// 半径 1 的世界里，区块 (2, 0)（x ≥ 32）只有数据、没有网格：碰撞时它是一堵看不见的墙。
@@ -826,9 +780,9 @@ mod tests {
             );
         }
         assert!(
-            (p.feet.x - (32.0 - PLAYER_WIDTH / 2.0 - SKIN)).abs() < 1e-4,
+            (p.feet().x - (32.0 - PLAYER_WIDTH / 2.0 - SKIN)).abs() < 1e-4,
             "x = {}",
-            p.feet.x
+            p.feet().x
         );
     }
 
@@ -840,7 +794,7 @@ mod tests {
         for _ in 0..30 {
             update(&mut p, &world, &input(0.0, 0.0, 1.0), 0.0, DT);
         }
-        assert!(p.feet.y > 100.0);
+        assert!(p.feet().y > 100.0);
     }
 
     #[test]
@@ -879,7 +833,7 @@ mod tests {
     fn a_fall_of_ten_blocks_costs_seven_points() {
         let mut p = Player::new(Vec3::new(0.5, 74.0, 0.5));
         run(&mut p, 120, &STILL, 0.0, ground);
-        assert!(p.on_ground);
+        assert!(p.body.on_ground());
         assert_eq!(p.health().points(), 13);
     }
 
@@ -896,7 +850,7 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 67.0, 0.5));
         run(&mut p, 30, &STILL, 0.0, ledge);
         run(&mut p, 120, &input(0.0, 1.0, 0.0), 0.0, ledge); // 往 +X 走下台阶
-        assert!(p.feet.y < 65.0, "walked off the ledge");
+        assert!(p.feet().y < 65.0, "walked off the ledge");
         assert_eq!(p.health().points(), 20);
     }
 
@@ -915,10 +869,10 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 100.0, 0.5));
         run(&mut p, 10, &STILL, 0.0, pillar);
         p.toggle_mode(pillar);
-        p.feet = Vec3::new(5.5, 70.0, 0.5);
+        p.body.fly(Vec3::new(5.0, -30.0, 0.0)); // 飞到柱子旁边 (5.5, 70, 0.5)
         p.toggle_mode(pillar);
         run(&mut p, 120, &STILL, 0.0, pillar);
-        assert!(p.on_ground);
+        assert!(p.body.on_ground());
         assert_eq!(p.health().points(), 17);
     }
 
@@ -935,8 +889,8 @@ mod tests {
         let mut p = Player::new(Vec3::new(0.5, 70.0, 0.5));
         p.health.damage(20);
         run(&mut p, 120, &input(1.0, 1.0, 1.0), 0.0, ground);
-        assert_eq!((p.feet.x, p.feet.z), (0.5, 0.5));
-        assert!(p.on_ground);
+        assert_eq!((p.feet().x, p.feet().z), (0.5, 0.5));
+        assert!(p.body.on_ground());
     }
 
     #[test]
@@ -945,6 +899,62 @@ mod tests {
         p.health.damage(20);
         p.toggle_mode(ground);
         assert_eq!(p.mode(), Mode::Walk);
+    }
+
+    // ---- M9b：被怪物打 ----
+
+    /// 站在平地上的玩家（先落地）。
+    fn standing_player() -> Player {
+        let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        run(&mut p, 10, &STILL, 0.0, ground);
+        assert!(p.body.on_ground());
+        p
+    }
+
+    #[test]
+    fn a_hit_hurts_and_pushes_the_player() {
+        let mut p = standing_player();
+        assert!(p.hurt(2, Vec3::X * 6.0, 5.0));
+        assert_eq!(p.health().points(), 18);
+        let mut left_the_ground = false;
+        for _ in 0..20 {
+            p.step(&STILL, 0.0, DT, ground);
+            left_the_ground |= !p.body.on_ground();
+        }
+        assert!(p.feet().x > 0.5 + 0.4, "x {}", p.feet().x);
+        assert!(left_the_ground);
+    }
+
+    #[test]
+    fn a_flying_player_is_not_hurt_or_pushed() {
+        let mut p = standing_player();
+        p.toggle_mode(ground);
+        let before = p.feet();
+        assert!(!p.hurt(2, Vec3::X * 6.0, 5.0));
+        assert_eq!(p.health().points(), 20);
+        run(&mut p, 20, &STILL, 0.0, ground);
+        assert_eq!(p.feet(), before);
+    }
+
+    #[test]
+    fn a_hit_during_invulnerability_does_not_push() {
+        let mut p = standing_player();
+        assert!(p.hurt(2, Vec3::X * 6.0, 5.0));
+        for _ in 0..24 {
+            update_on(&mut p, ground);
+        }
+        assert!(!p.hurt(2, Vec3::X * 6.0, 5.0));
+        let before = p.feet().x;
+        for _ in 0..20 {
+            update_on(&mut p, ground);
+        }
+        assert!((p.feet().x - before).abs() < 0.05);
+    }
+
+    /// 和 `run` 一样走一步，但同时让生命值计时（无敌时间要过去）。
+    fn update_on(p: &mut Player, is_solid: impl Fn(IVec3) -> bool) {
+        p.health.tick(DT);
+        p.step(&STILL, 0.0, DT, is_solid);
     }
 
     #[test]
@@ -979,8 +989,8 @@ mod tests {
             steps += 1;
         }
         assert_eq!(p.health().points(), 20);
-        assert_eq!((p.feet.x, p.feet.z), (spawn.x, spawn.z));
-        assert!((p.feet.y - spawn.y).abs() <= SKIN + 1e-4);
+        assert_eq!((p.feet().x, p.feet().z), (spawn.x, spawn.z));
+        assert!((p.feet().y - spawn.y).abs() <= SKIN + 1e-4);
         // 瞬移不插值：复活的这一步，画面不会从死的地方 (8.5, 8.5) 滑过来
         assert!(p.interpolated_eye(0.0).distance(p.eye()) < 0.1);
     }
@@ -1015,10 +1025,10 @@ mod tests {
             update(&mut p, &empty, &STILL, 0.0, DT);
         }
         assert_eq!(p.health().points(), 20);
-        assert_eq!(p.feet, Vec3::new(0.5, 90.0, 0.5));
+        assert_eq!(p.feet(), Vec3::new(0.5, 90.0, 0.5));
         let world = World::generate(SEED, IVec2::ZERO, 1);
         update(&mut p, &world, &STILL, 0.0, DT);
-        assert!((p.feet.y - spawn_point(&world).unwrap().y).abs() <= SKIN + 1e-4);
+        assert!((p.feet().y - spawn_point(&world).unwrap().y).abs() <= SKIN + 1e-4);
     }
 
     #[test]
@@ -1037,8 +1047,8 @@ mod tests {
         assert_eq!(p.health().points(), 20);
         assert_eq!(p.mode(), Mode::Fly);
         // 不再等了：按键又能动了
-        let feet = p.feet;
+        let feet = p.feet();
         update(&mut p, &world, &input(0.0, 0.0, -1.0), 0.0, DT);
-        assert_ne!(p.feet, feet);
+        assert_ne!(p.feet(), feet);
     }
 }

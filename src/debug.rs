@@ -101,7 +101,7 @@ pub struct PlayerStatus {
 }
 
 /// 标题栏里的统计文字，例如
-/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | HP 20/20 | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live`。
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | HP 20/20 | 0 mobs | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live`。
 ///
 /// `player` 是位置、行走 / 飞行和生命值（死了显示 `dead`），`selected` 是数字键选中、右键要放的方块，
 /// `loaded` 是已经加载了（网格建好了）的区块数，`drawn` 是一帧实际画了多少（三角形数只算画了的），
@@ -109,6 +109,7 @@ pub struct PlayerStatus {
 pub fn stats_text(
     report: &FrameReport,
     player: PlayerStatus,
+    mobs: Option<usize>,
     selected: Block,
     loaded: usize,
     drawn: DrawCounts,
@@ -124,9 +125,14 @@ pub fn stats_text(
         0 => "dead".to_string(),
         points => format!("HP {points}/{MAX_HEALTH}"),
     };
+    // F5 关掉怪物时显示 mobs off。
+    let mobs = match mobs {
+        Some(count) => format!("{count} mobs"),
+        None => "mobs off".to_string(),
+    };
     let position = player.position;
     format!(
-        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {health} | {selected:?} | {loaded} chunks, {} drawn | {} triangles | VSync {vsync} | Frustum {frustum}",
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {health} | {mobs} | {selected:?} | {loaded} chunks, {} drawn | {} triangles | VSync {vsync} | Frustum {frustum}",
         report.fps,
         report.frame_ms,
         position.x,
@@ -204,7 +210,8 @@ mod tests {
     }
 
     #[test]
-    fn stats_text_shows_loaded_and_drawn_chunks_drawn_triangles_vsync_and_the_frustum() {
+    fn stats_text_shows_the_mob_count_loaded_and_drawn_chunks_drawn_triangles_vsync_and_the_frustum()
+     {
         let report = FrameReport {
             fps: 64.0,
             frame_ms: 15.625,
@@ -221,12 +228,13 @@ mod tests {
                     mode: Mode::Walk,
                     health: 20,
                 },
+                Some(3),
                 Block::Planks,
                 289,
                 drawn,
                 &DebugSettings::default()
             ),
-            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | HP 20/20 | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live"
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | HP 20/20 | 3 mobs | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live"
         );
         let settings = DebugSettings {
             vsync: false,
@@ -241,12 +249,13 @@ mod tests {
                     mode: Mode::Fly,
                     health: 7,
                 },
+                None,
                 Block::Grass,
                 0,
                 DrawCounts::default(),
                 &settings
             ),
-            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | HP 7/20 | Grass | 0 chunks, 0 drawn | 0 triangles | VSync off | Frustum frozen"
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | HP 7/20 | mobs off | Grass | 0 chunks, 0 drawn | 0 triangles | VSync off | Frustum frozen"
         );
     }
 
@@ -264,11 +273,12 @@ mod tests {
         let text = stats_text(
             &report,
             player,
+            Some(0),
             Block::Planks,
             1,
             DrawCounts::default(),
             &DebugSettings::default(),
         );
-        assert!(text.contains("| walk | dead | Planks |"));
+        assert!(text.contains("| walk | dead | 0 mobs | Planks |"));
     }
 }

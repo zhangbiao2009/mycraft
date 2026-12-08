@@ -115,13 +115,16 @@ impl Health {
     /// - 还在无敌时间里：同一下伤害只算一次，并且不延长无敌时间。
     ///
     /// 伤害比剩下的血多时扣到 0 为止（`saturating_sub`，不会溢出成一个很大的数）。
-    pub fn damage(&mut self, amount: u32) {
+    ///
+    /// 返回这次伤害有没有生效（真的扣了血）。被怪物打时，生效了才击退（见 `Player::hurt`）。
+    pub fn damage(&mut self, amount: u32) -> bool {
         if self.is_dead() || amount == 0 || self.since_damage < INVULNERABLE_TIME {
-            return;
+            return false;
         }
         self.points = self.points.saturating_sub(amount);
         self.since_damage = 0.0;
         self.regen_timer = 0.0;
+        true
     }
 
     /// 过了 `dt` 秒（一个物理步）。活着、没满、并且离最后一次受伤已经 `REGEN_DELAY` 秒时，
@@ -324,5 +327,17 @@ mod tests {
         health.damage(19);
         wait(&mut health, 10.0);
         assert!(!health.respawn_due());
+    }
+
+    #[test]
+    fn damage_reports_whether_it_took_effect() {
+        let mut health = Health::default();
+        assert!(health.damage(2));
+        assert!(!health.damage(2));
+        wait(&mut health, 1.0);
+        assert!(!health.damage(0));
+        assert!(health.damage(20));
+        wait(&mut health, 1.0);
+        assert!(!health.damage(1));
     }
 }

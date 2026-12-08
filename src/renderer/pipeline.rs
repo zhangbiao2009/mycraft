@@ -68,7 +68,22 @@ impl VoxelPipelines {
             bind_group_layouts: &[Some(bind_group_layout)],
             immediate_size: 0,
         });
+        // 顶点缓冲里每个顶点的内存布局，必须和 `Vertex` 的字段顺序、类型一致。
+        const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+            0 => Float32x3, // position
+            1 => Float32x2, // uv
+            2 => Uint32,    // layer
+            3 => Float32,   // shade
+        ];
         // 一种画法（填充或线框）的两个变体：不剔除、剔除背面。
+        //
+        // - 背面剔除：从屏幕上看是逆时针的三角形算正面，顺时针的算背面，背面直接不画。
+        //   方块的面从外面看都是逆时针（见 world/mesher.rs），所以背对相机的面会被剔除，
+        //   一个方块最多只画 3 个面；
+        // - 深度测试：每画一个像素，先和深度缓冲里记录的距离比较，
+        //   比已经画过的东西更近（Less）才画，并更新记录（写深度）。这样近处的面总会挡住远处的面，
+        //   不管它们是按什么顺序画的；
+        // - 线框（`PolygonMode::Line`）只画三角形的三条边，需要设备开启 `POLYGON_MODE_LINE`。
         let variants = |polygon_mode| {
             [None, Some(wgpu::Face::Back)].map(|cull_mode| {
                 create_pipeline(
@@ -76,8 +91,22 @@ impl VoxelPipelines {
                     surface_format,
                     &layout,
                     &shader,
-                    polygon_mode,
-                    cull_mode,
+                    PipelineDesc {
+                        label: "voxel pipeline",
+                        vs_entry: "vs_main",
+                        fs_entry: "fs_main",
+                        vertex: wgpu::VertexBufferLayout {
+                            array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &ATTRIBUTES,
+                        },
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        depth_compare: wgpu::CompareFunction::Less,
+                        depth_write: true,
+                        cull_mode,
+                        polygon_mode,
+                        blend: None,
+                    },
                 )
             })
         };
@@ -105,69 +134,76 @@ impl VoxelPipelines {
     }
 }
 
-/// 创建一个画方块用的渲染管线。
-///
-/// - `polygon_mode`：`Fill` 画实心三角形；`Line` 只画三角形的三条边（线框），
-///   需要设备开启 `POLYGON_MODE_LINE` feature；
-/// - `cull_mode`：`Some(Back)` 剔除背面，`None` 正反面都画。
-fn create_pipeline(
+/// 一条渲染管线里各处（方块、准星、选中框、心和闪屏、怪物）不一样的设置。
+/// 其他设置（深度缓冲的格式、不做多重采样、写全部颜色通道、逆时针的三角形算正面）都一样，
+/// 见 `create_pipeline`。每一项为什么这么选，写在各自建管线的地方。
+pub(super) struct PipelineDesc<'a> {
+    pub(super) label: &'static str,
+    pub(super) vs_entry: &'static str,
+    pub(super) fs_entry: &'static str,
+    /// 顶点缓冲的布局：每个顶点多大、有哪些属性。
+    pub(super) vertex: wgpu::VertexBufferLayout<'a>,
+    pub(super) topology: wgpu::PrimitiveTopology,
+    pub(super) depth_compare: wgpu::CompareFunction,
+    /// 画上去以后更不更新深度缓冲：实心的东西要更新，才挡得住后面画的东西。
+    pub(super) depth_write: bool,
+    /// 剔除哪一面；`None` 正反面都画。
+    pub(super) cull_mode: Option<wgpu::Face>,
+    /// `Fill` 画实心三角形，`Line` 只画三角形的边（线框）。
+    pub(super) polygon_mode: wgpu::PolygonMode,
+    pub(super) blend: Option<wgpu::BlendState>,
+}
+
+/// 一个 `size` 字节、之后用 `write_buffer` 填写的顶点缓冲。
+pub(super) fn vertex_buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+pub(super) fn create_pipeline(
     device: &wgpu::Device,
     surface_format: wgpu::TextureFormat,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    polygon_mode: wgpu::PolygonMode,
-    cull_mode: Option<wgpu::Face>,
+    desc: PipelineDesc,
 ) -> wgpu::RenderPipeline {
-    // 顶点缓冲里每个顶点的内存布局，必须和 `Vertex` 的字段顺序、类型一致。
-    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-        0 => Float32x3, // position
-        1 => Float32x2, // uv
-        2 => Uint32,    // layer
-        3 => Float32,   // shade
-    ];
-
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("voxel pipeline"),
+        label: Some(desc.label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(desc.vs_entry),
             compilation_options: Default::default(),
             // wgpu 31 里每个顶点缓冲槽位是 Option（允许空着某个槽位），所以要包一层 Some。
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &ATTRIBUTES,
-            })],
+            buffers: &[Some(desc.vertex)],
         },
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            // 背面剔除：从屏幕上看是逆时针的三角形算正面，顺时针的算背面，背面直接不画。
-            // 方块的面从外面看都是逆时针（见 world/mesher.rs），所以背对相机的面会被剔除，
-            // 一个方块最多只画 3 个面。
+            topology: desc.topology,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode,
-            polygon_mode,
+            cull_mode: desc.cull_mode,
+            polygon_mode: desc.polygon_mode,
             ..Default::default()
         },
-        // 深度测试：每画一个像素，先和深度缓冲里记录的距离比较，
-        // 比已经画过的东西更近（Less）才画，并更新记录。这样近处的面总会挡住远处的面，
-        // 不管它们是按什么顺序画的。
+        // render pass 带着深度缓冲，管线就必须声明同样的深度格式，哪怕根本不做深度测试。
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(desc.depth_write),
+            depth_compare: Some(desc.depth_compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(desc.fs_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: None,
+                blend: desc.blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

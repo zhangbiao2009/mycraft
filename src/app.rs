@@ -19,6 +19,7 @@ use crate::camera::Camera;
 use crate::debug::{self, DebugSettings, FrameStats, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
+use crate::mobs::Mobs;
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
@@ -64,6 +65,8 @@ pub struct App {
     workers: Workers<Job, JobResult>,
     /// 玩家的物理状态（位置、速度、行走 / 飞行）。相机每帧跟着玩家的眼睛走。
     player: Player,
+    /// 所有怪物（见 mobs/mod.rs）。和玩家一起按固定步长更新。
+    mobs: Mobs,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
     timestep: FixedTimestep,
     camera: Camera,
@@ -106,6 +109,8 @@ impl App {
             loader: Loader::new(RENDER_DISTANCE, IN_FLIGHT_PER_WORKER * workers.count()),
             workers,
             player,
+            // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
+            mobs: Mobs::new(WORLD_SEED as u64),
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
             keys: MoveKeys::default(),
@@ -245,6 +250,11 @@ impl ApplicationHandler for App {
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F3 => toggle(&mut self.debug.freeze_frustum, "Frozen frustum"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    KeyCode::F5 => {
+                        self.mobs.toggle();
+                        let state = if self.mobs.enabled() { "on" } else { "off" };
+                        log::info!("Mobs: {state}");
+                    }
                     // 死了的时候 `toggle_mode` 什么也不做（见 player.rs）。
                     KeyCode::KeyF => {
                         player::toggle_mode(&mut self.player, &self.world);
@@ -294,6 +304,7 @@ impl ApplicationHandler for App {
                     let stats = debug::stats_text(
                         &report,
                         player,
+                        self.mobs.enabled().then_some(self.mobs.count()),
                         self.selected,
                         self.world.meshed_count(),
                         renderer.drawn(),
@@ -316,6 +327,8 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
+                    // 怪物在玩家之后走：要看到玩家这一步有没有复活（见 `Mobs::update`）。
+                    self.mobs.update(&self.world, &mut self.player, PHYSICS_DT);
                 }
                 log_health_change(&before, self.player.health());
                 renderer.set_health(self.player.health());
@@ -330,8 +343,10 @@ impl ApplicationHandler for App {
                     self.player.chunk(),
                 );
                 // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
+                let alpha = self.timestep.alpha();
                 self.camera
-                    .set_position(self.player.interpolated_eye(self.timestep.alpha()));
+                    .set_position(self.player.interpolated_eye(alpha));
+                renderer.set_entities(&self.mobs.vertices(alpha));
                 // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());

@@ -4,7 +4,7 @@
 
 use glam::{BVec3, IVec3, Vec2, Vec3};
 
-use crate::renderer::texture::DEPTH_FORMAT;
+use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
 /// 准星每条臂从中心伸出多长、条有多粗的一半，单位：逻辑像素。
 /// 整个十字是 20 × 2 的两根细条。
@@ -110,20 +110,25 @@ impl Overlay {
             immediate_size: 0,
         });
         let pipeline =
-            |desc: OverlayPipeline| create_pipeline(device, surface_format, &layout, &shader, desc);
+            |desc: PipelineDesc| create_pipeline(device, surface_format, &layout, &shader, desc);
+        // 两条管线都不剔除、都画实心：准星和选中框没有"背面"，
+        // F1 线框、F2 背面剔除这两个调试开关也不该影响它们。
 
         // 准星：
         // - 不做深度测试（Always）、不写深度：准星永远画在最上层，不会被方块挡住；
         // - 反色混合：最终颜色 = 输出 × (1 - 背景) + 背景 × 0。输出是白色 1，结果就是 1 - 背景，
         //   也就是背景的反色：天空上偏橙、草地上偏粉、深色的石头上偏亮，在哪儿都看得清。
         //   （surface 是 sRGB 格式，混合在线性空间里进行，所以不是字面上的"255 - 字节值"。）
-        let crosshair_pipeline = pipeline(OverlayPipeline {
+        let crosshair_pipeline = pipeline(PipelineDesc {
             label: "crosshair pipeline",
             vs_entry: "vs_crosshair",
             fs_entry: "fs_crosshair",
             vertex: position_only(&wgpu::vertex_attr_array![0 => Float32x2]),
             topology: wgpu::PrimitiveTopology::TriangleList,
             depth_compare: wgpu::CompareFunction::Always,
+            depth_write: false,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
             blend: Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::OneMinusDst,
@@ -138,13 +143,16 @@ impl Overlay {
         // - 要做深度测试：被前面的方块挡住的棱不画。用 LessEqual 而不是方块的 Less，
         //   深度正好相等的线也能画上去；
         // - 不写深度：线不该挡住后面画的东西。
-        let selection_pipeline = pipeline(OverlayPipeline {
+        let selection_pipeline = pipeline(PipelineDesc {
             label: "selection pipeline",
             vs_entry: "vs_selection",
             fs_entry: "fs_selection",
             vertex: position_only(&wgpu::vertex_attr_array![0 => Float32x3]),
             topology: wgpu::PrimitiveTopology::LineList,
             depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write: false,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
             blend: None,
         });
 
@@ -196,18 +204,6 @@ impl Overlay {
     }
 }
 
-/// 画在方块上面的东西（准星、选中框，还有 hud.rs 里的心和闪屏）的管线只有这几处不一样。
-pub(super) struct OverlayPipeline<'a> {
-    pub(super) label: &'static str,
-    pub(super) vs_entry: &'static str,
-    pub(super) fs_entry: &'static str,
-    /// 顶点缓冲的布局。准星是 2 个 f32（NDC），选中框是 3 个（世界坐标），心是位置 + 颜色。
-    pub(super) vertex: wgpu::VertexBufferLayout<'a>,
-    pub(super) topology: wgpu::PrimitiveTopology,
-    pub(super) depth_compare: wgpu::CompareFunction,
-    pub(super) blend: Option<wgpu::BlendState>,
-}
-
 /// 顶点只有一个属性（位置）时的布局：一个顶点就是这个属性那么大。
 fn position_only(attribute: &[wgpu::VertexAttribute; 1]) -> wgpu::VertexBufferLayout<'_> {
     wgpu::VertexBufferLayout {
@@ -215,61 +211,6 @@ fn position_only(attribute: &[wgpu::VertexAttribute; 1]) -> wgpu::VertexBufferLa
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: attribute,
     }
-}
-
-/// 一个 `size` 字节、之后用 `write_buffer` 填写的顶点缓冲。
-pub(super) fn vertex_buffer(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: size as wgpu::BufferAddress,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-pub(super) fn create_pipeline(
-    device: &wgpu::Device,
-    surface_format: wgpu::TextureFormat,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    desc: OverlayPipeline,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(desc.label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(desc.vs_entry),
-            compilation_options: Default::default(),
-            buffers: &[Some(desc.vertex)],
-        },
-        // 不剔除：准星、选中框和心都没有"背面"，F2 的背面剔除开关也不该影响它们。
-        primitive: wgpu::PrimitiveState {
-            topology: desc.topology,
-            ..Default::default()
-        },
-        // render pass 带着深度缓冲，管线就必须声明同样的深度格式，哪怕根本不做深度测试。
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(desc.depth_compare),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(desc.fs_entry),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: desc.blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 #[cfg(test)]

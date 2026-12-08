@@ -3,6 +3,7 @@
 //! 程序入口：初始化日志和看门狗，创建 winit 事件循环，然后把控制权交给 `App`。
 
 mod app;
+mod body;
 mod camera;
 mod collision;
 mod debug;
@@ -11,9 +12,11 @@ mod hash;
 mod health;
 mod input;
 mod logging;
+mod mobs;
 mod player;
 mod raycast;
 mod renderer;
+mod rng;
 mod timestep;
 mod watchdog;
 mod workers;

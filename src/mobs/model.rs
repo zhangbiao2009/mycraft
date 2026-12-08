@@ -1,0 +1,342 @@
+//! 怪物的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
+//!
+//! ## 层级变换
+//!
+//! 每个部件是一个长方体，先在"本地坐标"里摆好：脚底中心是原点，面朝 −Z，单位是格。
+//! 一个顶点要经过三步才到世界里：
+//!
+//! 1. 四肢绕自己的转轴（髋、肩）绕 X 轴摆：先把转轴平移到原点，转，再平移回去；
+//! 2. 整个身体绕 Y 轴转身，面朝 `camera::heading(yaw)`；
+//! 3. 平移到脚底的位置。
+//!
+//! 写成矩阵是 `平移(脚底) · 绕 Y 转(−yaw) · 平移(转轴) · 绕 X 转(角度) · 平移(−转轴)`，
+//! 从右往左作用在顶点上。转身用 −yaw，是因为 heading(yaw) = (sin yaw, 0, −cos yaw)：
+//! 把本地的前方 (0, 0, −1) 绕 Y 转 −yaw，正好得到它。
+//!
+//! ## 绕序和背面剔除
+//!
+//! 每个面的 4 个角和方块用同一张表（`mesher::face_corners`），也一样拆成 0-1-2、0-2-3
+//! 两个三角形（`mesher::QUAD_TRIANGLES`），从外面看是逆时针。
+//! 旋转和平移不会把盒子翻成镜像，变换以后从外面看还是逆时针，
+//! 所以背面剔除照样对。（只有缩放成负数这种"照镜子"的变换才会翻转绕序；
+//! 这里只把单位立方体按 min..max 正向拉伸。）
+
+use glam::{Affine3A, Vec3};
+
+use super::MobKind;
+use crate::world::block::Face;
+use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
+
+/// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
+const BOX_VERTICES: usize = 36;
+/// 一个怪物最多几个顶点：泥巴人 8 个长方体（两条腿、身体、两条手臂、头、两只眼睛）。
+pub(super) const MAX_VERTICES_PER_MOB: usize = 8 * BOX_VERTICES;
+
+/// 泥巴人的颜色（线性值，surface 是 sRGB 格式，输出时 GPU 会换算）。
+/// 泥：sRGB (110, 78, 48)；腿深一点：(90, 62, 38)；眼睛是发光的橙色：(255, 150, 30)。
+const MUD: [f32; 3] = [0.156, 0.076, 0.030];
+const LEG: [f32; 3] = [0.102, 0.048, 0.019];
+const EYE: [f32; 3] = [1.0, 0.305, 0.013];
+
+/// 髋和肩：腿、手臂绕这两条（平行于 X 轴的）线摆。
+const HIP: Vec3 = Vec3::new(0.0, 0.5, 0.0);
+const SHOULDER: Vec3 = Vec3::new(0.0, 1.05, 0.0);
+
+/// 怪物的一个顶点：世界坐标和颜色（已经按面的朝向变暗）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct EntityVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+}
+
+/// 画一个怪物需要知道的全部：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）。
+pub(super) struct Pose {
+    pub kind: MobKind,
+    pub feet: Vec3,
+    pub yaw: f32,
+    pub swing: f32,
+}
+
+/// 模型的一个部件：本地坐标里 `min`..`max` 的长方体，绕过 `pivot` 的 X 轴转 `angle`。
+struct Part {
+    min: Vec3,
+    max: Vec3,
+    pivot: Vec3,
+    angle: f32,
+    color: [f32; 3],
+    /// 按面的朝向变暗。眼睛不变暗：看起来像自己在发光。
+    shaded: bool,
+}
+
+impl Part {
+    /// 不动的部件。
+    fn fixed(min: [f32; 3], max: [f32; 3], color: [f32; 3]) -> Part {
+        Part {
+            min: Vec3::from_array(min),
+            max: Vec3::from_array(max),
+            pivot: Vec3::ZERO,
+            angle: 0.0,
+            color,
+            shaded: true,
+        }
+    }
+
+    /// 绕 `pivot` 摆 `angle` 的部件（四肢）。正角度让下端往前（−Z）。
+    fn swinging(min: [f32; 3], max: [f32; 3], pivot: Vec3, angle: f32, color: [f32; 3]) -> Part {
+        Part {
+            pivot,
+            angle,
+            ..Part::fixed(min, max, color)
+        }
+    }
+
+    /// 眼睛：不变暗。
+    fn glowing(min: [f32; 3], max: [f32; 3], color: [f32; 3]) -> Part {
+        Part {
+            shaded: false,
+            ..Part::fixed(min, max, color)
+        }
+    }
+}
+
+/// 泥巴人的 8 个部件。左边是 −X（面朝 −Z 时，左手在 −X 那边）。
+/// 走路时左腿和右臂一起往前，右腿和左臂一起往后，像人走路一样。
+fn mudling(swing: f32) -> [Part; 8] {
+    [
+        Part::swinging([-0.24, 0.0, -0.12], [-0.02, 0.5, 0.12], HIP, swing, LEG),
+        Part::swinging([0.02, 0.0, -0.12], [0.24, 0.5, 0.12], HIP, -swing, LEG),
+        Part::fixed([-0.26, 0.5, -0.16], [0.26, 1.1, 0.16], MUD),
+        Part::swinging(
+            [-0.42, 0.55, -0.1],
+            [-0.26, 1.1, 0.1],
+            SHOULDER,
+            -swing,
+            MUD,
+        ),
+        Part::swinging([0.26, 0.55, -0.1], [0.42, 1.1, 0.1], SHOULDER, swing, MUD),
+        Part::fixed([-0.25, 1.1, -0.25], [0.25, 1.6, 0.25], MUD),
+        // 眼睛比脸（z = −0.25）往前凸出 0.02 格：贴在同一个平面上会 z-fighting。
+        Part::glowing([-0.17, 1.36, -0.27], [-0.07, 1.44, -0.25], EYE),
+        Part::glowing([0.07, 1.36, -0.27], [0.17, 1.44, -0.25], EYE),
+    ]
+}
+
+/// 把一个怪物的所有长方体加到 `out` 后面（世界坐标）。
+pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
+    let parts = match pose.kind {
+        MobKind::Mudling => mudling(pose.swing),
+    };
+    // 转身、搬到脚底：所有部件都一样。
+    let body = Affine3A::from_translation(pose.feet) * Affine3A::from_rotation_y(-pose.yaw);
+    for part in parts {
+        let limb = Affine3A::from_translation(part.pivot)
+            * Affine3A::from_rotation_x(part.angle)
+            * Affine3A::from_translation(-part.pivot);
+        box_vertices(
+            part.min,
+            part.max,
+            body * limb,
+            part.color,
+            part.shaded,
+            out,
+        );
+    }
+}
+
+/// 一个 `min`..`max` 的长方体经过 `transform` 以后的 36 个顶点：每个面两个三角形，
+/// 从外面看逆时针（见模块注释）。`shaded` 时颜色乘上面的亮度，和方块一样。
+fn box_vertices(
+    min: Vec3,
+    max: Vec3,
+    transform: Affine3A,
+    color: [f32; 3],
+    shaded: bool,
+    out: &mut Vec<EntityVertex>,
+) {
+    let size = max - min;
+    for face in Face::ALL {
+        // face_corners 是单位立方体上的角（0 或 1），按 min..max 拉伸。
+        let corners = face_corners(face)
+            .map(|corner| transform.transform_point3(min + Vec3::from_array(corner) * size));
+        let shade = if shaded { face_shade(face) } else { 1.0 };
+        let color = color.map(|c| c * shade);
+        for i in QUAD_TRIANGLES {
+            out.push(EntityVertex {
+                position: corners[i].to_array(),
+                color,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::heading;
+
+    /// 脚底在原点的泥巴人。
+    fn pose(yaw: f32, swing: f32) -> Vec<EntityVertex> {
+        let mut out = Vec::new();
+        mob_vertices(
+            &Pose {
+                kind: MobKind::Mudling,
+                feet: Vec3::ZERO,
+                yaw,
+                swing,
+            },
+            &mut out,
+        );
+        out
+    }
+
+    fn position(v: &EntityVertex) -> Vec3 {
+        Vec3::from_array(v.position)
+    }
+
+    fn average(points: impl Iterator<Item = Vec3>) -> Vec3 {
+        let (sum, n) = points.fold((Vec3::ZERO, 0), |(sum, n), p| (sum + p, n + 1));
+        assert!(n > 0);
+        sum / n as f32
+    }
+
+    /// 每个三角形（3 个顶点）和它的法线：从外面看逆时针时法线朝外。
+    fn triangles(vertices: &[EntityVertex]) -> impl Iterator<Item = (Vec3, &[EntityVertex])> {
+        vertices.chunks(3).map(|t| {
+            let [a, b, c] = [&t[0], &t[1], &t[2]].map(position);
+            ((b - a).cross(c - a), t)
+        })
+    }
+
+    #[test]
+    fn a_mudling_is_1_6_tall_and_stands_on_its_feet() {
+        let vertices = pose(0.0, 0.0);
+        assert_eq!(vertices.len(), MAX_VERTICES_PER_MOB);
+        let ys = vertices.iter().map(|v| v.position[1]);
+        let (low, high) = ys.fold((f32::MAX, f32::MIN), |(lo, hi), y| (lo.min(y), hi.max(y)));
+        assert!(low.abs() < 1e-5, "{low}");
+        assert!((high - 1.6).abs() < 1e-5, "{high}");
+    }
+
+    #[test]
+    fn a_mudling_looks_where_it_is_heading() {
+        for yaw in [0.0, 1.0, -2.5] {
+            let vertices = pose(yaw, 0.0);
+            let eyes = average(vertices.iter().filter(|v| v.color == EYE).map(position));
+            assert!(
+                eyes.with_y(0.0).dot(heading(yaw)) > 0.2,
+                "yaw {yaw}: {eyes}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_triangle_faces_away_from_its_box() {
+        let min = Vec3::new(-0.3, 0.2, -0.1);
+        let max = Vec3::new(0.5, 1.0, 0.4);
+        let transform = Affine3A::from_rotation_y(0.7) * Affine3A::from_rotation_x(0.3);
+        let center = transform.transform_point3((min + max) / 2.0);
+        let mut out = Vec::new();
+        box_vertices(min, max, transform, MUD, true, &mut out);
+        assert_eq!(out.len(), BOX_VERTICES);
+        for (normal, triangle) in triangles(&out) {
+            let middle = average(triangle.iter().map(position));
+            assert!(normal.dot(middle - center) > 0.0, "{middle}");
+        }
+    }
+
+    #[test]
+    fn every_box_of_a_turned_swinging_mudling_is_closed_and_faces_outward() {
+        let vertices = pose(0.7, 0.4);
+        for part in vertices.chunks(BOX_VERTICES) {
+            let center = average(part.iter().map(position));
+            for (normal, triangle) in triangles(part) {
+                let middle = average(triangle.iter().map(position));
+                // 盒子翻过来（min > max）时法线朝里，压扁了（min = max）时法线是 0。
+                assert!(normal.dot(middle - center) > 1e-6, "{middle}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_standing_mudling_is_left_right_symmetric() {
+        // 不同的（位置取到 0.0001 格，颜色）组合；x 取反以后还是同一组。
+        // 要去重：镜像以后每个面用另一条对角线分成两个三角形，同一个角出现的次数会变。
+        let key = |v: &EntityVertex, mirror: f32| {
+            let p = Vec3::from_array(v.position) * Vec3::new(mirror, 1.0, 1.0);
+            let round = |f: f32| (f * 10_000.0).round() as i64;
+            let color = v.color.map(|c| (c * 10_000.0).round() as i64);
+            (round(p.x), round(p.y), round(p.z), color)
+        };
+        let vertices = pose(0.0, 0.0);
+        let sorted = |mirror: f32| {
+            let mut keys: Vec<_> = vertices.iter().map(|v| key(v, mirror)).collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        };
+        assert_eq!(sorted(1.0), sorted(-1.0));
+    }
+
+    #[test]
+    fn legs_swing_opposite_each_other() {
+        let vertices = pose(0.0, 0.5);
+        // 身体从 y = 0.5 开始，手臂的下端摆起来也在 0.6 左右：y < 0.25 的只有腿的下半截。
+        // （不能按颜色 LEG 挑：侧面按朝向变暗了，只有顶面正好等于 LEG。）
+        let feet: Vec<Vec3> = vertices
+            .iter()
+            .map(position)
+            .filter(|p| p.y < 0.25)
+            .collect();
+        let left = average(feet.iter().copied().filter(|p| p.x < 0.0));
+        let right = average(feet.iter().copied().filter(|p| p.x > 0.0));
+        // 面朝 −Z：左脚往前（z < 0），右脚往后。
+        assert!(left.z < 0.0, "{left}");
+        assert!(right.z > 0.0, "{right}");
+    }
+
+    #[test]
+    fn each_arm_swings_against_the_leg_on_its_side() {
+        let vertices = pose(0.0, 0.5);
+        // 手臂在 |x| > 0.26 的地方（身体只到 0.26），下半截在 y < 0.8。
+        let hand = |side: f32| {
+            average(
+                vertices
+                    .iter()
+                    .map(position)
+                    .filter(|p| p.x * side > 0.3 && p.y < 0.8),
+            )
+        };
+        // 左腿往前（见上一个测试），左臂往后；右边反过来。
+        assert!(hand(-1.0).z > 0.0, "{}", hand(-1.0));
+        assert!(hand(1.0).z < 0.0, "{}", hand(1.0));
+    }
+
+    #[test]
+    fn eyes_glow_and_the_body_is_shaded_by_face() {
+        let vertices = pose(0.0, 0.0);
+        // 眼睛不变暗：每个面都正好是 EYE。
+        assert_eq!(
+            vertices.iter().filter(|v| v.color == EYE).count(),
+            2 * BOX_VERTICES
+        );
+        // 头（y 在 1.1 以上，都是泥的颜色）：顶面等于 MUD，侧面比 MUD 暗。
+        let (mut tops, mut sides) = (0, 0);
+        for (normal, triangle) in triangles(&vertices) {
+            let color = triangle[0].color;
+            let on_head = triangle.iter().all(|v| v.position[1] > 1.1 - 1e-5);
+            if color == EYE || !on_head {
+                continue;
+            }
+            let normal = normal.normalize();
+            if normal.y > 0.99 {
+                assert_eq!(color, MUD);
+                tops += 1;
+            } else if normal.y.abs() < 0.01 {
+                assert!((0..3).all(|i| color[i] < MUD[i]), "{color:?}");
+                sides += 1;
+            }
+        }
+        assert!(tops > 0 && sides > 0);
+    }
+}

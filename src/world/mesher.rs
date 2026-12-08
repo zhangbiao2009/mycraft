@@ -55,7 +55,7 @@ pub struct Vertex {
 }
 
 /// 面的亮度。还没有光照，就按朝向写死几个值，让相邻的面明暗不同，看得出立体感。
-fn face_shade(face: Face) -> f32 {
+pub fn face_shade(face: Face) -> f32 {
     match face {
         Face::PosY => 1.0,
         Face::PosZ | Face::NegZ => 0.8,
@@ -67,7 +67,7 @@ fn face_shade(face: Face) -> f32 {
 /// 面的 4 个角（相对方块的最小角），按从外面看"左下、右下、右上、左上"的顺序。
 ///
 /// 侧面以 +Y 为"上"；顶面从上往下看，以 -Z 为"上"；底面从下往上看，以 +Z 为"上"。
-fn face_corners(face: Face) -> [[f32; 3]; 4] {
+pub fn face_corners(face: Face) -> [[f32; 3]; 4] {
     match face {
         Face::PosX => [[1., 0., 1.], [1., 0., 0.], [1., 1., 0.], [1., 1., 1.]],
         Face::NegX => [[0., 0., 0.], [0., 0., 1.], [0., 1., 1.], [0., 1., 0.]],
@@ -77,6 +77,10 @@ fn face_corners(face: Face) -> [[f32; 3]; 4] {
         Face::NegZ => [[1., 0., 0.], [0., 0., 0.], [0., 1., 0.], [1., 1., 0.]],
     }
 }
+
+/// 一个面（`face_corners` 的 4 个角）拆成两个三角形：0-1-2 和 0-2-3，从外面看都是逆时针。
+/// 方块的网格和怪物的长方体（mobs/model.rs）都按这个拆。
+pub const QUAD_TRIANGLES: [usize; 6] = [0, 1, 2, 0, 2, 3];
 
 /// 左下、右下、右上、左上 4 个角对应的贴图坐标。v = 0 是贴图的顶边。
 const CORNER_UVS: [[f32; 2]; 4] = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
@@ -103,7 +107,7 @@ fn push_face(
             shade: face_shade(face),
         });
     }
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    indices.extend(QUAD_TRIANGLES.map(|i| base + i as u32));
 }
 
 /// 为中间的区块生成网格，只保留露在外面的面。顶点里写的是世界坐标。

@@ -88,6 +88,19 @@ impl Aabb {
     pub fn overlaps_block(&self, block: IVec3) -> bool {
         (0..3).all(|axis| overlapped_cells(self.min[axis], self.max[axis]).contains(&block[axis]))
     }
+
+    /// 六个方向各往外扩大 `margin`。怪物的"够得着"就是碰撞盒扩大 0.3 格（见 mobs）。
+    pub fn expand(&self, margin: f32) -> Aabb {
+        Aabb {
+            min: self.min - Vec3::splat(margin),
+            max: self.max + Vec3::splat(margin),
+        }
+    }
+
+    /// 和另一个盒子有没有重叠：三个轴上的区间都真的重叠，只是贴着（边正好相等）不算。
+    pub fn intersects(&self, other: &Aabb) -> bool {
+        self.min.cmplt(other.max).all() && other.min.cmplt(self.max).all()
+    }
 }
 
 /// AABB 覆盖到的格子里，有没有实心的、并且真的和它重叠（只是贴着不算）。
@@ -404,5 +417,23 @@ mod tests {
                 "{d}"
             );
         }
+    }
+
+    #[test]
+    fn expanded_boxes_touching_by_a_gap_do_not_intersect() {
+        let unit = Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+        };
+        let shifted = |x: f32| Aabb {
+            min: Vec3::new(x, 0.0, 0.0),
+            max: Vec3::new(x + 1.0, 1.0, 1.0),
+        };
+        let apart = shifted(1.5);
+        assert!(!unit.intersects(&apart));
+        assert!(!unit.expand(0.3).intersects(&apart));
+        assert!(unit.expand(0.6).intersects(&apart));
+        assert!(unit.intersects(&unit));
+        assert!(!unit.intersects(&shifted(1.0)));
     }
 }

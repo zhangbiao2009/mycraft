@@ -14,6 +14,7 @@
 //!             Queue 用来把录制好的命令提交给显卡执行
 //! ```
 
+mod entity;
 mod hud;
 mod overlay;
 mod pipeline;
@@ -33,6 +34,7 @@ use crate::collision::Aabb;
 use crate::debug::{DebugSettings, DrawCounts};
 use crate::frustum::{Frustum, FrustumFreeze};
 use crate::health::Health;
+use crate::mobs::model::EntityVertex;
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::mesher::Vertex;
 
@@ -82,6 +84,8 @@ pub struct Renderer {
     frozen_frustum: FrustumFreeze,
     /// 上一次 `render` 实际画了多少，显示在标题栏。
     drawn: DrawCounts,
+    /// 怪物，画在方块之后（要和方块比深度）。
+    entities: entity::Entities,
     /// 准星和选中框，画在方块上面。
     overlay: overlay::Overlay,
     /// 屏幕下方的心和闪屏，最后画，盖在所有东西上面。
@@ -186,6 +190,7 @@ impl Renderer {
             texture::create_depth_view(&device, config.width.max(1), config.height.max(1));
         let bind_group_layout = pipeline::create_bind_group_layout(&device);
         let pipelines = pipeline::VoxelPipelines::new(&device, config.format, &bind_group_layout);
+        let entities = entity::Entities::new(&device, config.format, &bind_group_layout);
         let overlay = overlay::Overlay::new(&device, config.format, &bind_group_layout);
         let hud = hud::Hud::new(&device, config.format);
 
@@ -233,9 +238,15 @@ impl Renderer {
             meshes: HashMap::new(),
             frozen_frustum: FrustumFreeze::default(),
             drawn: DrawCounts::default(),
+            entities,
             overlay,
             hud,
         }
+    }
+
+    /// 换上这一帧所有怪物的顶点（世界坐标，见 mobs/model.rs）。
+    pub fn set_entities(&mut self, vertices: &[EntityVertex]) {
+        self.entities.set(&self.device, &self.queue, vertices);
     }
 
     /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
@@ -480,6 +491,9 @@ impl Renderer {
                 drawn.triangles += mesh.triangles();
             }
             self.drawn = drawn;
+            // 怪物：和方块一样做深度测试、写深度，被方块挡住的部分不画。
+            // 它用的 bind group 0（相机矩阵）上面已经设好了。
+            self.entities.draw(&mut pass);
             // 准星和选中框最后画：选中框要和已经画好的方块比深度，准星要盖在所有东西上面。
             // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
             self.overlay.draw(&mut pass);

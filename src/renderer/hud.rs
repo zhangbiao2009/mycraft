@@ -3,7 +3,7 @@
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
 use crate::health::{HEART_COUNT, Heart};
-use crate::renderer::overlay::{OverlayPipeline, create_pipeline, vertex_buffer};
+use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
 /// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
 ///
@@ -165,9 +165,10 @@ impl Hud {
             bind_group_layouts: &[],
             immediate_size: 0,
         });
-        // 和准星共用一个建管线的函数（见 overlay.rs），这里只写不一样的地方：
+        // 和其他管线共用一个建管线的函数（见 pipeline.rs），这里只写不一样的地方：
         // - 顶点是位置（2 个 f32，NDC）+ 颜色（4 个 f32）；
         // - 不做深度测试（Always）、不写深度：永远画在最上层；
+        // - 不剔除、画实心：心和闪屏没有"背面"，F1、F2 的调试开关也不该影响它们；
         // - alpha 混合：最终颜色 = 输出 × α + 背景 × (1 − α)。
         //   闪屏的 α 是 0.35 或 0.45，后面的画面透过来，只是偏红；
         //   心的 α 是 1，结果就是心自己的颜色，正好盖住后面。
@@ -176,7 +177,7 @@ impl Hud {
             surface_format,
             &layout,
             &shader,
-            OverlayPipeline {
+            PipelineDesc {
                 label: "hud pipeline",
                 vs_entry: "vs_main",
                 fs_entry: "fs_main",
@@ -187,6 +188,9 @@ impl Hud {
                 },
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 depth_compare: wgpu::CompareFunction::Always,
+                depth_write: false,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             },
         );
