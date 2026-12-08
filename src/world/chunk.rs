@@ -20,7 +20,10 @@ const CHUNK_VOLUME: usize = (CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE) as usize;
 ///
 /// 能用 `==` 比较（测试里检查"同样的种子生成同样的区块"），但不派生 `Debug`：
 /// 打印 32768 个方块没法看。
-#[derive(PartialEq)]
+///
+/// 能复制（`Clone`）：主线程改方块时，如果后台线程手里还拿着这份数据，
+/// `Arc::make_mut` 要先复制一份再改（写时复制，见 `World::set_block`）。
+#[derive(Clone, PartialEq)]
 pub struct Chunk {
     blocks: Box<[Block; CHUNK_VOLUME]>,
 }

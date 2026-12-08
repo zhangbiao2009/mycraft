@@ -1,6 +1,6 @@
 //! 世界：方块数据和由方块数据生成的网格。
 //!
-//! `World` 按区块坐标存放所有已经生成的区块，并给网格生成器拼好它要的 3×3 邻居；
+//! `World` 按区块坐标存放所有已经生成的区块，并给网格生成器拼好它要的 3×3 邻居（`snapshot`，也发给后台线程用）；
 //! 也负责按世界坐标读写方块，改了方块以后告诉调用方哪些区块的网格要重建。
 
 pub mod block;
@@ -11,12 +11,14 @@ pub mod noise;
 pub mod terrain;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use glam::{IVec2, IVec3};
 
 use crate::world::block::{Block, Face};
 use crate::world::chunk::{CHUNK_HEIGHT, Chunk, split_block_pos};
 use crate::world::mesher::{Vertex, mesh_chunk, neighbor_index};
+use crate::world::terrain::generate_chunk;
 
 /// 渲染距离 R：以相机所在的区块为中心，画 (2R + 1)² 个区块。R = 8 时是 17 × 17 = 289 个。
 pub const RENDER_DISTANCE: i32 = 8;
@@ -40,14 +42,57 @@ fn chunks_in_radius(center: IVec2, radius: i32) -> impl Iterator<Item = IVec2> {
 ///
 /// 规矩：**有网格的区块，3×3 的数据一定都在**（挖方块以后重建网格要用）。
 /// `mark_meshed` 和 `remove_chunk` 都会检查这一条。
+///
+/// 方块数据放在 `Arc` 里、带版本号（见 `ChunkEntry`）：建网格的后台线程拿走的是 `snapshot`，
+/// 主线程照样能改方块；送回的网格用 `is_current` 检查是不是按最新的数据建的。
 pub struct World {
     seed: u32,
-    /// 已经生成的方块数据，按区块坐标存放。
-    chunks: HashMap<IVec2, Chunk>,
+    /// 已经生成的方块数据和它们的版本号，按区块坐标存放。
+    chunks: HashMap<IVec2, ChunkEntry>,
     /// 网格已经建好的区块：只有它们算"加载了"。
     meshed: HashSet<IVec2>,
     /// 玩家改过的方块：区块坐标 → (区块内坐标 → 方块)。区块卸载以后还留着，重新生成时放回去。
     edits: HashMap<IVec2, HashMap<IVec3, Block>>,
+    /// 下一个要发出去的版本号。只增不减，所以一个号永远只代表一份数据。
+    next_version: u64,
+}
+
+/// 一个区块的方块数据，和它现在的版本号。
+///
+/// 数据放在 `Arc`（原子引用计数的共享指针）里：发给后台线程建网格时只克隆 `Arc`，
+/// 也就是多一个"拥有者"、计数加 1，不复制 32 KB 的数据。主线程改方块时用 `Arc::make_mut`：
+/// 如果后台线程手里还拿着这份数据，就先复制一份再改（写时复制），后台线程看到的还是原来那份，
+/// 两边不会同时读写同一块内存。
+struct ChunkEntry {
+    chunk: Arc<Chunk>,
+    /// 数据每变一次（新生成、改方块）就换一个新号。后台线程送回网格时带着它用的版本号，
+    /// 对不上就说明网格是按旧数据建的（见 `World::is_current`）。
+    version: u64,
+}
+
+/// 给一个区块建网格要用的全部数据：它和 8 个邻居的方块数据，和拍快照时它们的版本号。
+///
+/// 发给后台线程用：克隆 `Arc` 不复制数据；之后主线程再改方块是写时复制，这里的数据不会变。
+/// 网格送回来时带上 `versions`，主线程用 `World::is_current` 检查这期间 9 个区块有没有变过。
+pub struct Snapshot {
+    /// 要建网格的区块。
+    pub pos: IVec2,
+    /// 3×3 个区块的数据，顺序和 `mesher::neighbor_index` 一样。
+    chunks: [Arc<Chunk>; 9],
+    /// 拍快照时这 9 个区块的版本号，顺序同上。
+    versions: [u64; 9],
+}
+
+impl Snapshot {
+    /// 建网格（面剔除）。纯计算，可以在任何线程上跑。
+    pub fn mesh(&self) -> (Vec<Vertex>, Vec<u32>) {
+        mesh_chunk(self.pos, self.chunks.each_ref().map(|chunk| chunk.as_ref()))
+    }
+
+    /// 拍快照时 9 个区块的版本号。
+    pub fn versions(&self) -> [u64; 9] {
+        self.versions
+    }
 }
 
 impl World {
@@ -58,6 +103,7 @@ impl World {
             chunks: HashMap::new(),
             meshed: HashSet::new(),
             edits: HashMap::new(),
+            next_version: 0,
         }
     }
 
@@ -67,10 +113,16 @@ impl World {
     /// 为什么数据要比网格多一圈：区块边上的面挨着邻居区块里的方块，生成网格时要看邻居。
     /// 最外面那一圈只当邻居用、不画，这样要画的每个区块，3×3 邻居都是齐的。
     ///
-    /// 和游戏里每帧的加载是同一套代码（`loader::load_around`），只是不限数量，一次加载齐。
+    /// 启动时用：在主线程上一次做完，不经过后台线程（出生点要先有地面）。
+    /// "记为加载了"在这里先记，网格由调用方紧接着建（见 `app.rs` 的 `resumed`）。
     pub fn generate(seed: u32, center: IVec2, render_distance: i32) -> World {
         let mut world = World::new(seed);
-        loader::load_around(&mut world, center, render_distance, usize::MAX);
+        for pos in chunks_in_radius(center, render_distance + 1) {
+            world.insert_chunk(pos, generate_chunk(seed, pos));
+        }
+        for pos in chunks_in_radius(center, render_distance) {
+            world.mark_meshed(pos);
+        }
         world
     }
 
@@ -101,13 +153,25 @@ impl World {
 
     /// 存下刚生成的区块 `chunk`，再把玩家在这个区块里改过的方块放回去：
     /// 区块卸载以后再生成，按种子生成出来的是原来的地形，改动要从清单里补上。
+    ///
+    /// 它拿到一个新的版本号：哪怕和以前卸载掉的数据一模一样，也算一份新数据，
+    /// 按旧数据建的网格送回来时就认得出来。
     pub fn insert_chunk(&mut self, chunk_pos: IVec2, mut chunk: Chunk) {
         if let Some(edits) = self.edits.get(&chunk_pos) {
             for (&local, &block) in edits {
                 chunk.set(local, block);
             }
         }
-        self.chunks.insert(chunk_pos, chunk);
+        let version = self.new_version();
+        let chunk = Arc::new(chunk);
+        self.chunks.insert(chunk_pos, ChunkEntry { chunk, version });
+    }
+
+    /// 发一个从没用过的版本号。
+    fn new_version(&mut self) -> u64 {
+        let version = self.next_version;
+        self.next_version += 1;
+        version
     }
 
     /// 删掉 `chunk_pos` 的方块数据（卸载）。改动清单不删：重新生成时还要放回去。
@@ -137,7 +201,7 @@ impl World {
 
     /// 以 `chunk_pos` 为中心的 3×3 个区块，按 `mesher::mesh_chunk` 要求的顺序排好。
     /// 有任何一个还没生成，就返回 `None`。
-    fn neighborhood(&self, chunk_pos: IVec2) -> Option<[&Chunk; 9]> {
+    fn neighborhood(&self, chunk_pos: IVec2) -> Option<[&ChunkEntry; 9]> {
         // 先全部填成中间的区块，再把 9 个位置（包括中间）逐个换成对应的区块。
         let mut chunks = [self.chunks.get(&chunk_pos)?; 9];
         for offset in chunks_in_radius(IVec2::ZERO, 1) {
@@ -171,15 +235,34 @@ impl World {
 
     /// 生成 `chunk_pos` 这个区块的网格。它和 8 个邻居的数据不全时返回 `None`。
     pub fn mesh(&self, chunk_pos: IVec2) -> Option<(Vec<Vertex>, Vec<u32>)> {
-        let neighbors = self.neighborhood(chunk_pos)?;
-        Some(mesh_chunk(chunk_pos, neighbors))
+        self.snapshot(chunk_pos).map(|snapshot| snapshot.mesh())
+    }
+
+    /// 给 `chunk_pos` 建网格要用的 3×3 数据和它们现在的版本号。数据不全时返回 `None`。
+    pub fn snapshot(&self, chunk_pos: IVec2) -> Option<Snapshot> {
+        let entries = self.neighborhood(chunk_pos)?;
+        Some(Snapshot {
+            pos: chunk_pos,
+            chunks: entries.map(|entry| Arc::clone(&entry.chunk)),
+            versions: entries.map(|entry| entry.version),
+        })
+    }
+
+    /// 按 `versions`（`Snapshot::versions`）建的网格现在还算不算数：
+    /// `chunk_pos` 的 3×3 数据都在，而且 9 个版本号都没变。
+    ///
+    /// 要看 9 个而不只是中间那个：区块边上的面画不画，要看邻居区块里挨着的那一格。
+    /// 网格还在后台建的时候，玩家挖了邻居边上的方块，这个网格就过期了。
+    pub fn is_current(&self, chunk_pos: IVec2, versions: &[u64; 9]) -> bool {
+        self.neighborhood(chunk_pos)
+            .is_some_and(|entries| entries.map(|entry| entry.version) == *versions)
     }
 
     /// 世界坐标 `pos` 那一格是什么方块。
     /// y 不在 0..128 里，或者所在的区块没有网格（当作没加载），返回 `None`。
     pub fn block(&self, pos: IVec3) -> Option<Block> {
         let (chunk_pos, local) = self.locate(pos)?;
-        Some(self.chunks[&chunk_pos].get(local))
+        Some(self.chunks[&chunk_pos].chunk.get(local))
     }
 
     /// 把 `pos` 那一格改成 `block`，返回原来的方块和网格需要重建的区块。
@@ -199,12 +282,16 @@ impl World {
     /// 角上的方块也会影响顶点的明暗，那时才需要。
     pub fn set_block(&mut self, pos: IVec3, block: Block) -> Option<(Block, Vec<IVec2>)> {
         let (chunk_pos, local) = self.locate(pos)?;
-        let chunk = self
+        let version = self.new_version();
+        let entry = self
             .chunks
             .get_mut(&chunk_pos)
             .expect("every meshed chunk has data");
-        let old = chunk.get(local);
-        chunk.set(local, block);
+        let old = entry.chunk.get(local);
+        // 写时复制：后台线程手里如果还拿着这份数据（正在用它建网格），先复制一份再改，
+        // 它看到的还是改之前的样子；没有别人拿着时直接改，不复制。
+        Arc::make_mut(&mut entry.chunk).set(local, block);
+        entry.version = version;
         // 记进改动清单：这个区块卸载以后再生成时，要把这一格改回来。
         self.edits
             .entry(chunk_pos)
@@ -236,8 +323,7 @@ mod tests {
     use super::*;
     use crate::world::block::{Block, Face};
     use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, chunk_origin, split_block_pos};
-    use crate::world::mesher::{mesh_chunk, neighbor_index};
-    use crate::world::terrain::generate_chunk;
+    use crate::world::mesher::neighbor_index;
     use glam::IVec3;
     use std::collections::HashSet;
 
@@ -286,7 +372,7 @@ mod tests {
     fn meshes_match_a_brute_force_face_count_across_chunk_seams() {
         let world = World::generate(SEED, IVec2::ZERO, 1);
         for pos in chunks_in_radius(IVec2::ZERO, 1) {
-            let (_, indices) = mesh_chunk(pos, world.neighborhood(pos).unwrap());
+            let (_, indices) = world.snapshot(pos).unwrap().mesh();
             assert_eq!(indices.len() / 6, brute_force_faces(&world, pos), "{pos}");
         }
     }
@@ -314,7 +400,7 @@ mod tests {
             let (chunk, local) = split_block_pos(pos);
             assert_eq!(
                 world.block(pos),
-                Some(world.chunks[&chunk].get(local)),
+                Some(world.chunks[&chunk].chunk.get(local)),
                 "{pos}"
             );
         }
@@ -381,7 +467,7 @@ mod tests {
         let ring = IVec3::new(32, DEEP, 0);
         assert_eq!(world.set_block(ring, Block::Air), None);
         let (chunk, local) = split_block_pos(ring);
-        assert_eq!(world.chunks[&chunk].get(local), Block::Stone);
+        assert_eq!(world.chunks[&chunk].chunk.get(local), Block::Stone);
     }
 
     /// spec M4 的验收："在区块边界处挖和放，两边区块的网格都能正确更新"。
@@ -415,7 +501,10 @@ mod tests {
         let world = World::generate(seed, IVec2::ZERO, 1);
         assert_eq!(world.seed(), seed);
         for pos in chunks_in_radius(IVec2::ZERO, 2) {
-            assert!(world.chunks[&pos] == generate_chunk(seed, pos), "{pos}");
+            assert!(
+                *world.chunks[&pos].chunk == generate_chunk(seed, pos),
+                "{pos}"
+            );
         }
     }
 
@@ -490,8 +579,8 @@ mod tests {
         // 有网格的是 x 方向的区块 -1..=1；区块 (2, 0) 只有数据。
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
         world.set_block(hole, Block::Air).unwrap();
-        let changes = loader::load_around(&mut world, IVec2::new(1, 0), 1, usize::MAX);
-        assert!(changes.meshed.contains(&east));
+        loader::load_now(&mut world, IVec2::new(1, 0), 1);
+        assert!(world.is_meshed(east));
         assert_eq!(world.block(hole), Some(Block::Air));
         let untouched = World::generate(SEED, IVec2::new(1, 0), 1);
         assert_eq!(faces(&world, east), faces(&untouched, east) + 1);
@@ -505,11 +594,81 @@ mod tests {
         world.set_block(border, Block::Air).unwrap();
         let sides = [IVec2::ZERO, IVec2::new(-1, 0)];
         let expected = sides.map(|pos| faces(&world, pos));
-        loader::load_around(&mut world, IVec2::new(20, 0), 1, usize::MAX);
+        loader::load_now(&mut world, IVec2::new(20, 0), 1);
         assert!(sides.iter().all(|&pos| !world.has_data(pos)));
-        loader::load_around(&mut world, IVec2::ZERO, 1, usize::MAX);
+        loader::load_now(&mut world, IVec2::ZERO, 1);
         assert_eq!(world.block(border), Some(Block::Air));
         assert_eq!(sides.map(|pos| faces(&world, pos)), expected);
+    }
+
+    /// 区块 `pos` 现在的版本号。
+    fn version(world: &World, pos: IVec2) -> u64 {
+        world.chunks[&pos].version
+    }
+
+    #[test]
+    fn every_change_to_a_chunk_gets_a_version_never_used_before() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1); // 数据 5 × 5，网格 3 × 3
+        let mut seen: HashSet<u64> = world
+            .data_chunks()
+            .map(|pos| version(&world, pos))
+            .collect();
+        assert_eq!(seen.len(), 25);
+        let untouched = version(&world, IVec2::ZERO);
+        world
+            .set_block(IVec3::new(20, DEEP, 5), Block::Air)
+            .unwrap(); // 区块 (1, 0) 的中间
+        assert!(seen.insert(version(&world, IVec2::new(1, 0))));
+        assert_eq!(version(&world, IVec2::ZERO), untouched);
+        // 卸载以后重新生成：数据一模一样，版本号也是新的
+        let edge = IVec2::new(2, 0);
+        for z in -1..=1 {
+            world.unmark_meshed(IVec2::new(1, z));
+        }
+        world.remove_chunk(edge);
+        world.insert_chunk(edge, generate_chunk(SEED, edge));
+        assert!(seen.insert(version(&world, edge)));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_data_it_was_taken_with() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let snapshot = world.snapshot(IVec2::ZERO).unwrap();
+        let faces_before = snapshot.mesh().1.len() / 6;
+        world.set_block(IVec3::new(5, DEEP, 5), Block::Air).unwrap();
+        // 写时复制：世界里换成了改过的副本，快照手里还是原来那一份
+        assert_eq!(snapshot.mesh().1.len() / 6, faces_before);
+        assert_eq!(faces(&world, IVec2::ZERO), faces_before + 6); // 深埋的石头挖掉，四周 6 个面露出来
+    }
+
+    #[test]
+    fn a_snapshot_is_current_until_any_of_its_9_chunks_changes() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let center = world.snapshot(IVec2::ZERO).unwrap();
+        let corner = world.snapshot(IVec2::new(-1, -1)).unwrap(); // 它的 3 × 3：x、z 都在 -2..=0
+        assert!(world.is_current(IVec2::ZERO, &center.versions()));
+        assert!(world.is_current(IVec2::new(-1, -1), &corner.versions()));
+        world
+            .set_block(IVec3::new(20, DEEP, 20), Block::Air)
+            .unwrap(); // 区块 (1, 1)：(0, 0) 的对角邻居
+        assert!(!world.is_current(IVec2::ZERO, &center.versions()));
+        assert!(world.is_current(IVec2::new(-1, -1), &corner.versions()));
+    }
+
+    #[test]
+    fn a_snapshot_stays_out_of_date_after_a_neighbor_is_removed_and_generated_again() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let east = IVec2::new(1, 0);
+        let snapshot = world.snapshot(east).unwrap();
+        for z in -1..=1 {
+            world.unmark_meshed(IVec2::new(1, z));
+        }
+        let edge = IVec2::new(2, 0);
+        world.remove_chunk(edge);
+        assert!(!world.is_current(east, &snapshot.versions())); // 邻居的数据没了
+        world.insert_chunk(edge, generate_chunk(SEED, edge));
+        assert!(world.snapshot(east).is_some());
+        assert!(!world.is_current(east, &snapshot.versions())); // 数据一模一样，版本号是新的
     }
 
     /// 区块 `pos` 的网格里有几个面（每个面 2 个三角形、6 个索引）。
@@ -519,7 +678,7 @@ mod tests {
 
     /// 数一个区块里看得见的面：每个面挨着的那一格，用世界坐标到 `world.chunks` 里直接查。
     fn brute_force_faces(world: &World, chunk_pos: IVec2) -> usize {
-        let chunk = &world.chunks[&chunk_pos];
+        let chunk = &world.chunks[&chunk_pos].chunk;
         let origin = chunk_origin(chunk_pos);
         let mut faces = 0;
         for y in 0..CHUNK_HEIGHT {
@@ -537,7 +696,7 @@ mod tests {
                             true
                         } else {
                             let (pos, local) = split_block_pos(neighbor);
-                            world.chunks[&pos].get(local).is_transparent()
+                            world.chunks[&pos].chunk.get(local).is_transparent()
                         };
                         faces += usize::from(visible);
                     }

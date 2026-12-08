@@ -22,8 +22,11 @@ use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
+use crate::workers::{Workers, worker_count};
 use crate::world::block::Block;
-use crate::world::loader::{self, MESHES_PER_FRAME};
+use crate::world::loader::{
+    IN_FLIGHT_PER_WORKER, Job, JobResult, Loader, MESHES_PER_FRAME, Received, run_job,
+};
 use crate::world::{RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
@@ -54,6 +57,10 @@ pub struct App {
     renderer: Option<Renderer>,
     /// 方块数据，以及哪些区块加载了。挖、放方块时改它，再按它重建网格；每帧跟着玩家加载、卸载区块。
     world: World,
+    /// 加载的调度：记着哪些请求在途，决定发什么请求、收不收送回来的结果（见 `world::loader`）。
+    loader: Loader,
+    /// 生成区块、建网格的后台线程（见 workers.rs）。`App` 被 drop 时关掉任务队列，等线程都结束。
+    workers: Workers<Job, JobResult>,
     /// 玩家的物理状态（位置、速度、行走 / 飞行）。相机每帧跟着玩家的眼睛走。
     player: Player,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
@@ -74,8 +81,9 @@ pub struct App {
 }
 
 impl App {
-    /// 开局先把以原点为中心的区块一次加载齐（见 `World::generate`），再算出生点。
-    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载（见 `RedrawRequested`）。
+    /// 开局先把以原点为中心的区块在主线程上一次加载齐（见 `World::generate`），再算出生点。
+    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载，
+    /// 慢的活交给工作线程（见 `load_chunks`）。
     pub fn new(heartbeat: Arc<Heartbeat>) -> App {
         let start = Instant::now();
         let world = World::generate(WORLD_SEED, IVec2::ZERO, RENDER_DISTANCE);
@@ -86,10 +94,16 @@ impl App {
         );
         let spawn = player::spawn_point(&world).expect("the spawn column is generated");
         let player = Player::new(spawn);
+        // 留一个核给主线程（见 `worker_count`）；查不到核数就当只有 1 个
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = Workers::new(worker_count(cores), run_job);
+        log::info!("Chunk workers: {}", workers.count());
         App {
             renderer: None,
             camera: Camera::new(player.eye(), START_YAW, START_PITCH),
             world,
+            loader: Loader::new(RENDER_DISTANCE, IN_FLIGHT_PER_WORKER * workers.count()),
+            workers,
             player,
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
@@ -294,6 +308,8 @@ impl ApplicationHandler for App {
                 // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
                 load_chunks(
                     &mut self.world,
+                    &mut self.loader,
+                    &self.workers,
                     renderer,
                     &self.heartbeat,
                     self.player.chunk(),
@@ -352,27 +368,61 @@ fn upload_meshes(world: &World, renderer: &mut Renderer) {
     );
 }
 
-/// 以 `center`（玩家脚下的区块）为中心加载、卸载区块（规则见 `world::loader`）：
-/// 先删掉卸载了的网格（释放显存），再给新加载的区块建网格、上传。
-/// 每帧最多建 `MESHES_PER_FRAME` 个，剩下的下一帧接着补，不会一下子卡住。
-/// 这期间 `heartbeat` 的阶段是 `Load`，卡在这里时看门狗的日志能看出来。
+/// 以 `center`（玩家脚下的区块）为中心加载、卸载区块（规则见 `world::loader`）。
+/// 生成数据、建网格这些慢的活在工作线程上做，主线程每帧只做三件快的事，顺序不能换：
+/// 1. 卸载远处的区块，删掉它们的网格（释放显存）。先做这个，下面收结果时用的就是新的范围。
+/// 2. 收工作线程送回的结果，交给 `loader` 检查：数据放进世界，网格上传。
+///    这一帧最多上传 `MESHES_PER_FRAME` 个，剩下的留在队列里下一帧再收。
+/// 3. 发新的请求。放在收结果之后：刚收到的数据，这一帧就能发建网格的请求。
 ///
+/// 这期间 `heartbeat` 的阶段是 `Load`，卡在这里时看门狗的日志能看出来。
 /// 和 `edit_block` 一样写成自由函数：`renderer` 借用着 `self.renderer` 时，只能分别借用别的字段。
-fn load_chunks(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, center: IVec2) {
+fn load_chunks(
+    world: &mut World,
+    loader: &mut Loader,
+    workers: &Workers<Job, JobResult>,
+    renderer: &mut Renderer,
+    heartbeat: &Heartbeat,
+    center: IVec2,
+) {
     heartbeat.enter(Stage::Load);
     let start = Instant::now();
-    let changes = loader::load_around(world, center, RENDER_DISTANCE, MESHES_PER_FRAME);
-    for &pos in &changes.unloaded {
+
+    let unloaded = loader.unload(world, center);
+    for &pos in &unloaded {
         renderer.remove_chunk_mesh(pos);
     }
-    for &pos in &changes.meshed {
-        upload_mesh(world, renderer, pos);
+
+    let (mut uploaded, mut stored, mut stale) = (0, 0, 0);
+    while uploaded < MESHES_PER_FRAME
+        && let Some(result) = workers.try_recv()
+    {
+        match loader.receive(world, center, result) {
+            Received::Mesh {
+                pos,
+                vertices,
+                indices,
+            } => {
+                renderer.set_chunk_mesh(pos, &vertices, &indices);
+                uploaded += 1;
+            }
+            Received::Data => stored += 1,
+            Received::Stale(pos) => {
+                stale += 1;
+                log::trace!("Dropped a stale result for chunk {pos}");
+            }
+        }
     }
-    if !changes.meshed.is_empty() || !changes.unloaded.is_empty() {
+
+    for job in loader.requests(world, center) {
+        workers.send(job);
+    }
+
+    if uploaded + stored + stale + unloaded.len() > 0 {
         log::debug!(
-            "Loaded {} chunks, unloaded {} in {:.2} ms",
-            changes.meshed.len(),
-            changes.unloaded.len(),
+            "Uploaded {uploaded} meshes, stored {stored} chunks, dropped {stale} stale results, unloaded {}, {} in flight in {:.2} ms",
+            unloaded.len(),
+            loader.in_flight(),
             start.elapsed().as_secs_f64() * 1000.0
         );
     }

@@ -14,6 +14,7 @@ mod raycast;
 mod renderer;
 mod timestep;
 mod watchdog;
+mod workers;
 mod world;
 
 use std::sync::Arc;

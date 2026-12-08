@@ -51,7 +51,7 @@ pub enum Stage {
     Present,
     /// 挖、放方块以后重建网格。
     Remesh,
-    /// 按玩家的位置加载、卸载区块：生成方块数据和网格，上传到 GPU 或者删掉。
+    /// 按玩家的位置加载、卸载区块：收工作线程送回的区块、上传网格、发新请求、卸载远处的区块。
     Load,
     /// 调用窗口系统：改标题、锁定或放开鼠标。这几步要和 X 服务器来回通信，服务器不回话就会卡住。
     WindowSystem,
@@ -84,7 +84,9 @@ impl Stage {
             Stage::Draw => "recording and submitting draw commands",
             Stage::Present => "presenting the frame",
             Stage::Remesh => "remeshing after a block edit",
-            Stage::Load => "loading and unloading chunks around the player",
+            Stage::Load => {
+                "receiving chunks from the workers, uploading meshes, sending requests and unloading far chunks"
+            }
             Stage::WindowSystem => "calling the window system (title or mouse grab)",
             Stage::SimulatedHang => "simulated hang (F12)",
         }
