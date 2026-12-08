@@ -5,6 +5,7 @@
 
 use glam::Vec3;
 
+use crate::health::MAX_HEALTH;
 use crate::player::Mode;
 use crate::world::block::Block;
 
@@ -88,16 +89,26 @@ impl FrameStats {
     }
 }
 
+/// 标题栏要显示的玩家信息。
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerStatus {
+    /// 玩家（相机）的位置。
+    pub position: Vec3,
+    /// 行走还是飞行。
+    pub mode: Mode,
+    /// 还剩多少点血，0 表示死了。
+    pub health: u32,
+}
+
 /// 标题栏里的统计文字，例如
-/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live`。
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | HP 20/20 | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live`。
 ///
-/// `position` 是玩家（相机）的位置，`mode` 是行走还是飞行，`selected` 是数字键选中、右键要放的方块，
+/// `player` 是位置、行走 / 飞行和生命值（死了显示 `dead`），`selected` 是数字键选中、右键要放的方块，
 /// `loaded` 是已经加载了（网格建好了）的区块数，`drawn` 是一帧实际画了多少（三角形数只算画了的），
 /// `settings` 里取 VSync 和视锥是否冻结。
 pub fn stats_text(
     report: &FrameReport,
-    position: Vec3,
-    mode: Mode,
+    player: PlayerStatus,
     selected: Block,
     loaded: usize,
     drawn: DrawCounts,
@@ -109,14 +120,19 @@ pub fn stats_text(
     } else {
         "live"
     };
+    let health = match player.health {
+        0 => "dead".to_string(),
+        points => format!("HP {points}/{MAX_HEALTH}"),
+    };
+    let position = player.position;
     format!(
-        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {loaded} chunks, {} drawn | {} triangles | VSync {vsync} | Frustum {frustum}",
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {health} | {selected:?} | {loaded} chunks, {} drawn | {} triangles | VSync {vsync} | Frustum {frustum}",
         report.fps,
         report.frame_ms,
         position.x,
         position.y,
         position.z,
-        mode.name(),
+        player.mode.name(),
         drawn.chunks,
         drawn.triangles
     )
@@ -200,14 +216,17 @@ mod tests {
         assert_eq!(
             stats_text(
                 &report,
-                Vec3::new(0.5, 66.62, -3.27),
-                Mode::Walk,
+                PlayerStatus {
+                    position: Vec3::new(0.5, 66.62, -3.27),
+                    mode: Mode::Walk,
+                    health: 20,
+                },
                 Block::Planks,
                 289,
                 drawn,
                 &DebugSettings::default()
             ),
-            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live"
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | HP 20/20 | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live"
         );
         let settings = DebugSettings {
             vsync: false,
@@ -217,14 +236,39 @@ mod tests {
         assert_eq!(
             stats_text(
                 &report,
-                Vec3::ZERO,
-                Mode::Fly,
+                PlayerStatus {
+                    position: Vec3::ZERO,
+                    mode: Mode::Fly,
+                    health: 7,
+                },
                 Block::Grass,
                 0,
                 DrawCounts::default(),
                 &settings
             ),
-            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 chunks, 0 drawn | 0 triangles | VSync off | Frustum frozen"
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | HP 7/20 | Grass | 0 chunks, 0 drawn | 0 triangles | VSync off | Frustum frozen"
         );
+    }
+
+    #[test]
+    fn stats_text_shows_dead_when_health_is_zero() {
+        let report = FrameReport {
+            fps: 60.0,
+            frame_ms: 16.7,
+        };
+        let player = PlayerStatus {
+            position: Vec3::ZERO,
+            mode: Mode::Walk,
+            health: 0,
+        };
+        let text = stats_text(
+            &report,
+            player,
+            Block::Planks,
+            1,
+            DrawCounts::default(),
+            &DebugSettings::default(),
+        );
+        assert!(text.contains("| walk | dead | Planks |"));
     }
 }

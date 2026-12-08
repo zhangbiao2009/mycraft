@@ -16,7 +16,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera::Camera;
-use crate::debug::{self, DebugSettings, FrameStats};
+use crate::debug::{self, DebugSettings, FrameStats, PlayerStatus};
+use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
@@ -175,11 +176,15 @@ impl ApplicationHandler for App {
                 });
             }
             // 锁定以后，左键挖掉准星对着的方块，右键在它被瞄准的那个面外面放一个方块。
+            // 死了的时候不能挖也不能放。
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
                 ..
             } if self.cursor_grabbed => {
+                if self.player.health().is_dead() {
+                    return;
+                }
                 let Some(hit) =
                     player::target(&self.world, self.camera.position(), self.camera.forward())
                 else {
@@ -240,6 +245,7 @@ impl ApplicationHandler for App {
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F3 => toggle(&mut self.debug.freeze_frustum, "Frozen frustum"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    // 死了的时候 `toggle_mode` 什么也不做（见 player.rs）。
                     KeyCode::KeyF => {
                         player::toggle_mode(&mut self.player, &self.world);
                         log::info!("Mode: {}", self.player.mode().name());
@@ -280,10 +286,14 @@ impl ApplicationHandler for App {
                 self.last_frame = now;
                 if let Some(report) = self.frame_stats.record(frame_time) {
                     // 标题在这一帧画之前生成，所以"画了几个区块"是上一帧的数。
+                    let player = PlayerStatus {
+                        position: self.camera.position(),
+                        mode: self.player.mode(),
+                        health: self.player.health().points(),
+                    };
                     let stats = debug::stats_text(
                         &report,
-                        self.camera.position(),
-                        self.player.mode(),
+                        player,
                         self.selected,
                         self.world.meshed_count(),
                         renderer.drawn(),
@@ -297,6 +307,7 @@ impl ApplicationHandler for App {
                 // 物理用固定步长：这一帧的时间攒够几步就跑几步（最多 5 步），每步 1/60 秒。
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
                 let input = self.keys.move_input();
+                let before = *self.player.health();
                 for _ in 0..self.timestep.advance(frame_time) {
                     player::update(
                         &mut self.player,
@@ -306,6 +317,8 @@ impl ApplicationHandler for App {
                         PHYSICS_DT,
                     );
                 }
+                log_health_change(&before, self.player.health());
+                renderer.set_health(self.player.health());
 
                 // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
                 load_chunks(
@@ -472,6 +485,23 @@ fn edit_block(
         "{verb} {shown:?} at {pos}: remeshed {} chunks in {ms:.2} ms",
         dirty.len()
     );
+}
+
+/// 这一帧的物理跑完后，生命值和之前比有什么变化，写进日志：掉血、死了、复活了。
+/// 回血一点一点地加，太频繁，不记。
+fn log_health_change(before: &Health, now: &Health) {
+    if now.points() < before.points() {
+        log::info!(
+            "Took {} damage, health {}/{MAX_HEALTH}",
+            before.points() - now.points(),
+            now.points()
+        );
+    }
+    match (before.is_dead(), now.is_dead()) {
+        (false, true) => log::info!("Player died"),
+        (true, false) => log::info!("Respawned"),
+        _ => {}
+    }
 }
 
 /// 切换一个调试开关，并在日志里打出新状态。

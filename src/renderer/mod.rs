@@ -14,6 +14,7 @@
 //!             Queue 用来把录制好的命令提交给显卡执行
 //! ```
 
+mod hud;
 mod overlay;
 mod pipeline;
 mod texture;
@@ -31,6 +32,7 @@ use crate::camera::Camera;
 use crate::collision::Aabb;
 use crate::debug::{DebugSettings, DrawCounts};
 use crate::frustum::{Frustum, FrustumFreeze};
+use crate::health::Health;
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::mesher::Vertex;
 
@@ -82,6 +84,8 @@ pub struct Renderer {
     drawn: DrawCounts,
     /// 准星和选中框，画在方块上面。
     overlay: overlay::Overlay,
+    /// 屏幕下方的心和闪屏，最后画，盖在所有东西上面。
+    hud: hud::Hud,
 }
 
 /// 已经上传到 GPU 的一份网格。
@@ -183,6 +187,7 @@ impl Renderer {
         let bind_group_layout = pipeline::create_bind_group_layout(&device);
         let pipelines = pipeline::VoxelPipelines::new(&device, config.format, &bind_group_layout);
         let overlay = overlay::Overlay::new(&device, config.format, &bind_group_layout);
+        let hud = hud::Hud::new(&device, config.format);
 
         // uniform buffer：CPU 每帧把相机矩阵写进来，shader 从这里读。一个 4×4 的 f32 矩阵是 64 字节。
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -229,12 +234,19 @@ impl Renderer {
             frozen_frustum: FrustumFreeze::default(),
             drawn: DrawCounts::default(),
             overlay,
+            hud,
         }
     }
 
     /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
     pub fn set_selection(&mut self, block: Option<IVec3>) {
         self.overlay.set_selection(&self.queue, block);
+    }
+
+    /// 按玩家现在的生命值更新屏幕上的心和闪屏（受伤闪红、死了以后一直是红的）。
+    pub fn set_health(&mut self, health: &Health) {
+        self.hud
+            .set_health(&self.queue, health.hearts(), health.screen_tint());
     }
 
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
@@ -351,14 +363,12 @@ impl Renderer {
             // 深度缓冲必须和画布一样大，尺寸不一致时 wgpu 会直接报错。所以和 surface 一起重建。
             self.depth_view =
                 texture::create_depth_view(&self.device, self.config.width, self.config.height);
-            // 准星按像素定大小，窗口尺寸或缩放比例（拖到另一块屏幕上）变了都要重新算。
+            // 准星和心按像素定大小，窗口尺寸或缩放比例（拖到另一块屏幕上）变了都要重新算。
             // 缩放比例变化时 winit 也会发 Resized，所以会走到这里。
-            self.overlay.resize(
-                &self.queue,
-                self.config.width,
-                self.config.height,
-                self.window.scale_factor() as f32,
-            );
+            let scale = self.window.scale_factor() as f32;
+            let (width, height) = (self.config.width, self.config.height);
+            self.overlay.resize(&self.queue, width, height, scale);
+            self.hud.resize(&self.queue, width, height, scale);
             self.surface_needs_configure = false;
         }
 
@@ -473,6 +483,8 @@ impl Renderer {
             // 准星和选中框最后画：选中框要和已经画好的方块比深度，准星要盖在所有东西上面。
             // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
             self.overlay.draw(&mut pass);
+            // 心和闪屏盖在最上面。闪屏也会盖住准星，不过只是半透明的红，准星还看得见。
+            self.hud.draw(&mut pass);
         }
         self.queue.submit([encoder.finish()]);
 

@@ -8,6 +8,7 @@ mod collision;
 mod debug;
 mod frustum;
 mod hash;
+mod health;
 mod input;
 mod logging;
 mod player;

@@ -23,11 +23,30 @@
 //! 就是着地。所以着地状态每一步都重新算，脚下的方块被挖掉，下一步就开始往下掉。
 //! Y 轴被挡住时（落地或者头撞到天花板）都把竖直速度清零：撞头时不清零的话，
 //! 速度还是向上的，人会"贴"在天花板上，直到重力把速度慢慢减成负的才往下掉。
+//!
+//! ## 生命值和摔伤（M9a）
+//!
+//! 玩家带着一份生命值（见 health.rs）。摔伤按落差算：落差 = 离开地面以后到过的最高点
+//! − 落地时脚的高度。所以要记住"最高点" `fall_start`：
+//!
+//! ```text
+//!         ╭─╮  ← 跳起来的最高点：fall_start 跟着升到这里
+//!   ──────╯ │
+//!   台阶    │  落差 = fall_start − 落地时的脚
+//!           ╰──────  落地：按落差扣血，fall_start 重新等于脚的高度
+//! ```
+//!
+//! 站在地上时 `fall_start` 每一步都等于脚的高度，所以每一步算出来的落差都是 0，扣 0 点血
+//! （`Health::damage(0)` 什么也不做）。从台阶上走下去，最高点就是台阶的高度；
+//! 跳一下，最高点是跳起来的最高处。飞行时不算摔伤，切换模式时最高点重新从当前高度算起。
+//!
+//! 死了以后输入当作没按（不能走、不能跳），重力照常；3 秒后在出生点复活（见 `update`）。
 
 use glam::{IVec2, IVec3, Vec3};
 
 use crate::camera::heading;
 use crate::collision::{Aabb, move_and_collide, overlaps_solid};
+use crate::health::{Health, fall_damage};
 use crate::raycast::{RayHit, raycast};
 use crate::world::World;
 use crate::world::block::Block;
@@ -52,6 +71,16 @@ const WALK_SPEED: f32 = 4.3;
 const FLY_SPEED: f32 = 11.0;
 /// 下落速度的上限，单位：格/秒（相当于空气阻力，从很高的地方掉下来也不会无限加速）。
 const MAX_FALL_SPEED: f32 = 60.0;
+/// 出生点所在的那一列的中心（x, z）：出生和复活都在这里。
+const SPAWN_X: f32 = 0.5;
+const SPAWN_Z: f32 = 0.5;
+
+/// 什么键都没按。死了以后用它代替真正的输入。
+const STILL: MoveInput = MoveInput {
+    forward: 0.0,
+    right: 0.0,
+    up: 0.0,
+};
 
 /// 这一步想往哪个方向走（或飞）。每个分量取 -1、0 或 1。
 pub struct MoveInput {
@@ -91,10 +120,15 @@ pub struct Player {
     vertical_speed: f32,
     on_ground: bool,
     mode: Mode,
+    health: Health,
+    /// 离开地面以后到过的最高脚底高度，落地时用它算落差。站在地上时等于脚底高度。
+    fall_start: f32,
+    /// 已经复活（满血了），还在等出生点那一列加载好，好把人放到地面上。
+    respawning: bool,
 }
 
 impl Player {
-    /// 脚底在 `feet`、行走模式、静止、还没着地（第一步物理会判断）。
+    /// 脚底在 `feet`、行走模式、静止、满血、还没着地（第一步物理会判断）。
     pub fn new(feet: Vec3) -> Player {
         Player {
             feet,
@@ -102,6 +136,9 @@ impl Player {
             vertical_speed: 0.0,
             on_ground: false,
             mode: Mode::Walk,
+            health: Health::default(),
+            fall_start: feet.y,
+            respawning: false,
         }
     }
 
@@ -124,8 +161,14 @@ impl Player {
         self.mode
     }
 
+    pub fn health(&self) -> &Health {
+        &self.health
+    }
+
     /// 走一步物理：`yaw` 是相机的水平转角，`dt` 是这一步的时长（秒）。
     fn step(&mut self, input: &MoveInput, yaw: f32, dt: f32, is_solid: impl Fn(IVec3) -> bool) {
+        // 死了：当作什么键都没按，身体照样受重力往下掉。
+        let input = if self.health.is_dead() { &STILL } else { input };
         let wish = horizontal_direction(input, yaw);
         match self.mode {
             Mode::Walk => {
@@ -145,6 +188,14 @@ impl Player {
                 if moved.blocked.y {
                     self.vertical_speed = 0.0;
                 }
+                // 摔伤（见模块注释）：着地时按落差扣血，再从脚下重新算起；在空中时记住最高点。
+                if self.on_ground {
+                    self.health
+                        .damage(fall_damage(self.fall_start - self.feet.y));
+                    self.fall_start = self.feet.y;
+                } else {
+                    self.fall_start = self.fall_start.max(self.feet.y);
+                }
             }
             Mode::Fly => {
                 // 和行走同样的水平方向，再加上空格 / Shift 的上下。
@@ -155,7 +206,11 @@ impl Player {
     }
 
     /// 行走 ↔ 飞行。切回行走时如果身体卡在方块里，就往上挪到第一个放得下的整数高度。
+    /// 死了的时候不能切换：飞起来就躲开了死亡。
     fn toggle_mode(&mut self, is_solid: impl Fn(IVec3) -> bool) {
+        if self.health.is_dead() {
+            return;
+        }
         self.mode = match self.mode {
             Mode::Walk => Mode::Fly,
             Mode::Fly => {
@@ -165,10 +220,26 @@ impl Player {
                 Mode::Walk
             }
         };
+        // 原地"瞬移"一下：停下来；挪出方块时不要从旧位置插值过去；落差从现在的高度算起。
+        self.teleport(self.feet);
+    }
+
+    /// 瞬移到 `feet`：停下来（竖直速度清零、离地，下一步再判断落没落地），
+    /// 画面不从旧位置插值过去，落差也从这里重新算。
+    fn teleport(&mut self, feet: Vec3) {
+        self.feet = feet;
+        self.previous_feet = feet;
+        self.fall_start = feet.y;
         self.vertical_speed = 0.0;
         self.on_ground = false;
-        // 瞬移：不要从旧位置插值过去。
-        self.previous_feet = self.feet;
+    }
+
+    /// 死了 3 秒，复活：满血，先挪到出生点那一列上（高度不变），
+    /// 等那一列加载好了，`update` 再把人放到地面上。
+    fn begin_respawn(&mut self) {
+        self.health = Health::default();
+        self.respawning = true;
+        self.teleport(Vec3::new(SPAWN_X, self.feet.y, SPAWN_Z));
     }
 
     /// 渲染用的眼睛位置：在上一步和这一步之间按 `alpha`（0..1）插值。
@@ -227,11 +298,12 @@ fn is_solid_for_collision(world: &World, pos: IVec3) -> bool {
     world.block(pos).is_none_or(Block::is_solid)
 }
 
-/// 出生点：x = 0.5、z = 0.5，脚站在这一列最高的实心方块上面。这一列还没加载时返回 `None`。
+/// 出生点：x = 0.5、z = 0.5，脚站在这一列最高的实心方块上面。
+/// 这一列还没加载，或者整列都被挖空了时返回 `None`。
 pub fn spawn_point(world: &World) -> Option<Vec3> {
     world
-        .highest_solid(0, 0)
-        .map(|y| Vec3::new(0.5, (y + 1) as f32, 0.5))
+        .highest_solid(SPAWN_X.floor() as i32, SPAWN_Z.floor() as i32)
+        .map(|y| Vec3::new(SPAWN_X, (y + 1) as f32, SPAWN_Z))
 }
 
 /// 在 `world` 里走一步物理。
@@ -246,8 +318,29 @@ pub fn spawn_point(world: &World) -> Option<Vec3> {
 /// 每一步开始时先记下"上一步的位置"，渲染时在它和这一步之间插值（见 `interpolated_eye`）。
 /// 暂停的这一步也要记：玩家没动，两个位置一样，画面就不动；
 /// 不记的话，相机会在更早的位置和现在之间按插值系数来回晃，直到恢复行走。
+///
+/// 生命值的计时（回血、死了多久）放在暂停检查前面，暂停时也照走。死了 3 秒就复活：
+/// 先挪到出生点那一列上；那一列还没加载（死在很远的地方，出生点早就卸载了）时，
+/// 这一步到此为止，等加载器把那里加载好了，再放到地面上。
 pub fn update(player: &mut Player, world: &World, input: &MoveInput, yaw: f32, dt: f32) {
     player.previous_feet = player.feet;
+    player.health.tick(dt);
+    if player.health.respawn_due() {
+        player.begin_respawn();
+    }
+    if player.respawning {
+        // 人已经在出生点那一列上了：这一列还没加载就等着（物理也一起暂停）。
+        if !world.is_meshed(player.chunk()) {
+            return;
+        }
+        match spawn_point(world) {
+            Some(spawn) => player.teleport(spawn),
+            // 加载了却没有地面：这一列被挖空了（连 y = 0 都挖掉了），等下去永远等不到。
+            // 就在现在的高度飞着复活，玩家自己找地方落下去。
+            None => player.mode = Mode::Fly,
+        }
+        player.respawning = false;
+    }
     if player.mode() == Mode::Walk && !world.is_meshed(player.chunk()) {
         return;
     }
@@ -407,11 +500,6 @@ mod tests {
     // ---- M5：移动、重力和飞行 ----
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
-    const STILL: MoveInput = MoveInput {
-        forward: 0.0,
-        right: 0.0,
-        up: 0.0,
-    };
 
     /// 地面顶面在 y = 64。
     fn ground(p: IVec3) -> bool {
@@ -783,5 +871,174 @@ mod tests {
         p.mode = Mode::Walk;
         update(&mut p, &world, &STILL, 0.0, DT); // 脚下没加载：暂停
         assert_eq!(p.interpolated_eye(0.0), p.interpolated_eye(1.0));
+    }
+
+    // ---- M9a：摔伤、死亡和复活 ----
+
+    #[test]
+    fn a_fall_of_ten_blocks_costs_seven_points() {
+        let mut p = Player::new(Vec3::new(0.5, 74.0, 0.5));
+        run(&mut p, 120, &STILL, 0.0, ground);
+        assert!(p.on_ground);
+        assert_eq!(p.health().points(), 13);
+    }
+
+    #[test]
+    fn a_fall_of_twenty_three_blocks_kills() {
+        let mut p = Player::new(Vec3::new(0.5, 87.0, 0.5));
+        run(&mut p, 180, &STILL, 0.0, ground);
+        assert!(p.health().is_dead());
+    }
+
+    #[test]
+    fn walking_off_a_three_block_ledge_costs_nothing() {
+        let ledge = |p: IVec3| p.y <= 63 || (p.x <= 0 && p.y <= 66);
+        let mut p = Player::new(Vec3::new(0.5, 67.0, 0.5));
+        run(&mut p, 30, &STILL, 0.0, ledge);
+        run(&mut p, 120, &input(0.0, 1.0, 0.0), 0.0, ledge); // 往 +X 走下台阶
+        assert!(p.feet.y < 65.0, "walked off the ledge");
+        assert_eq!(p.health().points(), 20);
+    }
+
+    #[test]
+    fn jumping_on_flat_ground_costs_nothing() {
+        let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        run(&mut p, 300, &input(0.0, 0.0, 1.0), 0.0, ground); // 按住空格连跳 5 秒
+        assert_eq!(p.health().points(), 20);
+    }
+
+    #[test]
+    fn switching_to_walking_measures_the_fall_from_where_the_switch_happened() {
+        // 站在 y = 100 的柱子上，切飞行，飞到柱子旁边 y = 70，再切回行走：落差 6 格，掉 3 点。
+        // 如果"最高点"还记着柱顶的 100，会算成 36 格的落差，直接摔死。
+        let pillar = |p: IVec3| p.y <= 63 || (p.x == 0 && p.z == 0 && p.y <= 99);
+        let mut p = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        run(&mut p, 10, &STILL, 0.0, pillar);
+        p.toggle_mode(pillar);
+        p.feet = Vec3::new(5.5, 70.0, 0.5);
+        p.toggle_mode(pillar);
+        run(&mut p, 120, &STILL, 0.0, pillar);
+        assert!(p.on_ground);
+        assert_eq!(p.health().points(), 17);
+    }
+
+    #[test]
+    fn flying_takes_no_fall_damage() {
+        let mut p = Player::new(Vec3::new(0.5, 100.0, 0.5));
+        p.toggle_mode(ground);
+        run(&mut p, 600, &input(0.0, 0.0, -1.0), 0.0, ground); // 一直往下飞，穿过地面
+        assert_eq!(p.health().points(), 20);
+    }
+
+    #[test]
+    fn a_dead_player_ignores_movement_input_but_still_falls() {
+        let mut p = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        p.health.damage(20);
+        run(&mut p, 120, &input(1.0, 1.0, 1.0), 0.0, ground);
+        assert_eq!((p.feet.x, p.feet.z), (0.5, 0.5));
+        assert!(p.on_ground);
+    }
+
+    #[test]
+    fn a_dead_player_cannot_switch_to_flying() {
+        let mut p = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        p.health.damage(20);
+        p.toggle_mode(ground);
+        assert_eq!(p.mode(), Mode::Walk);
+    }
+
+    #[test]
+    fn health_comes_back_after_a_fall() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let spawn = spawn_point(&world).unwrap();
+        let mut p = Player::new(spawn + Vec3::new(0.0, 10.0, 0.0));
+        for _ in 0..60 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert_eq!(p.health().points(), 13);
+        for _ in 0..(7.5 / DT) as usize {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert!(p.health().points() >= 14);
+    }
+
+    #[test]
+    fn a_dead_player_respawns_on_the_spawn_column_three_seconds_later_with_full_health() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let spawn = spawn_point(&world).unwrap();
+        let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
+        p.health.damage(20);
+        for _ in 0..170 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert!(p.health().is_dead());
+        // 一步一步走到复活的那一步
+        let mut steps = 0;
+        while p.health().is_dead() && steps < 30 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+            steps += 1;
+        }
+        assert_eq!(p.health().points(), 20);
+        assert_eq!((p.feet.x, p.feet.z), (spawn.x, spawn.z));
+        assert!((p.feet.y - spawn.y).abs() <= SKIN + 1e-4);
+        // 瞬移不插值：复活的这一步，画面不会从死的地方 (8.5, 8.5) 滑过来
+        assert!(p.interpolated_eye(0.0).distance(p.eye()) < 0.1);
+    }
+
+    #[test]
+    fn respawning_on_ground_lower_than_the_death_spot_costs_no_fall_damage() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let spawn = spawn_point(&world).unwrap();
+        // 在 (5, 5) 竖一根比出生点高 20 格的木板柱，人站在柱顶上死掉
+        let top = spawn.y as i32 + 20;
+        for y in 0..top {
+            world.set_block(IVec3::new(5, y, 5), Block::Planks);
+        }
+        let mut p = Player::new(Vec3::new(5.5, top as f32, 5.5));
+        for _ in 0..10 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        p.health.damage(20);
+        for _ in 0..300 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert_eq!(p.health().points(), 20);
+    }
+
+    #[test]
+    fn respawning_waits_until_the_spawn_column_is_loaded() {
+        // 什么区块都没有的世界：死在这里的人不会往下掉，物理一直暂停
+        let empty = World::new(SEED);
+        let mut p = Player::new(Vec3::new(800.5, 90.0, 0.5));
+        p.health.damage(20);
+        for _ in 0..200 {
+            update(&mut p, &empty, &STILL, 0.0, DT);
+        }
+        assert_eq!(p.health().points(), 20);
+        assert_eq!(p.feet, Vec3::new(0.5, 90.0, 0.5));
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        update(&mut p, &world, &STILL, 0.0, DT);
+        assert!((p.feet.y - spawn_point(&world).unwrap().y).abs() <= SKIN + 1e-4);
+    }
+
+    #[test]
+    fn a_dug_out_spawn_column_respawns_the_player_flying_instead_of_waiting_forever() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        // 出生点那一列从上到下全挖空，连 y = 0 都挖掉
+        for y in 0..CHUNK_HEIGHT {
+            world.set_block(IVec3::new(0, y, 0), Block::Air);
+        }
+        assert_eq!(spawn_point(&world), None);
+        let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
+        p.health.damage(20);
+        for _ in 0..240 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert_eq!(p.health().points(), 20);
+        assert_eq!(p.mode(), Mode::Fly);
+        // 不再等了：按键又能动了
+        let feet = p.feet;
+        update(&mut p, &world, &input(0.0, 0.0, -1.0), 0.0, DT);
+        assert_ne!(p.feet, feet);
     }
 }
