@@ -25,6 +25,22 @@
 //! 永远进不了、也出不了这块板。不能照公式除：(min − origin) / 0 是 ±∞ 还好，
 //! 起点正好在平面上时是 0 / 0 = NaN，比较全都变成 false，结果就乱了。
 //! 所以单独处理：起点在这块板里（含边界），这个轴就不限制 t；在板外面，就永远碰不到。
+//!
+//! ## 爆炸
+//!
+//! 火药桶爆炸时，被炸的一方（玩家、别的怪物）按身体中心到爆炸中心的距离 d 受影响，
+//! 离得越近越重，到 6 格正好变成 0：
+//!
+//! ```text
+//!  伤害 = round(15 × (1 − d / 6))      d = 0 → 15，d = 3 → 7.5 → 8，d = 5.7 → 1
+//!  击退 = 水平 12 × (1 − d / 6)，向上 6
+//! ```
+//!
+//! 伤害四舍五入成 0（d > 5.8）就什么也不做，连击退也没有：和其他 0 点伤害一样（见 health.rs）。
+//! 击退的方向只用水平分量：被炸的人在爆炸中心上面，也是"往外推、往上抛"，
+//! 而不是被直直地按进地里。正好在中心正上方、或者就在中心时没有水平方向，只往上抛，不会算出 NaN。
+//!
+//! 闪白（`Flash`）也按距离：就在眼前时不透明度 0.8，16 格以外不闪，0.4 秒内淡完。
 
 use glam::{IVec3, Vec3};
 
@@ -36,6 +52,22 @@ pub const SWORD_REACH: f32 = 3.5;
 const SWING_TIME: f32 = 0.25;
 /// 砍中以后多久（秒）才能再造成伤害。
 const ATTACK_COOLDOWN: f32 = 0.4;
+/// 爆炸把方块炸成空气的半径（格）：方块中心离爆炸中心不超过它的都炸掉。
+pub const BLAST_RADIUS: f32 = 3.0;
+/// 爆炸中心的伤害，离得越远越小。
+const BLAST_DAMAGE: f32 = 15.0;
+/// 爆炸的伤害和击退能到多远（格）：到这里正好减到 0。
+const BLAST_REACH: f32 = 6.0;
+/// 爆炸中心的水平击退（格/秒），和伤害一样随距离减小。
+const BLAST_PUSH: f32 = 12.0;
+/// 爆炸往上抛的速度（格/秒），不随距离变。
+const BLAST_UP: f32 = 6.0;
+/// 闪白：爆炸就在眼前时有多不透明。
+const FLASH_PEAK: f32 = 0.8;
+/// 闪白：玩家离爆炸多远以外就不闪了（格）。
+const FLASH_RANGE: f32 = 16.0;
+/// 闪白多久淡完（秒）。
+const FLASH_TIME: f32 = 0.4;
 
 /// 射线 `origin + t · dir` 进入 `aabb` 时的 t（`dir` 是单位向量时就是距离）。
 /// 起点在盒子里面（含边界）时是 0；盒子在身后、或者碰不到时是 `None`。
@@ -115,6 +147,67 @@ impl Sword {
     pub fn update(&mut self, dt: f32) {
         self.swing_left = (self.swing_left - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
+    }
+}
+
+/// 一次爆炸对被炸的一方的效果：扣多少血，水平往哪推多快（格/秒），往上抛多快（格/秒）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blast {
+    pub damage: u32,
+    pub push: Vec3,
+    pub up: f32,
+}
+
+/// 中心在 `center` 的爆炸对身体中心在 `target` 的一方的效果（公式见模块注释）。
+/// 伤害四舍五入成 0（离得太远）时是 `None`。
+pub fn blast(center: Vec3, target: Vec3) -> Option<Blast> {
+    let offset = target - center;
+    // 1 − d / 6：中心是 1，6 格处是 0，再远是负的。
+    let falloff = 1.0 - offset.length() / BLAST_REACH;
+    let damage = (BLAST_DAMAGE * falloff).round();
+    if damage < 1.0 {
+        return None;
+    }
+    Some(Blast {
+        damage: damage as u32,
+        push: offset.with_y(0.0).normalize_or_zero() * BLAST_PUSH * falloff,
+        up: BLAST_UP,
+    })
+}
+
+/// 爆炸时屏幕闪白：盖一层白色，越近越亮，`FLASH_TIME` 秒内线性淡完（和受伤闪红一样）。
+/// 刚建好时不闪。
+#[derive(Default)]
+pub struct Flash {
+    /// 这一次闪白一开始有多不透明。
+    peak: f32,
+    /// 这一次闪白开始了多久（秒）。
+    age: f32,
+}
+
+impl Flash {
+    /// 离玩家 `distance` 格的地方炸了一下。比现在还暗的新闪白不换上去：
+    /// 两次爆炸挨得很近时，远的那一下不会把近的那一下的白光"调暗"。
+    pub fn start(&mut self, distance: f32) {
+        let peak = FLASH_PEAK * (1.0 - distance / FLASH_RANGE);
+        if peak > 0.0 && peak >= self.opacity() {
+            self.peak = peak;
+            self.age = 0.0;
+        }
+    }
+
+    /// 过了 `dt` 秒。
+    pub fn update(&mut self, dt: f32) {
+        self.age += dt;
+    }
+
+    /// 现在盖在屏幕上的白色有多不透明（0 就是不闪）。
+    pub fn opacity(&self) -> f32 {
+        if self.age >= FLASH_TIME {
+            0.0
+        } else {
+            self.peak * (1.0 - self.age / FLASH_TIME)
+        }
     }
 }
 
@@ -230,5 +323,83 @@ mod tests {
         assert!(!sword.ready());
         sword.update(0.02);
         assert!(sword.ready());
+    }
+
+    // ---- 爆炸 ----
+
+    /// 爆炸中心。
+    const C: Vec3 = Vec3::new(0.0, 64.0, 0.0);
+
+    fn damage_at(offset: Vec3) -> Option<u32> {
+        blast(C, C + offset).map(|blast| blast.damage)
+    }
+
+    #[test]
+    fn a_blast_hurts_15_at_its_centre_and_less_further_out() {
+        assert_eq!(damage_at(Vec3::ZERO), Some(15));
+        assert_eq!(damage_at(Vec3::X * 1.5), Some(11)); // 11.25
+        assert_eq!(damage_at(Vec3::X * 3.0), Some(8)); // 7.5 四舍五入
+        assert_eq!(damage_at(Vec3::X * 5.7), Some(1)); // 0.75
+    }
+
+    #[test]
+    fn a_blast_does_nothing_from_5_8_blocks_on() {
+        for d in [5.9, 6.0, 10.0] {
+            assert_eq!(blast(C, C + Vec3::X * d), None, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_blast_pushes_away_from_its_centre_horizontally_and_6_up() {
+        let side = blast(C, C + Vec3::X * 3.0).unwrap();
+        assert!(
+            side.push.abs_diff_eq(Vec3::new(6.0, 0.0, 0.0), 1e-5),
+            "{side:?}"
+        );
+        assert_eq!(side.up, 6.0);
+        let below = blast(C, C + Vec3::new(0.0, 1.0, -2.0)).unwrap();
+        assert_eq!((below.push.x, below.push.y), (0.0, 0.0), "{below:?}");
+        let expected = 12.0 * (1.0 - 5f32.sqrt() / 6.0);
+        assert!((below.push.z + expected).abs() < 1e-4, "{below:?}");
+    }
+
+    #[test]
+    fn a_blast_from_straight_below_only_pushes_up() {
+        let above = blast(C, C + Vec3::Y * 2.0).unwrap();
+        assert_eq!(above.damage, 10);
+        assert_eq!(above.push, Vec3::ZERO);
+        assert_eq!(above.up, 6.0);
+        assert_eq!(blast(C, C).unwrap().push, Vec3::ZERO);
+    }
+
+    fn flash_at(distance: f32) -> Flash {
+        let mut flash = Flash::default();
+        flash.start(distance);
+        flash
+    }
+
+    #[test]
+    fn a_flash_starts_brighter_when_nearer_and_fades_in_0_4_s() {
+        assert_eq!(Flash::default().opacity(), 0.0);
+        assert!((flash_at(0.0).opacity() - 0.8).abs() < 1e-6);
+        assert!((flash_at(8.0).opacity() - 0.4).abs() < 1e-6);
+        assert_eq!(flash_at(16.0).opacity(), 0.0);
+        assert_eq!(flash_at(20.0).opacity(), 0.0);
+        let mut flash = flash_at(0.0);
+        flash.update(0.2);
+        assert!((flash.opacity() - 0.4).abs() < 1e-5, "{}", flash.opacity());
+        flash.update(0.2);
+        assert_eq!(flash.opacity(), 0.0);
+    }
+
+    #[test]
+    fn a_weaker_flash_does_not_dim_a_brighter_one() {
+        let mut flash = flash_at(0.0);
+        flash.start(12.0);
+        assert!((flash.opacity() - 0.8).abs() < 1e-6);
+        let mut flash = flash_at(8.0);
+        flash.update(0.3);
+        flash.start(8.0);
+        assert!((flash.opacity() - 0.4).abs() < 1e-6);
     }
 }

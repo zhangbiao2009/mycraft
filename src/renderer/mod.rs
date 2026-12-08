@@ -265,6 +265,11 @@ impl Renderer {
             .set_health(&self.queue, health.hearts(), health.screen_tint());
     }
 
+    /// 爆炸时屏幕闪白的不透明度（见 `combat::Flash`）；0 时不画。
+    pub fn set_flash(&mut self, opacity: f32) {
+        self.hud.set_flash(&self.queue, opacity);
+    }
+
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
     ///
     /// 网格是空的（整个区块没有一个看得见的面，比如全是空气）时，只删掉旧网格：

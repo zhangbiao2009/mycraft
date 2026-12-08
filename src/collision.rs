@@ -97,6 +97,11 @@ impl Aabb {
         }
     }
 
+    /// 盒子的中心。爆炸按身体中心到爆炸中心的距离算伤害（见 combat.rs）。
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) / 2.0
+    }
+
     /// 和另一个盒子有没有重叠：三个轴上的区间都真的重叠，只是贴着（边正好相等）不算。
     pub fn intersects(&self, other: &Aabb) -> bool {
         self.min.cmplt(other.max).all() && other.min.cmplt(self.max).all()
@@ -435,5 +440,14 @@ mod tests {
         assert!(unit.expand(0.6).intersects(&apart));
         assert!(unit.intersects(&unit));
         assert!(!unit.intersects(&shifted(1.0)));
+    }
+
+    #[test]
+    fn the_centre_of_a_box_is_halfway_between_its_corners() {
+        let body = Aabb {
+            min: Vec3::new(-0.3, 64.0, 1.0),
+            max: Vec3::new(0.3, 65.8, 1.6),
+        };
+        assert!(body.center().abs_diff_eq(Vec3::new(0.0, 64.9, 1.3), 1e-5));
     }
 }

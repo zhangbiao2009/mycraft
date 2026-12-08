@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{IVec2, IVec3};
+use glam::{IVec2, IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -16,7 +16,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera::Camera;
-use crate::combat::{self, Sword};
+use crate::combat::{self, Flash, Sword};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
@@ -70,6 +70,8 @@ pub struct App {
     mobs: Mobs,
     /// 右手里的剑：挥砍动画和攻击冷却的计时（见 combat.rs）。每帧更新一次。
     sword: Sword,
+    /// 爆炸时屏幕闪白（见 combat.rs）。每帧更新一次。
+    flash: Flash,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
     timestep: FixedTimestep,
     camera: Camera,
@@ -115,6 +117,7 @@ impl App {
             // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
             mobs: Mobs::new(WORLD_SEED as u64),
             sword: Sword::default(),
+            flash: Flash::default(),
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
             keys: MoveKeys::default(),
@@ -349,6 +352,7 @@ impl ApplicationHandler for App {
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
                 let input = self.keys.move_input();
                 let before = *self.player.health();
+                let mut blasts = Vec::new();
                 for _ in 0..self.timestep.advance(frame_time) {
                     player::update(
                         &mut self.player,
@@ -358,10 +362,18 @@ impl ApplicationHandler for App {
                         PHYSICS_DT,
                     );
                     // 怪物在玩家之后走：要看到玩家这一步有没有复活（见 `Mobs::update`）。
-                    self.mobs.update(&self.world, &mut self.player, PHYSICS_DT);
+                    blasts.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
                 }
                 log_health_change(&before, self.player.health());
                 renderer.set_health(self.player.health());
+                // 闪白先按这一帧的时间淡一点，再换上这一帧的爆炸：刚炸的那一帧是最亮的。
+                self.flash.update(frame_time);
+                for center in blasts {
+                    explode(&mut self.world, renderer, &self.heartbeat, center);
+                    self.flash
+                        .start(center.distance(self.player.aabb().center()));
+                }
+                renderer.set_flash(self.flash.opacity());
                 // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
                 self.sword.update(frame_time);
 
@@ -505,9 +517,24 @@ fn upload_mesh(world: &World, renderer: &mut Renderer, pos: IVec2) -> usize {
     vertices.len()
 }
 
-/// 把 `pos` 那一格改成 `block`，然后在主线程上立即重建受影响区块的网格并上传，
-/// 日志里记下重建了几个区块、花了多久。重建期间 `heartbeat` 的阶段是 `Remesh`，
-/// 卡在这里时看门狗的日志能看出来。
+/// 在主线程上立即重建 `chunks` 这些区块的网格并上传。重建期间 `heartbeat` 的阶段是 `Remesh`，
+/// 卡在这里时看门狗的日志能看出来；重建完切到 `then`（调用方原来所在的阶段）。
+fn remesh_now<'a>(
+    world: &World,
+    renderer: &mut Renderer,
+    heartbeat: &Heartbeat,
+    chunks: impl IntoIterator<Item = &'a IVec2>,
+    then: Stage,
+) {
+    heartbeat.enter(Stage::Remesh);
+    for &chunk_pos in chunks {
+        upload_mesh(world, renderer, chunk_pos);
+    }
+    heartbeat.enter(then);
+}
+
+/// 把 `pos` 那一格改成 `block`，然后马上重建受影响区块的网格（见 `remesh_now`），
+/// 日志里记下重建了几个区块、花了多久。
 ///
 /// 写成自由函数而不是 `&mut self` 方法：`window_event` 里 `renderer` 已经可变借用了
 /// `self.renderer`，这时不能再借用整个 `self`，只能分别借用 `self.world` 等字段。
@@ -522,11 +549,8 @@ fn edit_block(
     let Some((old, dirty)) = world.set_block(pos, block) else {
         return;
     };
-    heartbeat.enter(Stage::Remesh);
-    for &chunk_pos in &dirty {
-        upload_mesh(world, renderer, chunk_pos);
-    }
-    heartbeat.enter(Stage::Waiting);
+    // 挖、放方块在输入事件里处理，那时主线程在等事件。
+    remesh_now(world, renderer, heartbeat, &dirty, Stage::Waiting);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     let (verb, shown) = if block == Block::Air {
         ("Dug", old)
@@ -535,6 +559,23 @@ fn edit_block(
     };
     log::info!(
         "{verb} {shown:?} at {pos}: remeshed {} chunks in {ms:.2} ms",
+        dirty.len()
+    );
+}
+
+/// 火药桶在 `center` 爆炸：半径 `BLAST_RADIUS` 的球里的方块变成空气（见 `World::explode`），
+/// 然后马上把受影响的区块各重建一次（见 `remesh_now`），日志里记下炸掉几个方块、重建了几个区块、花了多久。
+fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, center: Vec3) {
+    let start = Instant::now();
+    let (removed, dirty) = world.explode(center, combat::BLAST_RADIUS);
+    // 爆炸在一帧的更新中间处理（`edit_block` 是在输入事件里），重建完回到 `Update`。
+    remesh_now(world, renderer, heartbeat, &dirty, Stage::Update);
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    log::info!(
+        "Explosion at ({:.1}, {:.1}, {:.1}): removed {removed} blocks, remeshed {} chunks in {ms:.2} ms",
+        center.x,
+        center.y,
+        center.z,
         dirty.len()
     );
 }

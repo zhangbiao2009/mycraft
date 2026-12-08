@@ -13,7 +13,7 @@ pub mod terrain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use glam::{IVec2, IVec3};
+use glam::{IVec2, IVec3, Vec3};
 
 use crate::world::block::{Block, Face};
 use crate::world::chunk::{CHUNK_HEIGHT, Chunk, split_block_pos};
@@ -310,6 +310,42 @@ impl World {
         Some((old, dirty))
     }
 
+    /// 爆炸：方块中心离 `center` 不超过 `radius` 的方块全部变成空气。
+    /// 返回变成空气的方块数，和要重建网格的区块（集合：每个只出现一次）。
+    ///
+    /// 一次爆炸要改一百多格（半径 3 的球里有 123 个方块中心）。每格都调用 `set_block`
+    /// （记下改动、找出挨着的别的区块），但**这里不重建网格**：先把所有方块改完，
+    /// 每格报上来的区块放进一个集合去重，最后调用方每个区块只重建一次。
+    /// 要是每改一格就重建一次，同一个区块要重建几十遍，一次爆炸就是上百次重建。
+    ///
+    /// 距离用方块的**中心**量：格子 `pos` 占 `[pos, pos + 1)`，中心在 `pos + 0.5`。
+    /// 用角（`pos` 本身）量的话，坑会往一个方向偏半格。
+    /// 已经是空气的格子不用改（不然也会记成一次改动，区块白白重建）；
+    /// y 超出范围、没有网格的区块里的格子，`set_block` 返回 `None`，跳过。
+    pub fn explode(&mut self, center: Vec3, radius: f32) -> (usize, HashSet<IVec2>) {
+        let lo = (center - radius).floor().as_ivec3();
+        let hi = (center + radius).floor().as_ivec3();
+        let mut removed = 0;
+        let mut dirty = HashSet::new();
+        for x in lo.x..=hi.x {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    let pos = IVec3::new(x, y, z);
+                    if (pos.as_vec3() + 0.5).distance(center) > radius
+                        || self.block(pos) == Some(Block::Air)
+                    {
+                        continue;
+                    }
+                    if let Some((_, chunks)) = self.set_block(pos, Block::Air) {
+                        removed += 1;
+                        dirty.extend(chunks);
+                    }
+                }
+            }
+        }
+        (removed, dirty)
+    }
+
     /// 世界坐标拆成（区块坐标，区块内坐标）；y 超出范围或者区块没有网格时返回 `None`。
     fn locate(&self, pos: IVec3) -> Option<(IVec2, IVec3)> {
         let (chunk_pos, local) = split_block_pos(pos);
@@ -446,6 +482,66 @@ mod tests {
         assert_eq!(
             corner,
             HashSet::from([IVec2::ZERO, IVec2::new(1, 0), IVec2::new(0, 1)])
+        );
+    }
+
+    #[test]
+    fn an_explosion_turns_blocks_within_3_of_its_centre_into_air() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let center = Vec3::new(8.5, DEEP as f32 + 0.5, 8.5);
+        // 离一个方块中心不超过 3 的格点有 123 个，这一带全是石头。
+        assert_eq!(
+            world.explode(center, 3.0),
+            (123, HashSet::from([IVec2::ZERO]))
+        );
+        assert_eq!(world.block(IVec3::new(8, DEEP, 8)), Some(Block::Air));
+        // 正好 3 格：算在里面。
+        assert_eq!(world.block(IVec3::new(11, DEEP, 8)), Some(Block::Air));
+        assert_eq!(world.block(IVec3::new(12, DEEP, 8)), Some(Block::Stone));
+        // √12 ≈ 3.46：在外面。
+        assert_eq!(
+            world.block(IVec3::new(10, DEEP + 2, 10)),
+            Some(Block::Stone)
+        );
+    }
+
+    #[test]
+    fn an_explosion_on_a_chunk_corner_reports_each_of_the_four_chunks_once() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let corner = Vec3::new(0.0, DEEP as f32 + 0.5, 0.0);
+        assert_eq!(
+            world.explode(corner, 3.0),
+            (
+                112,
+                HashSet::from([
+                    IVec2::ZERO,
+                    IVec2::new(-1, 0),
+                    IVec2::new(0, -1),
+                    IVec2::new(-1, -1)
+                ])
+            )
+        );
+    }
+
+    #[test]
+    fn an_explosion_skips_unmeshed_chunks_and_rows_outside_the_world() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        // 区块 (1, 0) 的最东边一列：东边的区块 (2, 0) 在最外一圈，没有网格。
+        let (removed, dirty) = world.explode(Vec3::new(31.5, DEEP as f32 + 0.5, 8.5), 3.0);
+        assert!(removed > 0);
+        assert!(!dirty.contains(&IVec2::new(2, 0)), "{dirty:?}");
+        assert_eq!(world.block(IVec3::new(32, DEEP, 8)), None);
+        // 贴着世界底部：y < 0 的格子跳过。
+        world.explode(Vec3::new(8.5, 0.5, 8.5), 3.0);
+        assert_eq!(world.block(IVec3::new(8, 0, 8)), Some(Block::Air));
+    }
+
+    #[test]
+    fn exploding_where_everything_is_already_air_changes_nothing() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        assert_eq!(
+            world.explode(Vec3::new(8.5, 120.5, 8.5), 3.0),
+            (0, HashSet::new())
         );
     }
 

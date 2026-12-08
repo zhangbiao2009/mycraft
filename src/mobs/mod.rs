@@ -1,4 +1,4 @@
-//! 怪物：一个泥巴人怎么动、怎么打人；所有怪物怎么生成、消失。
+//! 怪物：泥巴人和火药桶怎么动、怎么打人、怎么爆炸；所有怪物怎么生成、消失。
 //!
 //! 每个物理步，每个怪物先决定"想往哪走"，再交给和玩家共用的身体（`Body`，见 body.rs）去走：
 //! 重力、碰撞、跳跃、击退都和玩家一样。
@@ -40,6 +40,20 @@
 //! "复活"这件事发生在 `player::update` 里面，`Mobs` 看不到，所以每一步记下玩家是不是死着：
 //! 上一步还死着、这一步活了，就是刚复活。
 //!
+//! ## 火药桶的引信
+//!
+//! 火药桶不会贴身打人：它追到玩家身边（两个身体中心相距 3 格以内）就点燃引信、站住不动，
+//! 烧 1.5 秒后爆炸（爆炸见 combat.rs）。烧的时候玩家跑到 7 格以外，引信就灭了（计时清零），
+//! 接着追。点燃和熄灭用两个不同的距离，道理和追击的 20 / 28 一样：玩家正好站在 3 格附近时，
+//! 不会一步点着、一步熄灭。被剑砍中不会熄灭引信；被砍死就进入倒下，倒下的分支不管引信，所以不会爆炸。
+//!
+//! 已经点着以后看不到玩家了（玩家死了、飞起来了）：照样烧完、爆炸；"跑到 7 格以外"只在看得到玩家时判断。
+//!
+//! ## 按权重随机
+//!
+//! 生成时泥巴人和火药桶的权重是 3 : 1。把 0..1 的随机数分成两段：前 3/4 是泥巴人，后 1/4 是火药桶。
+//! 以后再加怪物，就是把这一段线按权重切成更多段。
+//!
 //! ## 挨剑（`Mobs::swing`）
 //!
 //! 从眼睛沿视线射一条射线，和每个没在倒下的怪物的碰撞盒求交（见 combat.rs），
@@ -48,6 +62,14 @@
 //! 一直是红的），倒完就移除。倒下的时候不追、不打、不再受伤，射线也直接穿过它
 //! （不挡住后面的活怪物；只对着它时这一下什么也不做，不挖它身后的方块）；
 //! 但还受重力，致命一击的击退也照常衰减，所以会被推着倒下。
+//!
+//! ## 爆炸
+//!
+//! 火药桶爆炸时，`Mobs::update` 等所有怪物都走完这一步，再按 `combat::blast` 伤害玩家
+//! （走 `Player::hurt`，飞着、死了的玩家不受伤）和每个没在倒下、没爆炸的怪物：扣血、变红、被推开，
+//! 被炸死的和被砍死的一样开始倒下。倒下的分支不管引信，所以被炸死的火药桶不会接着爆炸：不会连锁。
+//! 击杀数只算剑砍死的。爆炸处的橙黄色立方体也放在 `Mobs` 里，跟着物理步计时，过 0.25 秒消失；
+//! 炸方块、屏幕闪白不归这里管，`update` 把爆炸中心交给调用方。
 
 pub mod model;
 
@@ -58,17 +80,15 @@ use glam::{IVec3, Vec3};
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
-use crate::combat::{Sword, ray_aabb};
+use crate::combat::{Blast, Sword, blast, ray_aabb};
 use crate::player::Player;
 use crate::rng::Rng;
 use crate::world::World;
 use crate::world::block::Block;
-use model::{EntityVertex, MAX_VERTICES_PER_MOB, Pose};
+use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB, Pose};
 
 /// 同时最多有几个怪物。
 const MAX_MOBS: usize = 6;
-/// 追击速度（格/秒）：比玩家走路（4.3）慢，跑得掉。
-const CHASE_SPEED: f32 = 3.0;
 /// 游荡时走路的速度（格/秒）。
 const WANDER_SPEED: f32 = 1.2;
 /// 玩家在这个水平距离以内时开始追。
@@ -82,10 +102,19 @@ const WANDER_MAX: f32 = 6.0;
 const REACH_MARGIN: f32 = 0.3;
 /// 打一下以后隔多久（秒）才能再打。
 const ATTACK_COOLDOWN: f32 = 1.0;
-/// 泥巴人碰撞盒的宽和高、生命值。
-const MUDLING_WIDTH: f32 = 0.7;
-const MUDLING_HEIGHT: f32 = 1.6;
-const MUDLING_HEALTH: u32 = 20;
+/// 生成的权重：泥巴人 : 火药桶 = 3 : 1。
+const MUDLING_WEIGHT: f32 = 3.0;
+const KEG_WEIGHT: f32 = 1.0;
+/// 两个身体中心相距这么近（格）时点燃引信。
+const FUSE_LIGHT: f32 = 3.0;
+/// 引信烧着时，玩家跑到这么远（格）以外就熄灭。
+const FUSE_OUT: f32 = 7.0;
+/// 引信烧多久（秒）爆炸。
+const FUSE_TIME: f32 = 1.5;
+/// 烧的时候每隔多久（秒）闪一次白：前一半白，后一半不白。
+const FLASH_PERIOD: f32 = 0.2;
+/// 爆炸前身体变到多大（倍）。
+const MAX_SWELL: f32 = 1.2;
 /// 一步里水平移动超过这么多格才算"在走"（四肢摆不摆用它判断）。
 const MOVING_EPSILON: f32 = 1e-4;
 /// 走路时四肢最多摆多少（弧度）。
@@ -116,10 +145,62 @@ const RED_TIME: f32 = 0.3;
 /// 死了以后倒下要多久（秒），倒完就移除。
 const FALL_TIME: f32 = 0.5;
 
-/// 怪物的种类。M9b 只有泥巴人，M9d 再加火药桶。
+/// 怪物的种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
+    /// 泥巴人：近战，贴身打人。
     Mudling,
+    /// 火药桶：走到身边点燃引信，1.5 秒后爆炸。
+    Keg,
+}
+
+/// 一种怪物的数值：碰撞盒的宽和高、生命值、追击速度（格/秒）。
+struct Stats {
+    width: f32,
+    height: f32,
+    health: u32,
+    chase_speed: f32,
+}
+
+/// 泥巴人：0.7 × 1.6 的碰撞盒，20 点血（4 剑），追击 3 格/秒（比玩家走路的 4.3 慢，跑得掉）。
+const MUDLING: Stats = Stats {
+    width: 0.7,
+    height: 1.6,
+    health: 20,
+    chase_speed: 3.0,
+};
+/// 火药桶：0.8 × 1.2 的碰撞盒，10 点血（2 剑），追击 2.5 格/秒。
+const KEG: Stats = Stats {
+    width: 0.8,
+    height: 1.2,
+    health: 10,
+    chase_speed: 2.5,
+};
+
+/// 每种怪物的数值（spec 第 6 节的表）。
+fn stats(kind: MobKind) -> &'static Stats {
+    match kind {
+        MobKind::Mudling => &MUDLING,
+        MobKind::Keg => &KEG,
+    }
+}
+
+/// 按权重选生成哪种怪物：`r` 是 0..1 的随机数（见模块注释"按权重随机"）。
+fn pick_kind(r: f32) -> MobKind {
+    if r * (MUDLING_WEIGHT + KEG_WEIGHT) < MUDLING_WEIGHT {
+        MobKind::Mudling
+    } else {
+        MobKind::Keg
+    }
+}
+
+/// 一个怪物走一步时做了什么（大多数时候什么也没做，是 `None`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// 泥巴人贴身打了玩家一下。
+    Hit,
+    /// 火药桶的引信烧完，炸了。
+    Explode,
 }
 
 /// 挥一下剑的结果（见 `Mobs::swing`）。
@@ -170,14 +251,20 @@ struct Mob {
     red_left: f32,
     /// 死了以后倒下了多久（秒）；活着时是 `None`。
     dying: Option<f32>,
+    /// 火药桶的引信烧了多久（秒）；没在烧（还有泥巴人）是 `None`。
+    /// 烧满 `FUSE_TIME` 就是炸了（见 `exploded`）。
+    fuse: Option<f32>,
 }
 
 impl Mob {
     /// 脚底在 `feet` 的新怪物。一开始是"游荡、这次决定还剩 0 秒"，第一步就会做决定。
     fn new(kind: MobKind, feet: Vec3) -> Mob {
-        let (width, height, health) = match kind {
-            MobKind::Mudling => (MUDLING_WIDTH, MUDLING_HEIGHT, MUDLING_HEALTH),
-        };
+        let &Stats {
+            width,
+            height,
+            health,
+            ..
+        } = stats(kind);
         Mob {
             kind,
             body: Body::new(feet, width, height),
@@ -189,11 +276,22 @@ impl Mob {
             health,
             red_left: 0.0,
             dying: None,
+            fuse: None,
         }
     }
 
     fn feet(&self) -> Vec3 {
         self.body.feet()
+    }
+
+    /// 身体（碰撞盒）的中心：火药桶点燃引信、爆炸都按它量距离。
+    fn center(&self) -> Vec3 {
+        self.body.aabb().center()
+    }
+
+    /// 火药桶已经炸了：不再动，这一步结束时移除。
+    fn exploded(&self) -> bool {
+        self.fuse.is_some_and(|time| time >= FUSE_TIME)
     }
 
     fn is_chasing(&self) -> bool {
@@ -205,16 +303,22 @@ impl Mob {
         self.dying.is_some_and(|time| time >= FALL_TIME)
     }
 
-    /// 被剑砍中（视线方向 `look`）：扣血、变红、沿视线的水平方向击退，血到 0 就开始倒下。
-    /// 返回还剩多少血。
+    /// 被剑砍中（视线方向 `look`）：沿视线的水平方向击退。返回还剩多少血。
     fn strike(&mut self, look: Vec3) -> u32 {
-        self.health = self.health.saturating_sub(SWORD_DAMAGE);
-        self.red_left = RED_TIME;
         // 正对着上下看时没有水平方向：只往上弹，不会算出 NaN。
-        self.body.knock(
+        self.hurt(
+            SWORD_DAMAGE,
             horizontal(look).normalize_or_zero() * STRIKE_PUSH,
             STRIKE_UP,
-        );
+        )
+    }
+
+    /// 受伤（被剑砍、被炸）：扣 `amount` 点血、变红、击退 `push`（水平，格/秒）、向上 `up`（格/秒），
+    /// 血到 0 就开始倒下。返回还剩多少血。
+    fn hurt(&mut self, amount: u32, push: Vec3, up: f32) -> u32 {
+        self.health = self.health.saturating_sub(amount);
+        self.red_left = RED_TIME;
+        self.body.knock(push, up);
         if self.health == 0 {
             self.dying = Some(0.0);
         }
@@ -236,6 +340,15 @@ impl Mob {
             Some(time) => (true, (time / FALL_TIME).min(1.0), 0.0),
             None => (self.red_left > 0.0, 0.0, swing),
         };
+        // 引信烧着（并且没在倒下）时：每 0.2 秒的前一半闪白；
+        // 身体从 1 倍慢慢变到 1.2 倍，正好在爆炸时变满。
+        let (white, scale) = match self.fuse.filter(|_| self.dying.is_none()) {
+            Some(time) => (
+                time % FLASH_PERIOD < FLASH_PERIOD / 2.0,
+                1.0 + (MAX_SWELL - 1.0) * (time / FUSE_TIME).min(1.0),
+            ),
+            None => (false, 1.0),
+        };
         Pose {
             kind: self.kind,
             feet: self.body.interpolated_feet(alpha),
@@ -243,37 +356,48 @@ impl Mob {
             swing,
             red,
             fall,
+            white,
+            scale,
         }
     }
 
     /// 走一个物理步。`target` 是可以追、可以打的玩家的碰撞盒：玩家死了或者在飞时是 `None`。
-    /// 返回这一步要不要打玩家（贴身并且冷却好了）。
+    /// 返回这一步做了什么：泥巴人打玩家（贴身并且冷却好了）、火药桶爆炸，或者 `None`。
     fn step(
         &mut self,
         target: Option<&Aabb>,
         rng: &mut Rng,
         dt: f32,
         is_solid: impl Fn(IVec3) -> bool,
-    ) -> bool {
+    ) -> Option<Act> {
+        if self.exploded() {
+            return None;
+        }
         // 先记下现在的位置：渲染时从这里插值到这一步走完的位置（见 `pose`）。
         self.body.begin_step();
-        // 倒下的时候自己不走、不打，只受重力和击退。
+        // 倒下的时候自己不走、不打、引信也不管（砍死的火药桶不会爆炸），只受重力和击退。
         if let Some(time) = &mut self.dying {
             *time += dt;
             self.body.walk(Vec3::ZERO, false, dt, is_solid);
-            return false;
+            return None;
         }
         self.red_left = (self.red_left - dt).max(0.0);
         // 怪物指向玩家的水平向量。
         let to_player = target.map(|player| horizontal(feet_of(player) - self.body.feet()));
         // 已经够得着玩家了（见 `touches`）：追的时候就站住打，不往玩家身体里钻。
         let in_reach = target.is_some_and(|player| touches(&self.body.aabb(), player));
-        let velocity = self.decide(to_player, in_reach, rng, dt);
-        // 追的时候面朝玩家（站住打人时也是），溜达时面朝移动的方向；
+        // 火药桶的引信烧着时站住不走（见模块注释"火药桶的引信"）。
+        let burning = self.kind == MobKind::Keg && self.tend_fuse(target, dt);
+        let velocity = if burning {
+            Vec3::ZERO
+        } else {
+            self.decide(to_player, in_reach, rng, dt)
+        };
+        // 追的时候面朝玩家（站住打人、站住烧引信时也是），溜达时面朝移动的方向；
         // 方向是 0（站着不动、或者正好站在玩家的位置上）时保持原来的朝向。
         // heading(yaw) = (sin, 0, −cos)，所以 yaw = atan2(x, −z)。
         let facing = match to_player {
-            Some(to_player) if self.is_chasing() => to_player,
+            Some(to_player) if self.is_chasing() || burning => to_player,
             _ => velocity,
         };
         if facing != Vec3::ZERO {
@@ -284,14 +408,42 @@ impl Mob {
         self.walked += horizontal(self.body.step_displacement()).length();
         self.bumped = (blocked.x || blocked.z) && velocity != Vec3::ZERO;
 
+        if self.exploded() {
+            return Some(Act::Explode);
+        }
+
+        // 只有泥巴人贴身打人。
         self.cooldown = (self.cooldown - dt).max(0.0);
         match target {
-            Some(player) if self.cooldown <= 0.0 && touches(&self.body.aabb(), player) => {
+            Some(player)
+                if self.kind == MobKind::Mudling
+                    && self.cooldown <= 0.0
+                    && touches(&self.body.aabb(), player) =>
+            {
                 self.cooldown = ATTACK_COOLDOWN;
-                true
+                Some(Act::Hit)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// 火药桶的引信：点燃、烧、熄灭（见模块注释）。返回这一步引信是不是烧着。
+    fn tend_fuse(&mut self, target: Option<&Aabb>, dt: f32) -> bool {
+        // 两个身体中心的距离；看不到玩家（死了、在飞）时是 `None`。
+        let distance = target.map(|player| player.center().distance(self.center()));
+        match self.fuse {
+            Some(_) if distance.is_some_and(|d| d > FUSE_OUT) => {
+                self.fuse = None;
+                log::info!("A powder keg's fuse went out");
+            }
+            Some(time) => self.fuse = Some(time + dt),
+            None if distance.is_some_and(|d| d <= FUSE_LIGHT) => {
+                self.fuse = Some(0.0);
+                log::info!("A powder keg's fuse is lit");
+            }
+            None => {}
+        }
+        self.fuse.is_some()
     }
 
     /// 更新追击 / 游荡的状态（见模块注释），返回这一步想走的水平速度。
@@ -311,7 +463,7 @@ impl Mob {
                     return Vec3::ZERO;
                 }
                 // 正好站在玩家的位置上时方向是 0：原地不动，不会算出 NaN。
-                return to_player.normalize_or_zero() * CHASE_SPEED;
+                return to_player.normalize_or_zero() * stats(self.kind).chase_speed;
             }
             // 刚跟丢：马上重新做一次游荡的决定。
             _ if self.is_chasing() => self.behavior = Behavior::DECIDE_NOW,
@@ -345,8 +497,7 @@ fn horizontal(v: Vec3) -> Vec3 {
 
 /// 碰撞盒的脚底中心。
 fn feet_of(aabb: &Aabb) -> Vec3 {
-    let center = (aabb.min + aabb.max) / 2.0;
-    center.with_y(aabb.min.y)
+    aabb.center().with_y(aabb.min.y)
 }
 
 /// 所有怪物，和生成它们要用的东西。
@@ -362,6 +513,8 @@ pub struct Mobs {
     player_was_dead: bool,
     /// 一共砍死了几个。
     kills: u32,
+    /// 爆炸处的橙黄色立方体：(爆炸中心, 炸了多久)。
+    blasts: Vec<(Vec3, f32)>,
 }
 
 impl Mobs {
@@ -374,6 +527,7 @@ impl Mobs {
             spawn_timer: 0.0,
             player_was_dead: false,
             kills: 0,
+            blasts: Vec::new(),
         }
     }
 
@@ -420,25 +574,38 @@ impl Mobs {
         self.enabled
     }
 
-    /// 开 ↔ 关。关掉时移除所有怪物。
+    /// 开 ↔ 关。关掉时移除所有怪物和爆炸的立方体。
     pub fn toggle(&mut self) {
         self.enabled = !self.enabled;
         if !self.enabled {
             self.list.clear();
+            self.blasts.clear();
         }
     }
 
-    /// 所有怪物拼成的一个顶点数组（世界坐标），一次 draw call 画完。`alpha` 见 `Mob::pose`。
+    /// 所有怪物和爆炸的立方体拼成的一个顶点数组（世界坐标），一次 draw call 画完。
+    /// `alpha` 见 `Mob::pose`。
     pub fn vertices(&self, alpha: f32) -> Vec<EntityVertex> {
-        let mut out = Vec::with_capacity(self.list.len() * MAX_VERTICES_PER_MOB);
+        let mut out = Vec::with_capacity(
+            self.list.len() * MAX_VERTICES_PER_MOB + self.blasts.len() * model::BOX_VERTICES,
+        );
         for mob in &self.list {
             model::mob_vertices(&mob.pose(alpha), &mut out);
+        }
+        for &(center, age) in &self.blasts {
+            model::blast_vertices(center, age, &mut out);
         }
         out
     }
 
     /// 走一个物理步：在 `player::update` 之后调用（要看到玩家这一步有没有复活）。
-    pub fn update(&mut self, world: &World, player: &mut Player, dt: f32) {
+    /// 返回这一步爆炸的火药桶的中心（大多数时候是空的）：炸方块由调用方去做。
+    pub fn update(&mut self, world: &World, player: &mut Player, dt: f32) -> Vec<Vec3> {
+        for (_, age) in &mut self.blasts {
+            *age += dt;
+        }
+        self.blasts.retain(|&(_, age)| age < BLAST_TIME);
+
         let player_feet = player.feet();
         let dead = player.health().is_dead();
         let near_player =
@@ -455,28 +622,54 @@ impl Mobs {
                 if self.list.len() < MAX_MOBS
                     && let Some(feet) = spawn_spot(world, player_feet, &mut self.rng)
                 {
-                    self.list.push(Mob::new(MobKind::Mudling, feet));
+                    let kind = pick_kind(self.rng.next_f32());
+                    self.list.push(Mob::new(kind, feet));
                 }
             }
         }
 
         // 死了或者在飞（相当于创造模式）：不追、不打（见 `Player::vulnerable`）。
         let target = player.vulnerable().then(|| player.aabb());
+        let mut centers = Vec::new();
         for mob in &mut self.list {
-            let hits = mob.step(target.as_ref(), &mut self.rng, dt, |pos| {
+            let act = mob.step(target.as_ref(), &mut self.rng, dt, |pos| {
                 is_solid_for_collision(world, pos)
             });
-            if hits {
-                // 从怪物指向玩家；正好站在同一点上时没有方向，就往怪物面朝的方向推。
-                let away = horizontal(player_feet - mob.feet()).normalize_or(heading(mob.yaw));
-                player.hurt(HIT_DAMAGE, away * HIT_PUSH, HIT_UP);
+            match act {
+                Some(Act::Hit) => {
+                    // 从怪物指向玩家；正好站在同一点上时没有方向，就往怪物面朝的方向推。
+                    let away = horizontal(player_feet - mob.feet()).normalize_or(heading(mob.yaw));
+                    player.hurt(HIT_DAMAGE, away * HIT_PUSH, HIT_UP);
+                }
+                Some(Act::Explode) => centers.push(mob.center()),
+                None => {}
             }
         }
 
+        // 所有怪物都走完了再炸：这一步谁先走谁后走，受的伤都一样（见模块注释"爆炸"）。
+        for &center in &centers {
+            if let Some(Blast { damage, push, up }) = blast(center, player.aabb().center()) {
+                player.hurt(damage, push, up);
+            }
+            for mob in &mut self.list {
+                if mob.dying.is_none()
+                    && !mob.exploded()
+                    && let Some(Blast { damage, push, up }) = blast(center, mob.center())
+                {
+                    mob.hurt(damage, push, up);
+                }
+            }
+            self.blasts.push((center, 0.0));
+        }
+
         self.list.retain(|mob| {
-            !mob.fallen() && near_player(mob, DESPAWN_DISTANCE) && world.is_meshed(mob.body.chunk())
+            !mob.fallen()
+                && !mob.exploded()
+                && near_player(mob, DESPAWN_DISTANCE)
+                && world.is_meshed(mob.body.chunk())
         });
         self.player_was_dead = player.health().is_dead();
+        centers
     }
 }
 
@@ -655,7 +848,7 @@ mod tests {
         let mut mob = mudling_at(0.5, 0.5);
         let player = player_at(1.4, 0.5);
         let attacks: Vec<usize> = (1..=150)
-            .filter(|_| mob.step(Some(&player), &mut rng, DT, ground))
+            .filter(|_| mob.step(Some(&player), &mut rng, DT, ground) == Some(Act::Hit))
             .collect();
         assert_eq!(attacks.len(), 3, "{attacks:?}");
         assert_eq!(attacks[0], 1);
@@ -710,6 +903,185 @@ mod tests {
         let pose = mob.pose(1.0);
         assert!(!pose.red);
         assert_eq!(pose.fall, 0.0);
+    }
+
+    // ---- 火药桶 ----
+
+    fn keg_at(x: f32, z: f32) -> Mob {
+        Mob::new(MobKind::Keg, Vec3::new(x, 64.0, z))
+    }
+
+    /// 火药桶在 (0.5, 0.5)，玩家在 (0.5, 3.3)：两个身体中心相距 √(2.8² + 0.3²) ≈ 2.82，
+    /// 第一步就点燃。返回点燃以后的火药桶、玩家、随机数。
+    fn lit_keg() -> (Mob, Aabb, Rng) {
+        let mut rng = Rng::new(1);
+        let mut keg = keg_at(0.5, 0.5);
+        let player = player_at(0.5, 3.3);
+        assert_eq!(keg.step(Some(&player), &mut rng, DT, ground), None);
+        assert_eq!(keg.fuse, Some(0.0));
+        (keg, player, rng)
+    }
+
+    /// 接着走 `steps` 步（玩家是 `player`），返回第几步（从 1 数）爆炸了。
+    fn steps_until_it_blows(
+        keg: &mut Mob,
+        player: &Aabb,
+        rng: &mut Rng,
+        steps: usize,
+    ) -> Vec<usize> {
+        (1..=steps)
+            .filter(|_| keg.step(Some(player), rng, DT, ground) == Some(Act::Explode))
+            .collect()
+    }
+
+    #[test]
+    fn a_keg_has_a_0_8_by_1_2_body_and_10_health() {
+        let keg = keg_at(0.5, 0.5);
+        let aabb = keg.body.aabb();
+        assert!((aabb.max - aabb.min - Vec3::new(0.8, 1.2, 0.8)).length() < 1e-5);
+        assert_eq!(keg.health, 10);
+    }
+
+    #[test]
+    fn spawns_are_three_mudlings_to_one_keg() {
+        assert_eq!(pick_kind(0.0), MobKind::Mudling);
+        assert_eq!(pick_kind(0.74), MobKind::Mudling);
+        assert_eq!(pick_kind(0.75), MobKind::Keg);
+        assert_eq!(pick_kind(0.99), MobKind::Keg);
+    }
+
+    #[test]
+    fn a_keg_chases_at_2_5_blocks_per_second() {
+        let mut rng = Rng::new(1);
+        let mut keg = keg_at(0.5, 0.5);
+        let player = player_at(15.5, 0.5);
+        for _ in 0..60 {
+            keg.step(Some(&player), &mut rng, DT, ground);
+        }
+        assert!(keg.is_chasing());
+        assert!((keg.feet().x - 3.0).abs() < 0.1, "x {}", keg.feet().x);
+    }
+
+    #[test]
+    fn a_keg_lights_its_fuse_within_3_blocks_and_stands_still() {
+        let (mut keg, player, mut rng) = lit_keg();
+        let feet = keg.feet();
+        for _ in 0..30 {
+            assert_eq!(keg.step(Some(&player), &mut rng, DT, ground), None);
+        }
+        assert!(
+            horizontal(keg.feet() - feet).length() < 1e-4,
+            "{}",
+            keg.feet()
+        );
+        // 脸朝着玩家（+Z）。
+        assert!(heading(keg.yaw).dot(Vec3::Z) > 0.99);
+    }
+
+    #[test]
+    fn a_keg_does_not_light_its_fuse_for_a_player_3_5_blocks_away() {
+        let mut keg = keg_at(0.5, 0.5);
+        // 中心距离 √(3.5² + 0.3²) ≈ 3.51。
+        let player = player_at(0.5, 4.0);
+        keg.step(Some(&player), &mut Rng::new(1), DT, ground);
+        assert_eq!(keg.fuse, None);
+        assert!(keg.feet().z > 0.52, "{}", keg.feet());
+    }
+
+    #[test]
+    fn a_lit_keg_explodes_after_1_5_seconds() {
+        let (mut keg, player, mut rng) = lit_keg();
+        let blows = steps_until_it_blows(&mut keg, &player, &mut rng, 93);
+        assert_eq!(blows.len(), 1, "{blows:?}");
+        // 87 步是 1.45 秒，93 步是 1.55 秒。
+        assert!(blows[0] > 87, "{blows:?}");
+    }
+
+    #[test]
+    fn the_fuse_goes_out_when_the_player_is_beyond_7_and_the_keg_chases_again() {
+        let (mut keg, player, mut rng) = lit_keg();
+        for _ in 0..30 {
+            keg.step(Some(&player), &mut rng, DT, ground);
+        }
+        let before = keg.feet();
+        keg.step(Some(&player_at(0.5, 8.5)), &mut rng, DT, ground);
+        assert_eq!(keg.fuse, None);
+        assert!(
+            keg.feet().z > before.z + 0.02,
+            "{} -> {}",
+            before,
+            keg.feet()
+        );
+        // 玩家又回到身边：重新点燃，计时从 0 开始。
+        keg.step(Some(&player), &mut rng, DT, ground);
+        assert_eq!(keg.fuse, Some(0.0));
+        assert!(steps_until_it_blows(&mut keg, &player, &mut rng, 87).is_empty());
+    }
+
+    #[test]
+    fn a_burning_keg_keeps_burning_while_the_player_is_between_3_and_7() {
+        let (mut keg, _, mut rng) = lit_keg();
+        // 中心距离 ≈ 5.5。
+        let player = player_at(0.5, 6.0);
+        assert_eq!(
+            steps_until_it_blows(&mut keg, &player, &mut rng, 93).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_sword_hit_does_not_put_the_fuse_out() {
+        let (mut keg, player, mut rng) = lit_keg();
+        for _ in 0..10 {
+            keg.step(Some(&player), &mut rng, DT, ground);
+        }
+        assert_eq!(keg.strike(Vec3::NEG_Z), 5);
+        assert!(keg.fuse.is_some());
+        assert_eq!(
+            steps_until_it_blows(&mut keg, &player, &mut rng, 83).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_keg_killed_while_burning_never_explodes() {
+        let (mut keg, player, mut rng) = lit_keg();
+        keg.strike(Vec3::NEG_Z);
+        assert_eq!(keg.strike(Vec3::NEG_Z), 0);
+        assert!(steps_until_it_blows(&mut keg, &player, &mut rng, 120).is_empty());
+    }
+
+    #[test]
+    fn a_keg_never_hits_the_player_in_melee() {
+        let mut rng = Rng::new(1);
+        let mut keg = keg_at(0.5, 0.5);
+        let player = player_at(0.5, 0.9);
+        // 引信会点着、1.5 秒后爆炸：只看前 80 步。
+        for _ in 0..80 {
+            assert_ne!(
+                keg.step(Some(&player), &mut rng, DT, ground),
+                Some(Act::Hit)
+            );
+        }
+    }
+
+    #[test]
+    fn a_burning_keg_flashes_white_every_0_2_s_and_swells_to_1_2() {
+        let mut keg = keg_at(0.5, 0.5);
+        let pose_at = |keg: &mut Mob, fuse: Option<f32>| {
+            keg.fuse = fuse;
+            let pose = keg.pose(1.0);
+            (pose.white, pose.scale)
+        };
+        assert!(pose_at(&mut keg, Some(0.05)).0);
+        assert!(!pose_at(&mut keg, Some(0.15)).0);
+        assert!(pose_at(&mut keg, Some(0.25)).0);
+        assert_eq!(pose_at(&mut keg, Some(0.0)).1, 1.0);
+        assert!((pose_at(&mut keg, Some(0.75)).1 - 1.1).abs() < 1e-5);
+        assert!((pose_at(&mut keg, Some(1.5)).1 - 1.2).abs() < 1e-5);
+        assert_eq!(pose_at(&mut keg, None), (false, 1.0));
+        keg.dying = Some(0.1);
+        assert_eq!(pose_at(&mut keg, Some(0.05)), (false, 1.0));
     }
 
     // ---- 挨剑（Mobs::swing）----
@@ -900,6 +1272,200 @@ mod tests {
     /// 离玩家脚底 `offset` 的泥巴人。
     fn mudling_near(player: &Player, offset: Vec3) -> Mob {
         Mob::new(MobKind::Mudling, player.feet() + offset)
+    }
+
+    // ---- 爆炸 ----
+    // 出生点是 (0.5, 65, 0.5)。那一行 x 在 −1..3 的四列和出生点一样高（脚底 y = 65），
+    // 往西地面一格一格变低（x = −5、−4 两列的脚底是 y = 63），往东 x = 3 起是一棵树。
+    // 只看怪物的测试用飞着的玩家：它不是目标，泥巴人不追，只游荡（一步最多 0.02 格）。
+
+    /// 离玩家脚底 `offset`、引信已经烧了 `fuse` 秒的火药桶。
+    fn burning_keg(player: &Player, offset: Vec3, fuse: f32) -> Mob {
+        let mut keg = Mob::new(MobKind::Keg, player.feet() + offset);
+        keg.fuse = Some(fuse);
+        keg
+    }
+
+    /// 引信快烧完的火药桶：下一步就爆炸。
+    fn keg_about_to_blow(player: &Player, offset: Vec3) -> Mob {
+        burning_keg(player, offset, 1.49)
+    }
+
+    /// 爆炸中心在 `center` 时，身体中心在 `target` 的一方掉几点血（按 `combat::blast`，够不着是 0）。
+    fn blast_damage(center: Vec3, target: Vec3) -> u32 {
+        blast(center, target).map_or(0, |blast| blast.damage)
+    }
+
+    /// 这些顶点的包围盒。
+    fn bounds(vertices: &[EntityVertex]) -> Aabb {
+        Aabb::enclosing(vertices.iter().map(|v| Vec3::from_array(v.position))).unwrap()
+    }
+
+    #[test]
+    fn an_exploding_keg_is_removed_and_its_centre_reported() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let keg = keg_about_to_blow(&player, Vec3::X * 2.0);
+        let center = keg.center();
+        let mut mobs = mobs_with(vec![keg]);
+        let blasts = mobs.update(&world, &mut player, DT);
+        assert_eq!(blasts.len(), 1, "{blasts:?}");
+        assert!(
+            blasts[0].abs_diff_eq(center, 1e-3),
+            "{blasts:?} vs {center}"
+        );
+        assert_eq!(mobs.count(), 0);
+        assert_eq!(mobs.kills(), 0);
+    }
+
+    #[test]
+    fn a_blast_hurts_and_pushes_the_player() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let start = player.feet();
+        let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::X * 2.0)]);
+        let center = mobs.update(&world, &mut player, DT)[0];
+        let damage = blast_damage(center, player.aabb().center());
+        assert!(damage > 0);
+        assert_eq!(player.health().points(), 20 - damage);
+        crate::player::update(&mut player, &world, &STILL, 0.0, DT);
+        // 从爆炸中心往外推：火药桶在 +X，玩家就往 −X；还往上。
+        assert!(player.feet().x < start.x - 0.05, "{}", player.feet());
+        assert!(player.feet().y > start.y, "{}", player.feet());
+    }
+
+    #[test]
+    fn a_blast_hurts_and_pushes_a_mudling_nearby_and_turns_it_red() {
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut mobs = mobs_with(vec![
+            keg_about_to_blow(&player, Vec3::NEG_X),
+            mudling_near(&player, Vec3::X),
+        ]);
+        let center = mobs.update(&world, &mut player, DT)[0];
+        assert_eq!(mobs.count(), 1);
+        let mudling = &mobs.list[0];
+        let damage = blast_damage(center, mudling.center());
+        assert!(damage > 0);
+        assert_eq!(mudling.health, 20 - damage);
+        assert!(mudling.pose(1.0).red);
+        let before = horizontal_distance(mudling.feet(), center);
+        mobs.update(&world, &mut player, DT);
+        let after = horizontal_distance(mobs.list[0].feet(), center);
+        assert!(after > before + 0.05, "{before} -> {after}");
+    }
+
+    #[test]
+    fn a_mudling_killed_by_a_blast_falls_over_but_is_not_a_kill() {
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut mudling = mudling_near(&player, Vec3::ZERO);
+        for _ in 0..3 {
+            mudling.strike(Vec3::X);
+        }
+        assert_eq!(mudling.health, 5);
+        let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::NEG_X), mudling]);
+        mobs.update(&world, &mut player, DT);
+        assert_eq!(mobs.list[0].health, 0);
+        assert!(mobs.list[0].dying.is_some());
+        mobs.update(&world, &mut player, DT);
+        assert!(mobs.list[0].pose(1.0).fall > 0.0);
+        assert_eq!(mobs.kills(), 0);
+    }
+
+    #[test]
+    fn a_keg_killed_by_a_blast_does_not_explode_in_turn() {
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut second = burning_keg(&player, Vec3::ZERO, 1.0);
+        second.strike(Vec3::X);
+        assert_eq!(second.health, 5);
+        let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::NEG_X), second]);
+        assert_eq!(mobs.update(&world, &mut player, DT).len(), 1);
+        assert!(mobs.list[0].dying.is_some());
+        // 没被炸死的话，它的引信再烧 0.5 秒就该爆炸了。
+        for _ in 0..120 {
+            assert!(mobs.update(&world, &mut player, DT).is_empty());
+        }
+    }
+
+    #[test]
+    fn nothing_beyond_5_8_blocks_is_hurt_or_pushed() {
+        let world = world();
+        let mut player = flying_player(&world);
+        // 火药桶在 x = 2.5，泥巴人在水平 6.5 格外的 x = −4（那里的地面低两格）。
+        let mut mobs = mobs_with(vec![
+            keg_about_to_blow(&player, Vec3::X * 2.0),
+            mudling_near(&player, Vec3::new(-4.5, -2.0, 0.0)),
+        ]);
+        let center = mobs.update(&world, &mut player, DT)[0];
+        let mudling = &mobs.list[0];
+        assert!(horizontal_distance(mudling.feet(), center) > 6.4);
+        assert_eq!(mudling.health, 20);
+        assert!(!mudling.pose(1.0).red);
+        let before = mudling.feet();
+        mobs.update(&world, &mut player, DT);
+        let moved = horizontal_distance(mobs.list[0].feet(), before);
+        assert!(moved < 0.03, "{moved}");
+    }
+
+    #[test]
+    fn a_lit_keg_still_explodes_after_the_player_takes_off_but_spares_the_flier() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let mut mobs = mobs_with(vec![burning_keg(&player, Vec3::X * 2.0, 1.0)]);
+        crate::player::toggle_mode(&mut player, &world);
+        let blasts: usize = (0..60)
+            .map(|_| mobs.update(&world, &mut player, DT).len())
+            .sum();
+        assert_eq!(blasts, 1);
+        assert_eq!(player.health().points(), 20);
+    }
+
+    #[test]
+    fn the_blast_cube_grows_from_1_to_4_blocks_in_a_quarter_second_then_goes() {
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::ZERO)]);
+        let center = mobs.update(&world, &mut player, DT)[0];
+        let cube = mobs.vertices(1.0);
+        assert_eq!(cube.len(), 36);
+        // 橙黄色，不按面的朝向变暗。
+        assert!(cube.iter().all(|v| v.color == [1.0, 0.515, 0.021]));
+        let cube = bounds(&cube);
+        assert!(
+            (cube.max - cube.min).abs_diff_eq(Vec3::ONE, 1e-4),
+            "{cube:?}"
+        );
+        assert!(cube.center().abs_diff_eq(center, 1e-4), "{cube:?}");
+
+        for _ in 0..7 {
+            mobs.update(&world, &mut player, DT);
+        }
+        let cube = bounds(&mobs.vertices(1.0));
+        let side = 1.0 + 3.0 * (7.0 * DT) / 0.25;
+        assert!(
+            (cube.max - cube.min).abs_diff_eq(Vec3::splat(side), 0.05),
+            "{cube:?}"
+        );
+
+        for _ in 7..14 {
+            mobs.update(&world, &mut player, DT);
+        }
+        assert_eq!(mobs.vertices(1.0).len(), 36);
+        mobs.update(&world, &mut player, DT);
+        assert!(mobs.vertices(1.0).is_empty());
+    }
+
+    #[test]
+    fn turning_mobs_off_also_clears_the_blast_cube() {
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::ZERO)]);
+        mobs.update(&world, &mut player, DT);
+        assert!(!mobs.vertices(1.0).is_empty());
+        mobs.toggle();
+        assert!(mobs.vertices(1.0).is_empty());
     }
 
     fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {

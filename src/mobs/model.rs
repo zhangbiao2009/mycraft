@@ -21,6 +21,13 @@
 //! 像一块木板从左边那条棱倒下去。这一步夹在"转身"和"四肢摆动"之间：
 //! `平移(脚底) · 绕 Y 转(−yaw) · 平移(转轴) · 绕 Z 转(倒下的角度) · 平移(−转轴) · 四肢`。
 //!
+//! ## 火药桶
+//!
+//! 火药桶是竖着的木桶站在两条短腿上，和泥巴人用同一套部件和变换，只是部件表不同。
+//! 引信烧着时它慢慢胀大：在所有部件外面再乘一个"均匀放大"，放在倒下之后、四肢之前。
+//! 放大是以本地原点（脚底中心）为中心的，所以脚还踩在地上，只是往上、往四周变大；
+//! 要是以身体中心为中心放大，腿就会陷进地里。
+//!
 //! ## 剑
 //!
 //! 剑一直拿在右手，跟着视角走，所以它在**相机坐标**里摆好：相机在原点，x 向右、y 向上、看向 −Z。
@@ -45,8 +52,9 @@ use crate::world::block::Face;
 use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
 
 /// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
-const BOX_VERTICES: usize = 36;
-/// 一个怪物最多几个顶点：泥巴人 8 个长方体（两条腿、身体、两条手臂、头、两只眼睛）。
+pub(super) const BOX_VERTICES: usize = 36;
+/// 一个怪物最多几个顶点：泥巴人 8 个长方体（两条腿、身体、两条手臂、头、两只眼睛），
+/// 火药桶也是 8 个（两条腿、桶身、两圈铁箍、引信、两只眼睛）。
 pub(super) const MAX_VERTICES_PER_MOB: usize = 8 * BOX_VERTICES;
 
 /// 泥巴人的颜色（线性值，surface 是 sRGB 格式，输出时 GPU 会换算）。
@@ -54,6 +62,16 @@ pub(super) const MAX_VERTICES_PER_MOB: usize = 8 * BOX_VERTICES;
 const MUD: [f32; 3] = [0.156, 0.076, 0.030];
 const LEG: [f32; 3] = [0.102, 0.048, 0.019];
 const EYE: [f32; 3] = [1.0, 0.305, 0.013];
+
+/// 火药桶的颜色（线性值）：桶身木色 sRGB (150, 100, 55)，腿深一点 (100, 65, 35)，
+/// 铁箍深灰 (60, 60, 65)，引信近黑 (40, 35, 30)，眼睛白色（不变暗）。
+const WOOD: [f32; 3] = [0.305, 0.127, 0.038];
+const KEG_LEG: [f32; 3] = [0.127, 0.053, 0.017];
+const IRON: [f32; 3] = [0.045, 0.045, 0.053];
+const FUSE: [f32; 3] = [0.021, 0.017, 0.013];
+const KEG_EYE: [f32; 3] = [1.0, 1.0, 1.0];
+/// 火药桶的腿绕这条（平行于 X 轴的）线摆：桶底。
+const KEG_HIP: Vec3 = Vec3::new(0.0, 0.25, 0.0);
 
 /// 剑的颜色（线性值）：剑刃浅灰 sRGB (200, 200, 205)，护手深灰 (70, 70, 75)，剑柄棕色 (110, 70, 40)。
 const BLADE: [f32; 3] = [0.578, 0.578, 0.610];
@@ -68,8 +86,15 @@ const LEAN: f32 = 0.35;
 /// 挥砍时最多往前下方劈多少（弧度）。
 const CHOP: f32 = 1.0;
 
+/// 爆炸处的立方体：橙黄色 sRGB (255, 190, 40)，不变暗；0.25 秒内边长从 1 格涨到 4 格，然后消失。
+const BLAST_ORANGE: [f32; 3] = [1.0, 0.515, 0.021];
+pub(super) const BLAST_TIME: f32 = 0.25;
+const BLAST_GROWTH: f32 = 3.0;
+
 /// 被砍中时变红：颜色和纯红各取一半（再按面的朝向变暗）。
 const HURT_RED: [f32; 3] = [1.0, 0.0, 0.0];
+/// 火药桶的引信烧着时闪白：颜色和白色各取一半。
+const FLASH_WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
 /// 倒下时绕这条（平行于 Z 轴的）线转：身体最左边（手臂外侧）贴地的那条线。
 const FALL_PIVOT: Vec3 = Vec3::new(-0.42, 0.0, 0.0);
@@ -87,7 +112,8 @@ pub struct EntityVertex {
 }
 
 /// 画一个怪物需要知道的全部：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）、
-/// 是不是红的（刚挨了一剑）、倒下了多少（0 站着，1 躺平）。
+/// 是不是红的（刚挨了一剑）、倒下了多少（0 站着，1 躺平）、
+/// 是不是白的（火药桶的引信烧着时一闪一闪）、放大了多少倍（火药桶快爆炸时变大）。
 pub(super) struct Pose {
     pub kind: MobKind,
     pub feet: Vec3,
@@ -95,6 +121,8 @@ pub(super) struct Pose {
     pub swing: f32,
     pub red: bool,
     pub fall: f32,
+    pub white: bool,
+    pub scale: f32,
 }
 
 /// 模型的一个部件：本地坐标里 `min`..`max` 的长方体，绕过 `pivot` 的 X 轴转 `angle`。
@@ -161,6 +189,33 @@ fn mudling(swing: f32) -> [Part; 8] {
     ]
 }
 
+/// 火药桶的 8 个部件：竖着的木桶，两圈铁箍，两条短腿，顶上一根引信，正面两只白眼睛。
+/// 铁箍和眼睛比桶身往外凸 0.02 格：贴在同一个平面上会 z-fighting。
+fn keg(swing: f32) -> [Part; 8] {
+    [
+        Part::swinging(
+            [-0.25, 0.0, -0.1],
+            [-0.05, 0.25, 0.1],
+            KEG_HIP,
+            swing,
+            KEG_LEG,
+        ),
+        Part::swinging(
+            [0.05, 0.0, -0.1],
+            [0.25, 0.25, 0.1],
+            KEG_HIP,
+            -swing,
+            KEG_LEG,
+        ),
+        Part::fixed([-0.4, 0.25, -0.4], [0.4, 1.05, 0.4], WOOD),
+        Part::fixed([-0.42, 0.38, -0.42], [0.42, 0.46, 0.42], IRON),
+        Part::fixed([-0.42, 0.84, -0.42], [0.42, 0.92, 0.42], IRON),
+        Part::fixed([-0.03, 1.05, -0.03], [0.03, 1.2, 0.03], FUSE),
+        Part::glowing([-0.2, 0.6, -0.42], [-0.1, 0.7, -0.4], KEG_EYE),
+        Part::glowing([0.1, 0.6, -0.42], [0.2, 0.7, -0.4], KEG_EYE),
+    ]
+}
+
 /// 剑的 3 个部件，剑自己的坐标：握柄上端（护手底面中心）是原点，剑刃朝 +Y。
 fn sword_parts() -> [Part; 3] {
     [
@@ -168,6 +223,11 @@ fn sword_parts() -> [Part; 3] {
         Part::fixed([-0.08, 0.0, -0.025], [0.08, 0.03, 0.025], GUARD),
         Part::fixed([-0.03, 0.03, -0.008], [0.03, 0.55, 0.008], BLADE),
     ]
+}
+
+/// 两种颜色各取一半。
+fn mix(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
 }
 
 /// 绕 `pivot` 这一点转：先把它移到原点、转、再移回去。
@@ -198,20 +258,38 @@ pub fn sword_vertices(to_world: Affine3A, progress: Option<f32>) -> Vec<EntityVe
 pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
     let parts = match pose.kind {
         MobKind::Mudling => mudling(pose.swing),
+        MobKind::Keg => keg(pose.swing),
     };
-    // 倒下、转身、搬到脚底：所有部件都一样（见模块注释）。
+    // 放大、倒下、转身、搬到脚底：所有部件都一样（见模块注释）。
     let body = Affine3A::from_translation(pose.feet)
         * Affine3A::from_rotation_y(-pose.yaw)
-        * about(FALL_PIVOT, Affine3A::from_rotation_z(pose.fall * FRAC_PI_2));
+        * about(FALL_PIVOT, Affine3A::from_rotation_z(pose.fall * FRAC_PI_2))
+        * Affine3A::from_scale(Vec3::splat(pose.scale));
     for part in parts {
         let limb = about(part.pivot, Affine3A::from_rotation_x(part.angle));
+        // 刚挨了一剑的红比闪白要紧：两个都有时显示红。
         let color = if pose.red {
-            std::array::from_fn(|i| (part.color[i] + HURT_RED[i]) / 2.0)
+            mix(part.color, HURT_RED)
+        } else if pose.white {
+            mix(part.color, FLASH_WHITE)
         } else {
             part.color
         };
         box_vertices(part.min, part.max, body * limb, color, part.shaded, out);
     }
+}
+
+/// 爆炸过了 `age` 秒时，`center` 处那个橙黄色立方体的 36 个顶点。
+pub(super) fn blast_vertices(center: Vec3, age: f32, out: &mut Vec<EntityVertex>) {
+    let half = (1.0 + BLAST_GROWTH * (age / BLAST_TIME).min(1.0)) / 2.0;
+    box_vertices(
+        center - Vec3::splat(half),
+        center + Vec3::splat(half),
+        Affine3A::IDENTITY,
+        BLAST_ORANGE,
+        false,
+        out,
+    );
 }
 
 /// 一个 `min`..`max` 的长方体经过 `transform` 以后的 36 个顶点：每个面两个三角形，
@@ -244,6 +322,7 @@ fn box_vertices(
 mod tests {
     use super::*;
     use crate::camera::heading;
+    use crate::collision::Aabb;
 
     /// 脚底在原点、面朝 −Z、四肢直着、没变红也没倒下的泥巴人。
     fn standing() -> Pose {
@@ -254,6 +333,16 @@ mod tests {
             swing: 0.0,
             red: false,
             fall: 0.0,
+            white: false,
+            scale: 1.0,
+        }
+    }
+
+    /// 站着的火药桶（脚底在原点、面朝 −Z）。
+    fn keg() -> Pose {
+        Pose {
+            kind: MobKind::Keg,
+            ..standing()
         }
     }
 
@@ -450,6 +539,81 @@ mod tests {
         // 面朝 −Z 时它自己的左边是 −X。
         let center = average(vertices.iter().map(position));
         assert!(center.x < -0.5, "{center}");
+    }
+
+    // ---- 火药桶 ----
+
+    #[test]
+    fn a_keg_is_a_barrel_on_short_legs_1_2_high_with_a_fuse_on_top() {
+        let vertices = vertices_of(keg());
+        assert_eq!(vertices.len(), 8 * BOX_VERTICES);
+        for v in &vertices {
+            let p = position(v);
+            assert!(p.y >= -1e-5 && p.y <= 1.2 + 1e-5, "{p}");
+            if p.y > 1.2 - 1e-5 {
+                assert!(p.x.abs() <= 0.03 + 1e-5 && p.z.abs() <= 0.03 + 1e-5, "{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_keg_has_two_white_eyes_on_its_front() {
+        let eyes: Vec<Vec3> = vertices_of(keg())
+            .iter()
+            .filter(|v| v.color == [1.0, 1.0, 1.0])
+            .map(position)
+            .collect();
+        assert_eq!(eyes.len(), 2 * BOX_VERTICES);
+        assert!(eyes.iter().all(|p| p.z <= -0.4 + 1e-5), "{eyes:?}");
+        assert_eq!(eyes.iter().filter(|p| p.x < 0.0).count(), BOX_VERTICES);
+    }
+
+    #[test]
+    fn a_flashing_keg_is_mixed_half_with_white_and_red_wins() {
+        let top = face_shade(Face::PosY);
+        let plain = vertices_of(keg());
+        let white = vertices_of(Pose {
+            white: true,
+            ..keg()
+        });
+        // 桶身的顶面：只有它是木色乘顶面的亮度。
+        let barrel_top: Vec<usize> = (0..plain.len())
+            .filter(|&i| plain[i].color == WOOD.map(|c| c * top))
+            .collect();
+        assert_eq!(barrel_top.len(), 6);
+        for i in barrel_top {
+            let expected = WOOD.map(|c| (c + 1.0) / 2.0 * top);
+            assert!(
+                (0..3).all(|k| (white[i].color[k] - expected[k]).abs() < 1e-6),
+                "{:?}",
+                white[i].color
+            );
+        }
+        assert_eq!(
+            vertices_of(Pose {
+                red: true,
+                white: true,
+                ..keg()
+            }),
+            vertices_of(Pose { red: true, ..keg() })
+        );
+    }
+
+    #[test]
+    fn a_swelling_keg_grows_from_its_feet() {
+        let bounds = |pose: Pose| Aabb::enclosing(vertices_of(pose).iter().map(position)).unwrap();
+        let width = |aabb: Aabb| aabb.max.x - aabb.min.x;
+        let normal = bounds(keg());
+        let swollen = bounds(Pose {
+            scale: 1.2,
+            ..keg()
+        });
+        assert!(swollen.min.y.abs() < 1e-5, "{swollen:?}");
+        assert!((swollen.max.y - 1.44).abs() < 1e-4, "{swollen:?}");
+        assert!(
+            (width(swollen) - width(normal) * 1.2).abs() < 1e-4,
+            "{swollen:?} vs {normal:?}"
+        );
     }
 
     // ---- 剑 ----

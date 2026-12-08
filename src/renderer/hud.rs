@@ -1,4 +1,4 @@
-//! 屏幕上的心（生命值）和闪屏（受伤闪红、死了以后一直是红的）。
+//! 屏幕上的心（生命值）和闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）。
 //!
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
@@ -118,7 +118,7 @@ fn pixel_color(heart: Heart, cell: u8, col: usize) -> Option<[f32; 4]> {
     }
 }
 
-/// 盖住整个屏幕的矩形（受伤闪红、死了以后的红色）。`color` 的 alpha 就是它有多不透明。
+/// 盖住整个屏幕的矩形（闪红、闪白）。`color` 的 alpha 就是它有多不透明。
 pub fn tint_vertices(color: [f32; 4]) -> [HudVertex; 6] {
     rect([-1.0, -1.0], [1.0, 1.0], color)
 }
@@ -138,8 +138,40 @@ fn rect(lo: [f32; 2], hi: [f32; 2], color: [f32; 4]) -> [HudVertex; 6] {
 
 // ───────────────────────── 下面是 GPU 部分 ─────────────────────────
 
-/// 闪屏的颜色（不含 alpha）：纯红。
-const TINT_RGB: [f32; 3] = [1.0, 0.0, 0.0];
+/// 一层盖住整个屏幕的颜色（闪屏）：自己的 6 个顶点，不透明度变了才重写；0 时不画。
+struct Tint {
+    /// 颜色（不含 alpha）。
+    rgb: [f32; 3],
+    buffer: wgpu::Buffer,
+    opacity: f32,
+}
+
+impl Tint {
+    fn new(device: &wgpu::Device, label: &str, rgb: [f32; 3]) -> Tint {
+        Tint {
+            rgb,
+            buffer: vertex_buffer(device, label, 6 * size_of::<HudVertex>()),
+            opacity: 0.0,
+        }
+    }
+
+    fn set(&mut self, queue: &wgpu::Queue, opacity: f32) {
+        if opacity != self.opacity {
+            self.opacity = opacity;
+            let [r, g, b] = self.rgb;
+            let vertices = tint_vertices([r, g, b, opacity]);
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+    }
+
+    /// 管线已经设好（见 `Hud::draw`）。
+    fn draw(&self, pass: &mut wgpu::RenderPass) {
+        if self.opacity > 0.0 {
+            pass.set_vertex_buffer(0, self.buffer.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+    }
+}
 
 /// 心和闪屏的管线、顶点缓冲，以及上一次写进缓冲的内容（没变就不重写）。
 pub struct Hud {
@@ -147,13 +179,12 @@ pub struct Hud {
     /// 一排心的顶点：不管心是满、半还是空，一排总是 `MAX_HEART_VERTICES` 个。
     /// 窗口大小定下来以前里面全是 0（所有顶点都在同一点上，什么也画不出来）。
     hearts_buffer: wgpu::Buffer,
-    /// 闪屏的 6 个顶点。
-    tint_buffer: wgpu::Buffer,
     /// 上一次画心用的心、窗口尺寸（宽、高、缩放比例）：变了才重写心的缓冲。
     hearts: [Heart; HEART_COUNT],
     size: (u32, u32, f32),
-    /// 闪屏现在的不透明度：变了才重写闪屏的缓冲；0 时不画。
-    tint: f32,
+    /// 受伤闪红（纯红）、爆炸闪白（纯白）。
+    red: Tint,
+    white: Tint,
 }
 
 impl Hud {
@@ -198,10 +229,10 @@ impl Hud {
         Hud {
             pipeline,
             hearts_buffer: vertex_buffer(device, "heart vertices", vertices(MAX_HEART_VERTICES)),
-            tint_buffer: vertex_buffer(device, "tint vertices", vertices(6)),
             hearts: [Heart::Full; HEART_COUNT],
             size: (0, 0, 0.0),
-            tint: 0.0,
+            red: Tint::new(device, "red tint vertices", [1.0, 0.0, 0.0]),
+            white: Tint::new(device, "white flash vertices", [1.0, 1.0, 1.0]),
         }
     }
 
@@ -221,12 +252,12 @@ impl Hud {
             self.hearts = hearts;
             self.write_hearts(queue);
         }
-        if tint != self.tint {
-            self.tint = tint;
-            let [r, g, b] = TINT_RGB;
-            let vertices = tint_vertices([r, g, b, tint]);
-            queue.write_buffer(&self.tint_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
+        self.red.set(queue, tint);
+    }
+
+    /// 爆炸闪白的不透明度变了，才重写它的缓冲。
+    pub fn set_flash(&mut self, queue: &wgpu::Queue, opacity: f32) {
+        self.white.set(queue, opacity);
     }
 
     /// 按现在的心和窗口尺寸重写心的缓冲。窗口尺寸还不知道（0）时先不写。
@@ -239,13 +270,11 @@ impl Hud {
         queue.write_buffer(&self.hearts_buffer, 0, bytemuck::cast_slice(&vertices));
     }
 
-    /// 在所有东西都画完以后调用：先画闪屏，再画心，心不会被染红。
+    /// 在所有东西都画完以后调用：先画闪红、再画闪白，最后画心，心不会被染色。
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
-        if self.tint > 0.0 {
-            pass.set_vertex_buffer(0, self.tint_buffer.slice(..));
-            pass.draw(0..6, 0..1);
-        }
+        self.red.draw(pass);
+        self.white.draw(pass);
         pass.set_vertex_buffer(0, self.hearts_buffer.slice(..));
         pass.draw(0..MAX_HEART_VERTICES as u32, 0..1);
     }
