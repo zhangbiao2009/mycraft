@@ -21,14 +21,16 @@ mod texture;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::{IVec2, IVec3};
+use glam::{IVec2, IVec3, Vec3};
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::camera::Camera;
-use crate::debug::DebugSettings;
+use crate::collision::Aabb;
+use crate::debug::{DebugSettings, DrawCounts};
+use crate::frustum::{Frustum, FrustumFreeze};
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::mesher::Vertex;
 
@@ -72,7 +74,12 @@ pub struct Renderer {
     /// 只需要重建那一个区块的网格；M6 卸载远处的区块时，直接扔掉它的缓冲就行。
     /// 代价是每个区块一次 draw call：每次 draw call，CPU 都要准备并提交一批命令。
     /// 289 个区块就是 289 次，对现在的显卡来说完全不是问题；到几千、几万次时才会成为瓶颈。
+    /// M6c 起只有视锥里的区块才画（见 frustum.rs）。
     meshes: HashMap<IVec2, Mesh>,
+    /// F3 冻结视锥时记住的视锥。
+    frozen_frustum: FrustumFreeze,
+    /// 上一次 `render` 实际画了多少，显示在标题栏。
+    drawn: DrawCounts,
     /// 准星和选中框，画在方块上面。
     overlay: overlay::Overlay,
 }
@@ -82,6 +89,15 @@ struct Mesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// 包住所有顶点的盒子，视锥剔除用。
+    bounds: Aabb,
+}
+
+impl Mesh {
+    /// 三角形数：每 3 个索引是一个三角形。
+    fn triangles(&self) -> u32 {
+        self.index_count / 3
+    }
 }
 
 impl Renderer {
@@ -210,6 +226,8 @@ impl Renderer {
             bind_group,
             camera_buffer,
             meshes: HashMap::new(),
+            frozen_frustum: FrustumFreeze::default(),
+            drawn: DrawCounts::default(),
             overlay,
         }
     }
@@ -223,11 +241,17 @@ impl Renderer {
     ///
     /// 网格是空的（整个区块没有一个看得见的面，比如全是空气）时，只删掉旧网格：
     /// 没有东西可画，也就不用建缓冲、不用多一次 draw call。
+    ///
+    /// 同时算出包住网格的盒子，视锥剔除用。顶点已经是世界坐标，所以盒子直接从顶点算，
+    /// y 方向就是网格实际的最低点到最高点，比整根 0–128 的柱子剔得更准。
+    /// 挖、放方块后重建网格也走这里，盒子跟着更新。
     pub fn set_chunk_mesh(&mut self, chunk_pos: IVec2, vertices: &[Vertex], indices: &[u32]) {
         if indices.is_empty() {
             self.remove_chunk_mesh(chunk_pos);
             return;
         }
+        let bounds = Aabb::enclosing(vertices.iter().map(|v| Vec3::from(v.position)))
+            .expect("a mesh with triangles has vertices");
         let vertex_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -246,6 +270,7 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
+            bounds,
         };
         self.meshes.insert(chunk_pos, mesh);
     }
@@ -267,9 +292,14 @@ impl Renderer {
         self.pipelines.supports_wireframe()
     }
 
-    /// 所有区块的网格加起来有多少个三角形（每 3 个索引是一个三角形）。
+    /// 所有区块的网格加起来有多少个三角形，不管画没画。
     pub fn triangle_count(&self) -> u32 {
-        self.meshes.values().map(|mesh| mesh.index_count / 3).sum()
+        self.meshes.values().map(Mesh::triangles).sum()
+    }
+
+    /// 上一次 `render` 实际画了几个区块、多少个三角形（视锥外的不算）。
+    pub fn drawn(&self) -> DrawCounts {
+        self.drawn
     }
 
     /// 窗口大小变了：只记下新尺寸，真正的 configure 推迟到下一帧开始时再做。
@@ -382,6 +412,11 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&view_proj.to_cols_array()),
         );
+        // 剔除用的视锥从同一个矩阵取：窗口改了宽高比，剔除也跟着变。
+        // F3 冻结时，用的是冻结那一刻的视锥，画面照常跟着相机。
+        let frustum = self
+            .frozen_frustum
+            .frustum(settings.freeze_frustum, Frustum::from_view_proj(view_proj));
 
         // GPU 命令不是立刻执行的：先用 encoder 把命令"录制"下来，最后一次性提交给 Queue。
         let mut encoder = self
@@ -417,17 +452,24 @@ impl Renderer {
                 ..Default::default()
             });
             // 管线和 bind group（相机、贴图）所有区块都一样，只设一次；
-            // 然后每个区块换上自己的顶点、索引缓冲，各画一次。
+            // 然后视锥里的每个区块换上自己的顶点、索引缓冲，各画一次。
             pass.set_pipeline(
                 self.pipelines
                     .get(settings.wireframe, settings.cull_back_faces),
             );
             pass.set_bind_group(0, &self.bind_group, &[]);
+            let mut drawn = DrawCounts::default();
             for mesh in self.meshes.values() {
+                if !frustum.intersects(&mesh.bounds) {
+                    continue;
+                }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                drawn.chunks += 1;
+                drawn.triangles += mesh.triangles();
             }
+            self.drawn = drawn;
             // 准星和选中框最后画：选中框要和已经画好的方块比深度，准星要盖在所有东西上面。
             // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
             self.overlay.draw(&mut pass);

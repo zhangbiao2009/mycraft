@@ -70,7 +70,7 @@ pub struct App {
     selected: Block,
     keys: MoveKeys,
     cursor_grabbed: bool,
-    /// 调试开关（F1 / F2 / F4）的当前状态。
+    /// 调试开关（F1 / F2 / F3 / F4）的当前状态。
     debug: DebugSettings,
     /// 帧率和帧时间统计，定期显示在标题栏。
     frame_stats: FrameStats,
@@ -238,6 +238,7 @@ impl ApplicationHandler for App {
                         log::warn!("Wireframe mode is not supported on this GPU backend")
                     }
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
+                    KeyCode::F3 => toggle(&mut self.debug.freeze_frustum, "Frozen frustum"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
                     KeyCode::KeyF => {
                         player::toggle_mode(&mut self.player, &self.world);
@@ -278,14 +279,15 @@ impl ApplicationHandler for App {
                 let frame_time = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
                 if let Some(report) = self.frame_stats.record(frame_time) {
+                    // 标题在这一帧画之前生成，所以"画了几个区块"是上一帧的数。
                     let stats = debug::stats_text(
                         &report,
                         self.camera.position(),
                         self.player.mode(),
                         self.selected,
                         self.world.meshed_count(),
-                        renderer.triangle_count(),
-                        self.debug.vsync,
+                        renderer.drawn(),
+                        &self.debug,
                     );
                     let title = format!("{WINDOW_TITLE} | {stats}");
                     self.heartbeat

@@ -8,26 +8,37 @@ use glam::Vec3;
 use crate::player::Mode;
 use crate::world::block::Block;
 
-/// 调试开关的当前状态。F1 / F2 / F4 分别切换其中一项。
+/// 调试开关的当前状态。F1 / F2 / F3 / F4 分别切换其中一项。
 #[derive(Clone, Copy, Debug)]
 pub struct DebugSettings {
     /// F1：只画三角形的边（线框），能看清网格里到底有哪些面。
     pub wireframe: bool,
     /// F2：背面剔除。关掉以后背对相机的面也会画，线框模式下能看出剔除省掉了多少面。
     pub cull_back_faces: bool,
+    /// F3：冻结视锥。冻结后，视锥剔除一直用冻结那一刻的视锥（见 frustum.rs），
+    /// 相机飞出去以后，能从外面看到哪些区块没有画。
+    pub freeze_frustum: bool,
     /// F4：垂直同步。关掉以后帧率不再被锁在屏幕刷新率上，才看得出真实性能。
     pub vsync: bool,
 }
 
 impl Default for DebugSettings {
-    /// 启动时：正常画面（不是线框），开背面剔除，开 VSync。
+    /// 启动时：正常画面（不是线框），开背面剔除，视锥跟着相机，开 VSync。
     fn default() -> DebugSettings {
         DebugSettings {
             wireframe: false,
             cull_back_faces: true,
+            freeze_frustum: false,
             vsync: true,
         }
     }
+}
+
+/// 一帧实际画了多少：视锥里的区块数，和它们的三角形数。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawCounts {
+    pub chunks: usize,
+    pub triangles: u32,
 }
 
 /// 标题栏多久更新一次统计，单位：秒。每帧都改标题的话数字跳得太快看不清，改标题本身也有开销。
@@ -78,28 +89,36 @@ impl FrameStats {
 }
 
 /// 标题栏里的统计文字，例如
-/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 289 chunks | 8704 triangles | VSync on`。
+/// `64 FPS | 15.6 ms | xyz 0.5 66.6 -3.2 | walk | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live`。
 ///
 /// `position` 是玩家（相机）的位置，`mode` 是行走还是飞行，`selected` 是数字键选中、右键要放的方块，
-/// `chunks` 是已经加载了（网格建好了）的区块数。
+/// `loaded` 是已经加载了（网格建好了）的区块数，`drawn` 是一帧实际画了多少（三角形数只算画了的），
+/// `settings` 里取 VSync 和视锥是否冻结。
 pub fn stats_text(
     report: &FrameReport,
     position: Vec3,
     mode: Mode,
     selected: Block,
-    chunks: usize,
-    triangles: u32,
-    vsync: bool,
+    loaded: usize,
+    drawn: DrawCounts,
+    settings: &DebugSettings,
 ) -> String {
-    let vsync = if vsync { "on" } else { "off" };
+    let vsync = if settings.vsync { "on" } else { "off" };
+    let frustum = if settings.freeze_frustum {
+        "frozen"
+    } else {
+        "live"
+    };
     format!(
-        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {chunks} chunks | {triangles} triangles | VSync {vsync}",
+        "{:.0} FPS | {:.1} ms | xyz {:.1} {:.1} {:.1} | {} | {selected:?} | {loaded} chunks, {} drawn | {} triangles | VSync {vsync} | Frustum {frustum}",
         report.fps,
         report.frame_ms,
         position.x,
         position.y,
         position.z,
-        mode.name()
+        mode.name(),
+        drawn.chunks,
+        drawn.triangles
     )
 }
 
@@ -108,11 +127,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_settings_start_with_culling_and_vsync_on() {
+    fn debug_settings_start_with_culling_and_vsync_on_and_the_frustum_live() {
         let settings = DebugSettings::default();
         assert!(!settings.wireframe);
         assert!(settings.cull_back_faces);
         assert!(settings.vsync);
+        assert!(!settings.freeze_frustum);
     }
 
     /// 1/64 秒在二进制里能精确表示，32 帧正好 0.5 秒，不会有浮点误差。
@@ -168,10 +188,14 @@ mod tests {
     }
 
     #[test]
-    fn stats_text_shows_fps_frame_time_position_mode_block_chunks_triangles_and_vsync() {
+    fn stats_text_shows_loaded_and_drawn_chunks_drawn_triangles_vsync_and_the_frustum() {
         let report = FrameReport {
             fps: 64.0,
             frame_ms: 15.625,
+        };
+        let drawn = DrawCounts {
+            chunks: 97,
+            triangles: 31200,
         };
         assert_eq!(
             stats_text(
@@ -180,14 +204,27 @@ mod tests {
                 Mode::Walk,
                 Block::Planks,
                 289,
-                8704,
-                true
+                drawn,
+                &DebugSettings::default()
             ),
-            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 289 chunks | 8704 triangles | VSync on"
+            "64 FPS | 15.6 ms | xyz 0.5 66.6 -3.3 | walk | Planks | 289 chunks, 97 drawn | 31200 triangles | VSync on | Frustum live"
         );
+        let settings = DebugSettings {
+            vsync: false,
+            freeze_frustum: true,
+            ..DebugSettings::default()
+        };
         assert_eq!(
-            stats_text(&report, Vec3::ZERO, Mode::Fly, Block::Grass, 0, 0, false),
-            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 chunks | 0 triangles | VSync off"
+            stats_text(
+                &report,
+                Vec3::ZERO,
+                Mode::Fly,
+                Block::Grass,
+                0,
+                DrawCounts::default(),
+                &settings
+            ),
+            "64 FPS | 15.6 ms | xyz 0.0 0.0 0.0 | fly | Grass | 0 chunks, 0 drawn | 0 triangles | VSync off | Frustum frozen"
         );
     }
 }

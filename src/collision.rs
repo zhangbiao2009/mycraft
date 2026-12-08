@@ -57,6 +57,7 @@ const MAX_SUBSTEP: f32 = 0.5;
 const TOUCH_TOLERANCE: f32 = 1e-4;
 
 /// 和坐标轴对齐的长方体，用最小的角和最大的角表示。
+/// 碰撞（玩家的身体）和视锥剔除（区块网格的范围，见 frustum.rs）都用它。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
     pub min: Vec3,
@@ -64,6 +65,23 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    /// 包住所有点的最小的盒子；没有点时返回 `None`。
+    /// 视锥剔除用它从网格的顶点算出区块的盒子：y 方向正好是网格实际的最低点到最高点。
+    pub fn enclosing(points: impl IntoIterator<Item = Vec3>) -> Option<Aabb> {
+        let mut points = points.into_iter();
+        let first = points.next()?;
+        Some(points.fold(
+            Aabb {
+                min: first,
+                max: first,
+            },
+            |aabb, point| Aabb {
+                min: aabb.min.min(point),
+                max: aabb.max.max(point),
+            },
+        ))
+    }
+
     /// 和 `block` 这一格方块（`[x, x+1] × [y, y+1] × [z, z+1]`）有没有重叠。
     ///
     /// 只是贴着不算重叠（见 `TOUCH_TOLERANCE`）：三个轴上，这一格都在 AABB 真的重叠到的格子里。
@@ -187,6 +205,27 @@ mod tests {
             min,
             max: min + Vec3::new(0.6, 1.8, 0.6),
         }
+    }
+
+    #[test]
+    fn the_box_around_points_spans_their_lowest_and_highest_coordinates() {
+        let points = [
+            Vec3::new(1.0, 5.0, 2.0),
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(2.0, 7.0, 9.0),
+        ];
+        assert_eq!(
+            Aabb::enclosing(points),
+            Some(Aabb {
+                min: Vec3::new(1.0, -1.0, 0.0),
+                max: Vec3::new(3.0, 7.0, 9.0),
+            })
+        );
+    }
+
+    #[test]
+    fn no_points_have_no_box() {
+        assert_eq!(Aabb::enclosing([]), None);
     }
 
     #[test]

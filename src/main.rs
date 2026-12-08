@@ -6,6 +6,7 @@ mod app;
 mod camera;
 mod collision;
 mod debug;
+mod frustum;
 mod hash;
 mod input;
 mod logging;
