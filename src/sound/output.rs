@@ -49,9 +49,14 @@ pub fn open() -> Result<Output, String> {
     let config: StreamConfig = supported.into();
 
     let start = Instant::now();
+    // 每个声音的每个版本（脚步有 4 个，见 `synth::takes`）。
     let bank = Sound::ALL
         .iter()
-        .map(|&sound| synth::render(sound, config.sample_rate))
+        .map(|&sound| {
+            (0..synth::takes(sound))
+                .map(|take| synth::render(sound, take, config.sample_rate))
+                .collect()
+        })
         .collect();
     log::info!(
         "Sound: synthesized {} sounds in {} ms",

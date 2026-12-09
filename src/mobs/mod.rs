@@ -62,7 +62,11 @@
 //!
 //! - 后退时朝着背离玩家的方向走，脸还朝着玩家（追的时候都面朝玩家），像倒着走；
 //! - 8 和 14 中间留 6 格站住不动：要是只有一个距离（比如 11），玩家一动它就一步进一步退，来回抖；
-//! - 吐的范围（16）比 14 大一点：走近的时候到了 16 格就开始吐，不用等走到 14 格。
+//! - 吐的范围（16）比 14 大一点：走近的时候到了 16 格就开始吐，不用等走到 14 格；
+//! - 看得见才吐（M10b）：从它两只眼睛中间往玩家身体的中心、往玩家的眼睛各连一条线，两条线都被
+//!   实心方块（没加载的区块也算）挡着就不吐，躲到墙后面就安全了。孢子球走弧线，不看的话它会从墙
+//!   上面飞过去打中人。眼睛对眼睛那一条线是两边共用的：你看得见它的眼睛，它就看得见你；
+//!   只看身体中心的话，隔着一格高的小土坎你整个上半身露在外面它也不吐，像傻了一样。
 //!
 //! ## 按权重随机
 //!
@@ -114,7 +118,8 @@ use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
 use crate::combat::{Blast, Sword, arrow_damage, blast, ray_aabb};
-use crate::player::Player;
+use crate::player::{EYE_HEIGHT, Player};
+use crate::projectile::sweep;
 use crate::rng::Rng;
 use crate::world::World;
 use crate::world::block::Block;
@@ -149,6 +154,10 @@ const SPIT_INTERVAL: f32 = 3.0;
 /// 紫蘑菇的嘴在脚底往上多高、往前多远（格）：孢子球从这里吐出去。
 const MOUTH_HEIGHT: f32 = 0.55;
 const MOUTH_FORWARD: f32 = 0.35;
+/// 紫蘑菇两只眼睛中间在脚底往上多高、往前多远（格）：它从这里看玩家。和模型里眼睛的位置一样
+/// （model/mod.rs 的 `mushroom`：眼睛在 0.72–0.82 高、菌柄正面再往前 0.01–0.02）。
+const EYES_HEIGHT: f32 = 0.77;
+const EYES_FORWARD: f32 = 0.31;
 /// 孢子球打中玩家：扣 3 点血，沿飞行方向的水平分量推开 4、往上 3。
 const SPORE_DAMAGE: u32 = 3;
 const SPORE_PUSH: f32 = 4.0;
@@ -253,14 +262,15 @@ fn pick_kind(r: f32) -> MobKind {
 }
 
 /// 一个怪物走一步时做了什么（大多数时候什么也没做，是 `None`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     /// 泥巴人贴身打了玩家一下。
     Hit,
     /// 火药桶的引信烧完，炸了。
     Explode,
-    /// 紫蘑菇吐了一个孢子球（从 `Mob::mouth` 对准玩家）。
-    Spit,
+    /// 紫蘑菇吐了一个孢子球：从 `from`（它的嘴）对准 `at`（它看得见的那一点：玩家身体的中心，
+    /// 或者玩家的眼睛，见 `Mob::sees`）。瞄的永远是刚看见的那一点。
+    Spit { from: Vec3, at: Vec3 },
 }
 
 /// 这一步怪物们做了什么、在哪儿（`Mobs::update` 返回）。调用方拿它去炸方块、放声音（M10）。
@@ -362,6 +372,22 @@ impl Mob {
         self.feet() + Vec3::Y * MOUTH_HEIGHT + heading(self.yaw) * MOUTH_FORWARD
     }
 
+    /// 紫蘑菇两只眼睛中间（见 `EYES_HEIGHT`）。
+    fn eyes(&self) -> Vec3 {
+        self.feet() + Vec3::Y * EYES_HEIGHT + heading(self.yaw) * EYES_FORWARD
+    }
+
+    /// 紫蘑菇看得见玩家（碰撞盒 `player`）身上的哪一点：先看身体的中心，看不见再看眼睛。
+    /// 从它两只眼睛中间连一条线过去，线段上没有实心方块（`is_solid`）就算看得见；都看不见是 `None`。
+    /// 和孢子球飞的时候查方块用同一个 `sweep`（体素 DDA：线段经过的每一格按顺序查，一格也不漏；
+    /// 起点所在的那一格不查）。
+    fn sees(&self, player: &Aabb, is_solid: impl Fn(IVec3) -> bool) -> Option<Vec3> {
+        let eye = player.center().with_y(player.min.y + EYE_HEIGHT);
+        [player.center(), eye]
+            .into_iter()
+            .find(|&at| sweep(self.eyes(), at, &is_solid).is_none())
+    }
+
     /// 火药桶已经炸了：不再动，这一步结束时移除。
     fn exploded(&self) -> bool {
         self.fuse.is_some_and(|time| time >= FUSE_TIME)
@@ -440,7 +466,7 @@ impl Mob {
 
     /// 走一个物理步。`target` 是可以追、可以打的玩家的碰撞盒：玩家死了或者在飞时是 `None`。
     /// 返回这一步做了什么：泥巴人打玩家（贴身并且冷却好了）、火药桶爆炸、
-    /// 紫蘑菇吐孢子球（16 格以内并且冷却好了），或者 `None`。
+    /// 紫蘑菇吐孢子球（16 格以内、冷却好了、看得见玩家），或者 `None`。
     fn step(
         &mut self,
         target: Option<&Aabb>,
@@ -482,7 +508,7 @@ impl Mob {
             self.yaw = facing.x.atan2(-facing.z);
         }
 
-        let blocked = self.body.walk(velocity, self.bumped, dt, is_solid);
+        let blocked = self.body.walk(velocity, self.bumped, dt, &is_solid);
         self.bumped = (blocked.x || blocked.z) && velocity != Vec3::ZERO;
 
         if self.exploded() {
@@ -491,6 +517,8 @@ impl Mob {
 
         // 只有泥巴人贴身打人；紫蘑菇离玩家 16 格以内时吐孢子球（16 比开始追的 20 近，
         // 上面的 `decide` 已经让它追起来了）。两个都按冷却来。
+        // 紫蘑菇还要看得见玩家（`sees`；M10b，以前隔着墙也吐，孢子球走的是弧线，会从墙上面
+        // 飞过去打中人）。看不见时冷却照样走，一看得见马上吐。
         self.cooldown = (self.cooldown - dt).max(0.0);
         if self.cooldown > 0.0 {
             return None;
@@ -500,9 +528,16 @@ impl Mob {
                 self.cooldown = ATTACK_COOLDOWN;
                 Some(Act::Hit)
             }
-            (MobKind::Mushroom, _, Some(to_player)) if to_player.length() <= SPIT_RANGE => {
+            // 从嘴吐，瞄它看得见的那一点：孢子球的弧线在这条直线上面，直线下面的土坎挡不住它。
+            (MobKind::Mushroom, Some(player), Some(to_player))
+                if to_player.length() <= SPIT_RANGE =>
+            {
+                let at = self.sees(player, &is_solid)?;
                 self.cooldown = SPIT_INTERVAL;
-                Some(Act::Spit)
+                Some(Act::Spit {
+                    from: self.mouth(),
+                    at,
+                })
             }
             _ => None,
         }
@@ -782,11 +817,10 @@ impl Mobs {
                     player.hurt(HIT_DAMAGE, away * HIT_PUSH, HIT_UP);
                 }
                 Some(Act::Explode) => centers.push(mob.center()),
-                Some(Act::Spit) => {
+                Some(Act::Spit { from, at }) => {
                     log::debug!("A mushroom spat a spore ball");
-                    self.spores
-                        .push(Spore::launch(mob.mouth(), player.aabb().center()));
-                    events.push(Event::Spat(mob.mouth()));
+                    self.spores.push(Spore::launch(from, at));
+                    events.push(Event::Spat(from));
                 }
                 None => {}
             }
@@ -1122,6 +1156,66 @@ mod tests {
             .collect()
     }
 
+    /// 地面，再加上 x = 5 那一排 4 格高（y 64..=67）的墙，沿 Z 一直延伸。
+    fn ground_and_wall(p: IVec3) -> bool {
+        ground(p) || (p.x == 5 && (64..=67).contains(&p.y))
+    }
+
+    /// 地面，x = 5 往后的区块还没加载：碰撞的规则里没加载的区块是实心的，
+    /// 从地底一直到天上（`is_solid_for_collision`），也看不过去。
+    fn ground_then_unloaded(p: IVec3) -> bool {
+        ground(p) || p.x >= 5
+    }
+
+    #[test]
+    fn a_mushroom_sees_a_head_over_a_low_bump() {
+        // 平地上正中间一格高的一块方块：挡住了身体的中心，挡不住眼睛对眼睛（M10b 复查：
+        // 以前只看身体中心，你整个上半身露在外面它也不吐）。瞄你的眼睛。
+        let bump = |p: IVec3| ground(p) || (p.x == 5 && p.y == 64 && p.z == 0);
+        let mut rng = Rng::new(1);
+        let mut mob = mushroom_at(0.5, 0.5);
+        let player = player_at(11.5, 0.5);
+        let act = mob.step(Some(&player), &mut rng, DT, bump);
+        let eye = player.center().with_y(64.0 + EYE_HEIGHT);
+        assert!(
+            sweep(mob.mouth(), player.center(), bump).is_some(),
+            "the bump must hide the body centre from the mouth"
+        );
+        let aim = Act::Spit {
+            from: mob.mouth(),
+            at: eye,
+        };
+        assert_eq!(act, Some(aim));
+    }
+
+    fn is_spit(act: &Option<Act>) -> bool {
+        matches!(act, Some(Act::Spit { .. }))
+    }
+
+    #[test]
+    fn a_mushroom_does_not_spit_at_what_it_cannot_see() {
+        let blockers = [
+            ("wall", ground_and_wall as fn(IVec3) -> bool),
+            ("unloaded", ground_then_unloaded),
+        ];
+        for (name, blocked) in blockers {
+            let mut rng = Rng::new(1);
+            let mut mob = mushroom_at(0.5, 0.5);
+            let player = player_at(11.5, 0.5);
+            for _ in 0..60 {
+                let act = mob.step(Some(&player), &mut rng, DT, blocked);
+                assert_eq!(act, None, "{name}");
+            }
+            // 挡着的没了：冷却早就好了（没吐也没白等），马上吐，从嘴对准玩家身体的中心。
+            let act = mob.step(Some(&player), &mut rng, DT, ground);
+            let aim = Act::Spit {
+                from: mob.mouth(),
+                at: player.center(),
+            };
+            assert_eq!(act, Some(aim), "{name}");
+        }
+    }
+
     #[test]
     fn a_mushroom_has_a_0_8_by_1_4_body_and_dies_to_3_sword_hits() {
         let mut mob = mushroom_at(0.5, 0.5);
@@ -1168,10 +1262,10 @@ mod tests {
     fn a_mushroom_spits_at_once_and_then_every_3_seconds() {
         let mut mob = mushroom_at(0.5, 0.5);
         let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 186);
-        assert_eq!(acts[0], Some(Act::Spit));
+        assert!(is_spit(&acts[0]));
         assert!(acts[1..=174].iter().all(Option::is_none));
         // 3 秒是 180 步；冷却按 f32 一步一步减，可能早一步或者晚一步到 0。
-        let again = acts[175..].iter().filter(|&&act| act == Some(Act::Spit));
+        let again = acts[175..].iter().filter(|act| is_spit(act));
         assert_eq!(again.count(), 1);
     }
 

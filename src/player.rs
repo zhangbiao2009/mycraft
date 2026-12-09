@@ -35,8 +35,8 @@ use crate::world::World;
 use crate::world::block::Block;
 use crate::world::chunk::CHUNK_HEIGHT;
 
-/// 眼睛离脚底多高。相机的位置就是眼睛的位置。
-const EYE_HEIGHT: f32 = 1.62;
+/// 眼睛离脚底多高。相机的位置就是眼睛的位置。紫蘑菇也看你的眼睛（见 mobs）。
+pub(crate) const EYE_HEIGHT: f32 = 1.62;
 /// 身体的宽度（x 和 z 方向一样）。比一格窄，才能钻进一格宽的通道。
 const PLAYER_WIDTH: f32 = 0.6;
 /// 身体的高度。比两格矮，才能钻进两格高的洞。

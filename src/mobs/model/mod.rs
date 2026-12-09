@@ -141,10 +141,13 @@ const HANDLE_LENGTH: f32 = 0.14;
 /// 弓的颜色（线性值）：弓身棕色 sRGB (140, 90, 45)，弓弦浅灰 (220, 220, 220)。
 const BOW_WOOD: [f32; 3] = [0.262, 0.102, 0.026];
 const STRING: [f32; 3] = [0.716, 0.716, 0.716];
-/// 握把中心在相机坐标里的位置：右下角，眼睛前方 0.9 格。
-const BOW_GRIP: Vec3 = Vec3::new(0.38, -0.25, -0.9);
-/// 弓往屏幕中间斜多少（弧度，绕 Z 轴；正的让上弓梢往左）。
-const BOW_LEAN: f32 = 0.3;
+/// 握把中心在相机坐标里的位置：右下角，眼睛前方 0.9 格。比剑的握柄高一点：
+/// 下弓臂有 0.3 格长，握得太低，下弓梢就贴着屏幕下边了。
+const BOW_GRIP: Vec3 = Vec3::new(0.38, -0.2, -0.9);
+/// 弓斜多少（弧度，绕 Z 轴；正的让上弓梢往左）。负的：上弓梢往外（往右）斜，下弓臂往左下伸，
+/// 离开袖子（袖子从拳头往右下伸出屏幕）。M9f 时是 +0.3，往中间斜，下弓臂正好藏在袖子后面，
+/// 第一人称只看得到上半截弓（M10b 改的）。
+const BOW_LEAN: f32 = -0.25;
 /// 弓绕竖直方向转多少（弧度，绕 Y 轴；正的让箭头朝屏幕中间）。不转的话正好从弓的背后看过去，
 /// 弓弦和弓身叠成一条线；转一点才看得出弓臂的弧度和弦。
 const BOW_TURN: f32 = 0.2;
@@ -466,11 +469,13 @@ fn sword_vertices(to_world: Affine3A, progress: Option<f32>, out: &mut Vec<Entit
 /// `draw` 是拉弓的程度（0..=1），没在拉时是 `None`。拉弓时弦的中间往后拉 0.25 × d，
 /// 一支箭搭在弦上（箭尾在弦的中间），跟着往后退。
 fn bow_vertices(to_world: Affine3A, draw: Option<f32>, out: &mut Vec<EntityVertex>) {
-    // 从右往左：先转一点露出弓弦，再往中间斜，再搬到右下角、换到世界坐标。
-    let hand = bow_hand(to_world)
-        * Affine3A::from_rotation_z(BOW_LEAN)
-        * Affine3A::from_rotation_y(BOW_TURN);
-    bow_with_arrow(hand, draw, out);
+    bow_with_arrow(bow_pose(to_world), draw, out);
+}
+
+/// 第一人称的弓自己的坐标 → 世界坐标。
+fn bow_pose(to_world: Affine3A) -> Affine3A {
+    // 从右往左：先转一点露出弓弦，再斜过来，再搬到右下角、换到世界坐标。
+    bow_hand(to_world) * Affine3A::from_rotation_z(BOW_LEAN) * Affine3A::from_rotation_y(BOW_TURN)
 }
 
 /// 挥一下剑的弧线：挥砍进度 `progress`（0..1）从 0 变到 1 再回到 0，按 sin(π·进度) 变，

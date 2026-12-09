@@ -22,6 +22,7 @@ use glam::Vec3;
 
 use super::Sound;
 use crate::camera::heading;
+use crate::rng::Rng;
 
 /// 离眼睛这么近（格）以内的声音都是满音量。
 pub const FULL_VOLUME_DISTANCE: f32 = 2.0;
@@ -80,8 +81,9 @@ pub enum Command {
 
 /// 一个正在放的声音。
 struct Voice {
-    /// 放的是哪个声音（`Sound::index`）。
+    /// 放的是哪个声音（`Sound::index`）的第几个版本（见 `synth::takes`）。
     sound: usize,
+    take: usize,
     /// 下一帧放第几个采样。
     position: usize,
     gains: Gains,
@@ -89,19 +91,41 @@ struct Voice {
 
 /// 正在放的声音，以及合成好的所有声音（音频线程用）。
 pub struct Mixer {
-    /// 合成好的声音，按 `Sound::index` 放（见 `synth::render`）。
-    bank: Vec<Vec<f32>>,
+    /// 合成好的声音：`bank[声音][版本]` 是采样（见 `synth::render`）。
+    bank: Vec<Vec<Vec<f32>>>,
     /// 正在放的声音，最早的在前面。容量一开始就是 `MAX_VOICES`，之后不再分配。
     voices: Vec<Voice>,
+    /// 挑版本用的随机数（xorshift，只是算几个数，不分配内存）。
+    rng: Rng,
+    /// 每个声音上一次放的是第几个版本：下一次不挑它。
+    last_take: [usize; Sound::ALL.len()],
 }
 
 impl Mixer {
-    /// `bank[s.index()]` 是声音 `s` 的采样。
-    pub fn new(bank: Vec<Vec<f32>>) -> Mixer {
+    /// `bank[s.index()][k]` 是声音 `s` 第 `k` 个版本的采样，每个声音至少一个版本。
+    pub fn new(bank: Vec<Vec<Vec<f32>>>) -> Mixer {
         Mixer {
             bank,
             voices: Vec::with_capacity(MAX_VOICES),
+            rng: Rng::new(0x7A4E),
+            last_take: [0; Sound::ALL.len()],
         }
+    }
+
+    /// 这一次放声音 `sound` 的第几个版本：只有一个版本就是它；有好几个时，
+    /// 从上一次以外的版本里随便挑一个，不会连着两次一样（脚步一模一样地重复，就成了"哒哒哒"）。
+    fn pick_take(&mut self, sound: usize) -> usize {
+        let takes = self.bank[sound].len();
+        if takes < 2 {
+            return 0;
+        }
+        // 先在 0..takes−1 里挑，挑到的不小于上一次的就往后挪一个：正好跳过上一次那个。
+        let mut take = (self.rng.next_u64() % (takes as u64 - 1)) as usize;
+        if take >= self.last_take[sound] {
+            take += 1;
+        }
+        self.last_take[sound] = take;
+        take
     }
 
     /// 照主线程说的做。放满了 `MAX_VOICES` 个时，顶掉最早的那个：
@@ -112,8 +136,10 @@ impl Mixer {
                 if self.voices.len() == MAX_VOICES {
                     self.voices.remove(0);
                 }
+                let take = self.pick_take(sound.index());
                 self.voices.push(Voice {
                     sound: sound.index(),
+                    take,
                     position: 0,
                     gains,
                 });
@@ -129,7 +155,7 @@ impl Mixer {
         let bank = &self.bank;
         // 一遍走完：取这个声音的下一个采样加进去，往后挪一格，放完了就去掉。
         self.voices.retain_mut(|voice| {
-            let samples = &bank[voice.sound];
+            let samples = &bank[voice.sound][voice.take];
             if let Some(&sample) = samples.get(voice.position) {
                 left += sample * voice.gains.left;
                 right += sample * voice.gains.right;
@@ -169,10 +195,10 @@ mod tests {
         (a - b).abs() < 1e-4
     }
 
-    /// 每个声音都是 `len` 个 0，只有 `sound` 是 `len` 个 `value`。
-    fn bank_with(sound: Sound, value: f32, len: usize) -> Vec<Vec<f32>> {
-        let mut bank = vec![vec![0.0; len]; Sound::ALL.len()];
-        bank[sound.index()] = vec![value; len];
+    /// 每个声音只有一个版本，都是 `len` 个 0，只有 `sound` 是 `len` 个 `value`。
+    fn bank_with(sound: Sound, value: f32, len: usize) -> Vec<Vec<Vec<f32>>> {
+        let mut bank = vec![vec![vec![0.0; len]]; Sound::ALL.len()];
+        bank[sound.index()] = vec![vec![value; len]];
         bank
     }
 
@@ -271,6 +297,28 @@ mod tests {
             mixer.next_frame();
         }
         assert_eq!(mixer.voices.capacity(), capacity);
+    }
+
+    #[test]
+    fn steps_never_repeat_a_take_back_to_back() {
+        // 脚步 4 个版本，每个只有一个采样，值是 0.1、0.2、0.3、0.4；"啪"只有一个版本。
+        let mut bank = bank_with(Sound::Hit, 0.5, 1);
+        bank[Sound::Step.index()] = (1..=4).map(|k| vec![0.1 * k as f32]).collect();
+        let mut mixer = Mixer::new(bank);
+        let mut played = Vec::new();
+        for _ in 0..200 {
+            mixer.apply(Command::Play(Sound::Step, CENTER));
+            played.push(mixer.next_frame().0 / CENTER.left);
+        }
+        assert!(played.windows(2).all(|w| (w[0] - w[1]).abs() > 0.05));
+        for k in 1..=4 {
+            let value = 0.1 * k as f32;
+            assert!(played.iter().any(|&v| close(v, value)), "{value}");
+        }
+        for _ in 0..3 {
+            mixer.apply(Command::Play(Sound::Hit, CENTER));
+            assert!(close(mixer.next_frame().0, 0.5 * CENTER.left));
+        }
     }
 
     #[test]

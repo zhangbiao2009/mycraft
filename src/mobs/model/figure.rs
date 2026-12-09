@@ -113,10 +113,14 @@ pub fn hand_vertices(to_world: Affine3A, held: Held) -> Vec<EntityVertex> {
             bow_hand(to_world)
         }
     };
-    // 手臂自己的坐标里袖子沿 +Z 伸出去，转到 FOREARM 的方向上。
-    let along = Quat::from_rotation_arc(Vec3::Z, FOREARM.normalize());
-    parts_vertices(forearm_parts(), fist * Affine3A::from_quat(along), &mut out);
+    parts_vertices(forearm_parts(), forearm(fist), &mut out);
     out
+}
+
+/// 第一人称手臂自己的坐标 → `fist` 的坐标：拳头的中心是原点，袖子沿 +Z 伸出去，
+/// 转到 FOREARM 的方向上。
+fn forearm(fist: Affine3A) -> Affine3A {
+    fist * Affine3A::from_quat(Quat::from_rotation_arc(Vec3::Z, FOREARM.normalize()))
 }
 
 /// 第三人称里一个人的姿势：脚底在哪（已经插值）、面朝哪（yaw）、头抬多高（pitch）、
@@ -461,6 +465,45 @@ mod tests {
     fn the_fist_holds_the_bow_grip() {
         let (fist, _) = fist_and_sleeve(Held::Bow(None));
         assert!(fist.distance(BOW_GRIP) < 0.01, "{fist}");
+    }
+
+    #[test]
+    fn the_lower_bow_limb_shows_below_the_fist() {
+        use super::super::{bow_hand, bow_pose, upper_tip};
+        use crate::combat::ray_aabb;
+        // 下弓臂（弓的第 3 个部件）画出来的中间，和下弓梢（和上弓梢上下对称），相机坐标。
+        let middle = centre(&bow(None)[2 * BOX_VERTICES..3 * BOX_VERTICES]);
+        let tip =
+            bow_pose(Affine3A::IDENTITY).transform_point3(upper_tip() * Vec3::new(1.0, -1.0, 1.0));
+        // 垂直视角 70°，最窄的 4:3 窗口，离屏幕边至少留 10%。
+        let half_height = 35f32.to_radians().tan() * 0.9;
+        let half_width = half_height * 4.0 / 3.0;
+        // 拳头和袖子：画的就是这两个盒子（手臂自己的坐标），从眼睛看过去会不会挡住。
+        let to_arm = forearm(bow_hand(Affine3A::IDENTITY)).inverse();
+        let boxes = forearm_parts().map(|part| Aabb {
+            min: part.min,
+            max: part.max,
+        });
+        for (what, p) in [("middle", middle), ("tip", tip)] {
+            let (x, y) = (p.x / -p.z, p.y / -p.z);
+            assert!(
+                x.abs() < half_width && y.abs() < half_height,
+                "{what}: off screen ({x}, {y})"
+            );
+            let (eye, point) = (
+                to_arm.transform_point3(Vec3::ZERO),
+                to_arm.transform_point3(p),
+            );
+            let distance = eye.distance(point);
+            let dir = (point - eye) / distance;
+            for (name, part) in ["fist", "sleeve"].into_iter().zip(&boxes) {
+                let hit = ray_aabb(eye, dir, part);
+                assert!(
+                    hit.is_none_or(|t| t >= distance),
+                    "{what}: behind the {name} ({hit:?} < {distance})"
+                );
+            }
+        }
     }
 
     #[test]
