@@ -483,6 +483,8 @@ impl ApplicationHandler for App {
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());
                 renderer.set_selection(hit.map(|hit| hit.block));
+                // 第三人称不画准星（准星总在人的后脑勺上），选中框照样画。
+                renderer.set_crosshair(self.view.shows_crosshair());
 
                 // 画完一帧马上请求下一帧，这就是"连续渲染"。开着 VSync 时帧率被限制在屏幕刷新率。
                 // 窗口看不见时 render 返回 false，这时先停下，等 `Resized` 或 `Occluded(false)`

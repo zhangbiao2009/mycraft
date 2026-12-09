@@ -26,7 +26,8 @@
 //!
 //! 相机的 `position` 还是**眼睛**，只是画画面时从 `position − 视线 × back` 看过去。
 //! 这样挖方块、放方块、砍怪、射箭这些"从眼睛沿视线"的事一行都不用改；
-//! 相机又正好在这条视线上，所以屏幕中间的准星还是对着同一个地方。
+//! 相机又正好在这条视线上，所以屏幕中间还是对着同一个地方。
+//! 不过这样屏幕中间的准星总是落在自己的后脑勺上，所以 M9j 起第三人称不画准星（见 `View::shows_crosshair`）。
 //!
 //! 身后有墙时，相机不能退到墙后面去，分两步：
 //! 1. 从眼睛往身后打一条射线（和准星选方块是同一个 DDA），碰到实心方块就先停在它的表面上；
@@ -84,6 +85,15 @@ impl View {
             View::First => View::Third,
             View::Third => View::First,
         }
+    }
+
+    /// 画不画屏幕中间的准星：第一人称画，第三人称不画（M9j）。
+    ///
+    /// 第三人称的相机就在视线上、眼睛正后方（见模块注释），准星总是落在人的后脑勺上：
+    /// 挡着人，也看不出对着哪里。所以和常见的做法一样，第三人称不画准星，
+    /// 要看挖的是哪一块就看选中框；真要瞄准，切回第一人称。
+    pub fn shows_crosshair(self) -> bool {
+        self == View::First
     }
 
     /// 日志里用的名字。
@@ -215,6 +225,12 @@ impl Camera {
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    #[test]
+    fn only_first_person_shows_the_crosshair() {
+        assert!(View::First.shows_crosshair());
+        assert!(!View::Third.shows_crosshair());
+    }
 
     #[test]
     fn view_toggles_between_first_and_third_person() {

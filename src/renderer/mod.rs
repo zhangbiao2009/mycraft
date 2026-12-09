@@ -259,6 +259,11 @@ impl Renderer {
         self.overlay.set_selection(&self.queue, block);
     }
 
+    /// 画不画屏幕中间的准星（第三人称不画）。
+    pub fn set_crosshair(&mut self, visible: bool) {
+        self.overlay.set_crosshair(visible);
+    }
+
     /// 按玩家现在的生命值更新屏幕上的心、闪屏（受伤闪红、死了以后一直是红的）和死亡画面。
     pub fn set_health(&mut self, health: &Health) {
         self.hud.set_health(&self.queue, health);

@@ -94,6 +94,9 @@ pub struct Overlay {
     selection_buffer: wgpu::Buffer,
     /// 当前选中的方块。`None` 时不画选中框。
     selection: Option<IVec3>,
+    /// 画不画准星（第三人称不画，见 `View::shows_crosshair`）。不画时顶点照样跟着窗口大小重写，
+    /// 切回第一人称时准星马上是对的。
+    crosshair: bool,
 }
 
 impl Overlay {
@@ -170,6 +173,7 @@ impl Overlay {
                 size_of::<[[f32; 3]; SELECTION_VERTICES]>(),
             ),
             selection: None,
+            crosshair: true,
         }
     }
 
@@ -191,16 +195,23 @@ impl Overlay {
         self.selection = block;
     }
 
-    /// 在方块画完以后调用：先画选中框（它要和方块比深度），再画准星（盖在最上面）。
+    /// 画不画准星。
+    pub fn set_crosshair(&mut self, visible: bool) {
+        self.crosshair = visible;
+    }
+
+    /// 在方块画完以后调用：先画选中框（它要和方块比深度），再画准星（盖在最上面；第三人称不画）。
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         if self.selection.is_some() {
             pass.set_pipeline(&self.selection_pipeline);
             pass.set_vertex_buffer(0, self.selection_buffer.slice(..));
             pass.draw(0..SELECTION_VERTICES as u32, 0..1);
         }
-        pass.set_pipeline(&self.crosshair_pipeline);
-        pass.set_vertex_buffer(0, self.crosshair_buffer.slice(..));
-        pass.draw(0..CROSSHAIR_VERTICES as u32, 0..1);
+        if self.crosshair {
+            pass.set_pipeline(&self.crosshair_pipeline);
+            pass.set_vertex_buffer(0, self.crosshair_buffer.slice(..));
+            pass.draw(0..CROSSHAIR_VERTICES as u32, 0..1);
+        }
     }
 }
 
