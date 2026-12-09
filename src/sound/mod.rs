@@ -48,9 +48,9 @@ pub enum Sound {
     Swing,
     /// 剑或箭打中怪物：闷的"啪"。
     Hit,
-    /// 怪物被打死：往下滑的"啵—"。
+    /// 怪物被打死（砍死、射死、炸死）：人一样的惨叫"啊——"（M10c）。
     MobDeath,
-    /// 射箭：弓弦"嘣"。
+    /// 射箭：箭飞出去的"嗖—"（M10b，不再是弓弦的"嘣"）。
     Shoot,
     /// 箭插在方块上："笃"。
     ArrowStick,
@@ -184,7 +184,7 @@ pub fn dig_sound(block: Block) -> Sound {
     }
 }
 
-/// 剑或箭打中一个怪物、它还剩 `health` 点血时放的声音："啪"，打死了再加一声"啵—"。
+/// 剑或箭打中一个怪物、它还剩 `health` 点血时放的声音："啪"，打死了再加一声惨叫"啊——"（M10c）。
 pub fn hit_sounds(health: u32) -> &'static [Sound] {
     if health == 0 {
         &[Sound::Hit, Sound::MobDeath]

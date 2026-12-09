@@ -94,7 +94,8 @@
 //!
 //! 火药桶爆炸时，`Mobs::update` 等所有怪物都走完这一步，再按 `combat::blast` 伤害玩家
 //! （走 `Player::hurt`，飞着、死了的玩家不受伤）和每个没在倒下、没爆炸的怪物：扣血、变红、被推开，
-//! 被炸死的和被砍死的一样开始倒下。倒下的分支不管引信，所以被炸死的火药桶不会接着爆炸：不会连锁。
+//! 被炸死的和被砍死的一样开始倒下，`update` 还会报一个 `Event::KilledByBlast`（调用方让它惨叫，M10c）。
+//! 倒下的分支不管引信，所以被炸死的火药桶不会接着爆炸：不会连锁。
 //! 击杀数只算剑砍死的和箭射死的。爆炸处的橙黄色立方体也放在 `Mobs` 里，跟着物理步计时，过 0.25 秒消失；
 //! 炸方块、屏幕闪白不归这里管，`update` 把爆炸中心交给调用方。
 //!
@@ -282,6 +283,9 @@ pub enum Event {
     Exploded(Vec3),
     /// 一个紫蘑菇吐了一个孢子球，位置是它的嘴。
     Spat(Vec3),
+    /// 一个怪物被炸死了，位置是它身体的中心（M10c：调用方让它惨叫）。
+    /// 砍死、射死的不在这里，见 `Swing::Hit` 和 `Mobs::arrow_hit`。
+    KilledByBlast(Vec3),
 }
 
 /// 挥一下剑的结果（见 `Mobs::swing`）。
@@ -840,7 +844,10 @@ impl Mobs {
                     && !mob.exploded()
                     && let Some(Blast { damage, push, up }) = blast(center, mob.center())
                 {
-                    mob.hurt(damage, push, up);
+                    // 炸死了：告诉调用方，让它惨叫（M10c）。
+                    if mob.hurt(damage, push, up) == 0 {
+                        events.push(Event::KilledByBlast(mob.center()));
+                    }
                 }
             }
             self.blasts.push((center, 0.0));
@@ -1842,6 +1849,31 @@ mod tests {
         mobs.update(&world, &mut player, DT);
         assert!(mobs.list[0].pose(1.0).fall > 0.0);
         assert_eq!(mobs.kills(), 0);
+    }
+
+    #[test]
+    fn a_mob_killed_by_a_blast_is_reported() {
+        // 砍死、射死的，`swing` 和 `arrow_hit` 会告诉调用方；炸死的在这里报，调用方才能让它惨叫。
+        let world = world();
+        let mut player = flying_player(&world);
+        let mut weak = mudling_near(&player, Vec3::ZERO);
+        for _ in 0..3 {
+            weak.strike(Vec3::X);
+        }
+        let mut mobs = mobs_with(vec![
+            keg_about_to_blow(&player, Vec3::NEG_X),
+            weak,
+            mudling_near(&player, Vec3::X),
+        ]);
+        let killed: Vec<Event> = mobs
+            .update(&world, &mut player, DT)
+            .into_iter()
+            .filter(|event| matches!(event, Event::KilledByBlast(_)))
+            .collect();
+        // 炸死的那只报了，在它身体的中心；只受了伤的那只不报；炸掉的火药桶自己也不报。
+        assert_eq!(mobs.list[0].health, 0);
+        assert!((1..20).contains(&mobs.list[1].health));
+        assert_eq!(killed, [Event::KilledByBlast(mobs.list[0].center())]);
     }
 
     #[test]

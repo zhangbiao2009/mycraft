@@ -10,8 +10,11 @@
 //! - **包络**：声音的音量怎么随时间变。大多数是一下子响起来、再按指数衰减（`decay`），
 //!   像敲东西；衰减的时间常数越短，声音越"干脆"。脚步开头慢慢升起来（`rise`），软一点；
 //! - **版本**：脚步一直在响，合成 4 个略有不同的版本轮着随机放（`takes`），不然就成了机器的"哒哒哒"；
+//!   怪物的惨叫也是 4 个版本，音高不一样；
 //! - **带通**（`sweep_bandpass`，二阶，状态变量滤波器）：只留下中心频率附近的一段，中心频率还能滑，
 //!   射箭的"嗖"用它（M10 时射箭用 Karplus–Strong 拨弦，"当当"的像弹棉花，M10b 换掉了）；
+//! - **人声**（`scream`，M10c）：先合成嗓子发出的"嗡"（一串泛音，`throat`），再让它并排过几个带通
+//!   （共振峰：嘴的形状让哪几段频率特别响），加起来就是"啊"。怪物死的时候的惨叫用它；
 //! - 最后每个声音开头 2 毫秒从 0 升上来、结尾 10 毫秒降到 0（`fade`）：
 //!   声音要是从半空中开始、或者在半空中停下，喇叭纸盆会一下子跳过去，听起来"咔哒"一声。
 
@@ -30,7 +33,7 @@ pub fn duration(sound: Sound) -> f32 {
         Sound::Place => 0.10,
         Sound::Swing => 0.20,
         Sound::Hit => 0.15,
-        Sound::MobDeath => 0.30,
+        Sound::MobDeath => 0.70,
         Sound::Shoot => 0.30,
         Sound::ArrowStick => 0.10,
         Sound::Hurt => 0.20,
@@ -57,10 +60,12 @@ fn loudness(sound: Sound) -> f32 {
 
 /// 每个声音合成几个版本（`render` 的 `take` 从 0 数到这个数减 1）。
 /// 脚步一直在响：同一段声音一模一样地重复，听起来像机器"哒哒哒"。所以脚步合成 4 个
-/// 略有不同的版本，放的时候随机挑一个，不连着两步用同一个（见 `Mixer`）。其他声音偶尔才响，一个就够了。
+/// 略有不同的版本，放的时候随机挑一个，不连着两步用同一个（见 `Mixer`）。怪物的惨叫也合成 4 个，
+/// 音高不一样（`SCREAM_PITCHES`）：连着打死几只，不会是同一个人叫同一声。其他声音偶尔才响，一个就够了。
 pub fn takes(sound: Sound) -> usize {
     match sound {
         Sound::Step => 4,
+        Sound::MobDeath => SCREAM_PITCHES.len(),
         _ => 1,
     }
 }
@@ -103,11 +108,8 @@ pub fn render(sound: Sound, take: usize, rate: u32) -> Vec<f32> {
             tone(120.0, 70.0, len, 0.05, rate),
             [(burst(len, seed, 1_500.0, 0.015, rate), 0.8)],
         ),
-        // 往下滑的"啵—"：从高滑到低，带一点泛音。
-        Sound::MobDeath => mix(
-            tone(520.0, 160.0, len, 0.12, rate),
-            [(tone(1_040.0, 320.0, len, 0.08, rate), 0.3)],
-        ),
+        // 人一样的惨叫"啊——"（见 `scream`）。M10 时是往下滑的"啵—"，不像死了。
+        Sound::MobDeath => scream(len, take, seed, rate),
         // 箭飞出去的"嗖—"：噪声只留下一窄段，这一段从 3200 Hz 滑到 900 Hz（箭飞远了，音调往下走），
         // 很快响起来、很快弱下去。没有弦音：M10 时是拨弦的"嘣"，连着射听起来像弹棉花。
         // 带通过两遍：一遍的话两边切得不够陡，高处漏过来很多"嘶"，听起来更像漏气。
@@ -232,20 +234,25 @@ fn decay(samples: &mut [f32], rate: u32, time: f32) {
 ///
 /// 这个滤波器只在 f 不太大时稳：f² + 2 · damping · f < 4，damping 0.5 时 f 要小于 1.56，也就是
 /// 中心频率不能超过采样率的大约 1/4.5。超过了每个采样都会被放大，几毫秒就变成无穷大（NaN）。
-/// 中心频率超过采样率的 1/6 时音调也开始不准，所以把它卡在采样率的 1/6 以下：
+/// 中心频率超过采样率的 1/6 时音调也开始不准，所以把它卡在采样率的 1/6 以下（`band_limit`）：
 /// 44.1 kHz 下是 7350 Hz，比 3200 Hz 高，什么也不改；蓝牙耳机通话模式的 8 kHz 下是 1333 Hz，
 /// 嗖声低一点，但不会炸。
 fn sweep_bandpass(samples: &mut [f32], from: f32, to: f32, damping: f32, rate: u32) {
     let len = samples.len() as f32;
     let (mut low, mut band) = (0.0, 0.0);
     for (i, x) in samples.iter_mut().enumerate() {
-        let hz = (from * (to / from).powf(i as f32 / len)).min(rate as f32 / 6.0);
+        let hz = (from * (to / from).powf(i as f32 / len)).min(band_limit(rate));
         let f = 2.0 * (PI * hz / rate as f32).sin();
         low += f * band;
         let high = *x - low - damping * band;
         band += f * high;
         *x = band;
     }
+}
+
+/// 带通的中心频率最高到多少（Hz）：采样率的 1/6（为什么见 `sweep_bandpass`）。
+fn band_limit(rate: u32) -> f32 {
+    rate as f32 / 6.0
 }
 
 /// 开头 2 毫秒从 0 升上来，结尾 10 毫秒降到 0，原地改。第一个和最后一个采样正好是 0。
@@ -370,6 +377,117 @@ fn whoosh(len: usize, seed: u64, rate: u32) -> Vec<f32> {
     out
 }
 
+/// 怪物惨叫的 4 个版本（`takes`），叫得最高时的音高（Hz）。
+const SCREAM_PITCHES: [f32; 4] = [520.0, 600.0, 680.0, 560.0];
+
+/// "啊"的三个共振峰：(开头的中心频率, 结尾的中心频率, 宽度, 音量)，都是 Hz（音量除外）。
+/// "啊"是嘴张得最大的元音，第一共振峰很高（900 Hz）；叫到最后嘴合上一点，
+/// 前两个往下走一点，像"啊——呃"。
+///
+/// 第二个的音量是负的：带通在中心频率以下，输出比输入"早"（相位超前），以上"晚"（落后）。
+/// 两个共振峰中间的频率，下面那个带通已经晚了、上面那个还早着，两份方向相反，直接加起来会互相抵消，
+/// 正好消掉落在中间的泛音（第二个泛音常常就在那儿），剩下的几乎只有基频，听起来像"呜"的警报。
+/// 每隔一个反一下号，中间就变成相加了。
+const FORMANTS: [(f32, f32, f32, f32); 3] = [
+    (900.0, 750.0, 130.0, 1.0),
+    (1_350.0, 1_200.0, 160.0, -0.7),
+    (2_800.0, 2_800.0, 500.0, 0.6),
+];
+
+/// 怪物死的时候人一样的惨叫"啊——"（M10c），第 `take` 个版本。
+///
+/// 人说话、喊叫分两步（叫"源–滤波"）：
+/// - 嗓子（声带）一下一下地振动，发出一串"嗡"：每秒振动几下就是基频（音高），再加上它的 2 倍、3 倍……
+///   （泛音）。这一步只管音高，见 `throat`；
+/// - 这串声音经过喉咙和嘴，嘴的形状让某几段频率特别响（共振峰，`FORMANTS`），
+///   听起来才是"啊"而不是"衣"。这里让嗓子的声音并排过三个带通（`sweep_bandpass`），三份加起来。
+///   带通的中心频率超过 `band_limit` 会被卡住，几个挤在一起成了一声口哨，所以那样的共振峰不要了
+///   （8 kHz 的声卡上只剩第一个，还是"啊"，只是闷一点）。
+///
+/// 惨叫的样子：
+/// - 音高：开头一下从 0.7 倍冲到最高（"啊！"），撑着慢慢降到 0.9 倍，过了一半往下掉到 0.45 倍
+///   （没力气了）；再带每秒 5–6.5 下、±2% 的颤音；
+/// - 嗓子是粗的（见 `throat`），这是惨叫刺耳的原因；
+/// - 带一点气声（噪声），越到后面越多：从 0.1 到 0.3；
+/// - 音量：开头 30 毫秒升上来，撑到一半，再顺着半个余弦降到 0。
+fn scream(len: usize, take: usize, seed: u64, rate: u32) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    let peak = SCREAM_PITCHES[take];
+    let vibrato = rng.range(5.0, 6.5);
+    let rough = rng.range(60.0, 80.0);
+    let pitch: Vec<f32> = (0..len)
+        .map(|i| {
+            let u = i as f32 / len as f32;
+            let contour = if u < 0.08 {
+                0.7 + 0.3 * u / 0.08
+            } else if u < 0.5 {
+                1.0 - 0.1 * (u - 0.08) / 0.42
+            } else {
+                0.9 - 0.45 * (u - 0.5) / 0.5
+            };
+            let t = i as f32 / rate as f32;
+            peak * contour * (1.0 + 0.02 * (TAU * vibrato * t).sin())
+        })
+        .collect();
+    let mut source = throat(&pitch, rough, rate);
+    let breath = noise(len, seed);
+    for (i, (x, n)) in source.iter_mut().zip(&breath).enumerate() {
+        *x += (0.1 + 0.2 * i as f32 / len as f32) * n;
+    }
+
+    let mut out = vec![0.0; len];
+    for (from, to, width, gain) in FORMANTS {
+        if from.max(to) > band_limit(rate) {
+            continue;
+        }
+        // 带通在中心频率上把声音放大 1 / damping 倍，乘回去：每个共振峰最响的地方正好是它的音量
+        // （的绝对值）。
+        let damping = width / from;
+        let mut band = source.clone();
+        sweep_bandpass(&mut band, from, to, damping, rate);
+        out = mix(out, [(band, gain * damping)]);
+    }
+    for (i, x) in out.iter_mut().enumerate() {
+        let u = i as f32 / len as f32;
+        if u > 0.5 {
+            *x *= 0.5 + 0.5 * (PI * (u - 0.5) / 0.5).cos();
+        }
+    }
+    rise(&mut out, rate, 0.03);
+    out
+}
+
+/// 嗓子的声音：基频按 `pitch` 走（每个采样一个，Hz），加上它的整数倍（泛音），第 k 个的音量是 1/k，
+/// 像锯齿波（声带一下一下拍开又合上，出来的就是这样一串）。
+///
+/// - 泛音只到 `limit`：5000 Hz，也不超过采样率的 0.45。比采样率一半还高的频率表示不了，
+///   会"折回来"变成别的频率，听起来是怪的金属声；
+/// - 最后 1000 Hz（`limit` 往下 1000 Hz 以内）的泛音越靠近 `limit` 越轻，到 `limit` 正好是 0：
+///   音高往下滑时，新的泛音是慢慢冒出来的，不会"咔"地一下多出一个。再往下的都是原来的 1/k，
+///   要是从头就开始变轻，高处的泛音都弱了，声音发闷；
+/// - 音量每秒抖 `rough` 下（深 35%）：喊破了嗓子的那种粗。人听到每秒抖几十下的声音会觉得刺耳、
+///   吓人，惨叫就是这样的。
+fn throat(pitch: &[f32], rough: f32, rate: u32) -> Vec<f32> {
+    let limit = (0.45 * rate as f32).min(5_000.0);
+    let mut phase = 0.0f32;
+    pitch
+        .iter()
+        .enumerate()
+        .map(|(i, &hz)| {
+            let mut sample = 0.0;
+            let mut k = 1.0;
+            while k * hz < limit {
+                let taper = ((limit - k * hz) / 1_000.0).min(1.0);
+                sample += (k * phase).sin() * taper / k;
+                k += 1.0;
+            }
+            phase = (phase + TAU * hz / rate as f32) % TAU;
+            let t = i as f32 / rate as f32;
+            sample * (1.0 - 0.35 * (0.5 + 0.5 * (TAU * rough * t).sin()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +527,13 @@ mod tests {
         samples.chunks(rate as usize / 500).map(rms).collect()
     }
 
+    /// 有多少毫秒是"响着的"：每 2 毫秒一段，响度在最响那段的 1/4 以上的加起来。
+    fn loud_ms(samples: &[f32], rate: u32) -> usize {
+        let windows = loudness_every_2_ms(samples, rate);
+        let peak = windows.iter().fold(0.0f32, |m, &x| m.max(x));
+        windows.iter().filter(|&&x| x >= 0.25 * peak).count() * 2
+    }
+
     #[test]
     fn every_sound_is_in_range_and_not_silent() {
         for rate in RATES {
@@ -428,10 +553,8 @@ mod tests {
     fn the_shot_lasts_at_every_sample_rate() {
         // 滤波器在低采样率下要是不稳，声音会先炸到很大再缩放：整个"嗖"只剩开头一下"哒"。
         for rate in RATES {
-            let windows = loudness_every_2_ms(&render(Sound::Shoot, 0, rate), rate);
-            let peak = windows.iter().fold(0.0f32, |m, &x| m.max(x));
-            let loud = windows.iter().filter(|&&x| x >= 0.25 * peak).count();
-            assert!(loud * 2 >= 60, "at {rate}: only {} ms", loud * 2);
+            let ms = loud_ms(&render(Sound::Shoot, 0, rate), rate);
+            assert!(ms >= 60, "at {rate}: only {ms} ms");
         }
     }
 
@@ -473,18 +596,139 @@ mod tests {
     }
 
     #[test]
-    fn a_step_has_four_different_takes() {
+    fn steps_and_screams_have_four_different_takes() {
+        let four = [Sound::Step, Sound::MobDeath];
         for sound in Sound::ALL {
-            let expected = if sound == Sound::Step { 4 } else { 1 };
+            let expected = if four.contains(&sound) { 4 } else { 1 };
             assert_eq!(takes(sound), expected, "{sound:?}");
         }
-        let steps: Vec<_> = (0..takes(Sound::Step))
-            .map(|take| render(Sound::Step, take, 48_000))
-            .collect();
-        for (i, a) in steps.iter().enumerate() {
-            for b in &steps[i + 1..] {
-                assert_ne!(a, b);
+        for sound in four {
+            let rendered: Vec<_> = (0..takes(sound))
+                .map(|take| render(sound, take, 48_000))
+                .collect();
+            for (i, a) in rendered.iter().enumerate() {
+                for b in &rendered[i + 1..] {
+                    assert_ne!(a, b, "{sound:?}");
+                }
             }
+        }
+    }
+
+    /// `samples` 和挪开 `lag` 个采样的自己有多像（−1..1，1 是一模一样）。
+    fn similarity(samples: &[f32], lag: usize) -> f32 {
+        let (a, b) = (&samples[..samples.len() - lag], &samples[lag..]);
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        dot / (a.len() as f32 * rms(a) * rms(b))
+    }
+
+    /// 一段声音的音高（Hz）和它有多像"有音高的声音"（`similarity` 的最大值）：
+    /// 在 200–1000 Hz 对应的周期里，找挪开多少和自己最像。
+    fn pitch(samples: &[f32], rate: u32) -> (f32, f32) {
+        let (lag, r) = (rate as usize / 1_000..=rate as usize / 200)
+            .map(|lag| (lag, similarity(samples, lag)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        (rate as f32 / lag as f32, r)
+    }
+
+    /// `from`..`to` 秒那一段。
+    fn part(samples: &[f32], rate: u32, from: f32, to: f32) -> &[f32] {
+        &samples[(from * rate as f32) as usize..(to * rate as f32) as usize]
+    }
+
+    /// `from`..`to` Hz 里每隔 `step` Hz 取一个频率，加起来的能量（每个频率用 Goertzel 算法：
+    /// 一个只对这一个频率有反应的二阶滤波器）。`step` 不能比 1 / 这段的秒数大太多，
+    /// 不然一个泛音可能正好落在两个取样的频率中间，量不到。
+    fn band_energy(samples: &[f32], rate: u32, from: f32, to: f32, step: f32) -> f32 {
+        let mut total = 0.0;
+        let mut hz = from;
+        while hz <= to {
+            let coeff = 2.0 * (TAU * hz / rate as f32).cos();
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for &x in samples {
+                let s0 = x + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            total += s1 * s1 + s2 * s2 - coeff * s1 * s2;
+            hz += step;
+        }
+        total
+    }
+
+    #[test]
+    fn a_scream_lasts_at_every_sample_rate() {
+        // M10 的"啵"只响了不到 0.2 秒。人惨叫要"啊——"一声拖长。
+        for rate in RATES {
+            for take in 0..takes(Sound::MobDeath) {
+                let ms = loud_ms(&render(Sound::MobDeath, take, rate), rate);
+                assert!(ms >= 400, "take {take} at {rate}: only {ms} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scream_is_a_voice_whose_pitch_falls() {
+        let rate = 48_000;
+        let mut early_pitches = Vec::new();
+        for take in 0..takes(Sound::MobDeath) {
+            let scream = render(Sound::MobDeath, take, rate);
+            assert!(
+                scream.len() as f32 >= 0.65 * rate as f32,
+                "take {take}: {} samples",
+                scream.len()
+            );
+            // 人的嗓子是一下一下振动的：声音每隔一个周期就重复一遍自己（噪声不会）。
+            let (early, voiced) = pitch(part(&scream, rate, 0.10, 0.20), rate);
+            assert!(voiced >= 0.6, "take {take}: similarity {voiced}");
+            assert!((400.0..=800.0).contains(&early), "take {take}: {early} Hz");
+            // 叫到后面没力气了，音高往下掉。
+            let (late, _) = pitch(part(&scream, rate, 0.55, 0.65), rate);
+            assert!(
+                late * 1.3 <= early,
+                "take {take}: {early} Hz then {late} Hz"
+            );
+            early_pitches.push(early);
+        }
+        // 4 个版本音高不一样：连着打死几只，听起来不是同一个人叫同一声。
+        let lowest = early_pitches.iter().fold(f32::MAX, |m, &x| m.min(x));
+        let highest = early_pitches.iter().fold(0.0f32, |m, &x| m.max(x));
+        assert!(highest >= 1.2 * lowest, "{early_pitches:?}");
+    }
+
+    #[test]
+    fn a_scream_is_not_one_bare_tone() {
+        // 嗓子出来的是一串泛音，嘴让其中几个特别响，才听得出"啊"。要是几乎只剩基频，
+        // 就成了一个会抖的纯音，像"呜"的警报，不像人。叫得最响的那段，基频占不到一半。
+        let rate = 48_000;
+        for take in 0..takes(Sound::MobDeath) {
+            let scream = render(Sound::MobDeath, take, rate);
+            let loudest = part(&scream, rate, 0.10, 0.20);
+            let (hz, _) = pitch(loudest, rate);
+            let fundamental = band_energy(loudest, rate, 0.9 * hz, 1.1 * hz, 5.0);
+            let total = band_energy(loudest, rate, 100.0, 5_000.0, 5.0);
+            assert!(
+                fundamental <= 0.5 * total,
+                "take {take}: {:.0}% at {hz:.0} Hz",
+                100.0 * fundamental / total
+            );
+        }
+    }
+
+    #[test]
+    fn a_scream_sounds_like_ah() {
+        // "啊"的嘴张得大：最响的是 600–1500 Hz（第一、第二共振峰）；低处没什么，
+        // 高处（第三共振峰）有一些，但比中间弱。一个光秃秃的纯音高处什么也没有。
+        let rate = 48_000;
+        for take in 0..takes(Sound::MobDeath) {
+            let scream = render(Sound::MobDeath, take, rate);
+            let ah = part(&scream, rate, 0.05, 0.30);
+            let low = band_energy(ah, rate, 100.0, 500.0, 25.0);
+            let middle = band_energy(ah, rate, 600.0, 1_500.0, 25.0);
+            let high = band_energy(ah, rate, 2_000.0, 4_000.0, 25.0);
+            assert!(middle > low, "take {take}: {middle} vs low {low}");
+            assert!(middle > high, "take {take}: {middle} vs high {high}");
+            assert!(high >= 0.01 * middle, "take {take}: {high} vs {middle}");
         }
     }
 
@@ -510,10 +754,8 @@ mod tests {
     #[test]
     fn a_step_lasts_longer_than_a_click() {
         for take in 0..takes(Sound::Step) {
-            let windows = loudness_every_2_ms(&render(Sound::Step, take, 48_000), 48_000);
-            let peak = windows.iter().fold(0.0f32, |m, &x| m.max(x));
-            let loud = windows.iter().filter(|&&x| x >= 0.25 * peak).count();
-            assert!(loud * 2 >= 40, "take {take}: only {} ms", loud * 2);
+            let ms = loud_ms(&render(Sound::Step, take, 48_000), 48_000);
+            assert!(ms >= 40, "take {take}: only {ms} ms");
         }
     }
 
@@ -531,7 +773,7 @@ mod tests {
         }
         // 音调往下滑（箭飞远了）：开头 40 毫秒过 0 比 120–180 毫秒密得多。
         let crossings_per_second = |from: f32, to: f32| {
-            let part = &shot[(from * rate as f32) as usize..(to * rate as f32) as usize];
+            let part = part(&shot, rate, from, to);
             crossings(part) as f32 / (to - from)
         };
         let (early, late) = (

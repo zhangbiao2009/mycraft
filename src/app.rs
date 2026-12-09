@@ -474,6 +474,7 @@ impl ApplicationHandler for App {
                     match event {
                         Event::Lit(at) => self.audio.play_at(Sound::Fuse, at),
                         Event::Spat(at) => self.audio.play_at(Sound::Spit, at),
+                        Event::KilledByBlast(at) => self.audio.play_at(Sound::MobDeath, at),
                         Event::Exploded(center) => {
                             explode(&mut self.world, renderer, &self.heartbeat, center);
                             self.flash

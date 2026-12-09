@@ -17,7 +17,7 @@ It is a learning project. It was built in small milestones, each with its own sh
   - **Purple mushroom:** keeps its distance and, when it can see you, spits spore balls that fly in an arc. Hide behind a wall and it holds its fire.
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
-- **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
+- **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions, a scream when a monster dies, and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
 
 There is no text rendering. Live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -81,7 +81,7 @@ The high points; the learning notes go into each one:
 - **Fixed 60 Hz physics** with interpolated rendering, so movement stays smooth on 120 Hz screens.
 - **Voxel ray casting** (Amanatides & Woo DDA) picks the block you are looking at.
 - **Per-axis collision** with sub-steps, so fast falls can't tunnel through the ground.
-- **Sound** is synthesized at startup from noise, sine sweeps and filters, including a sweeping band-pass (a state-variable filter) for the arrow's whoosh. Footsteps come in four takes and never repeat the same one twice in a row. The main thread sends "play this, this loud on each side" over a bounded channel; `cpal`'s audio thread mixes the playing sounds without allocating or locking.
+- **Sound** is synthesized at startup from noise, sine sweeps and filters, including a sweeping band-pass (a state-variable filter) for the arrow's whoosh. The monsters' death scream is a small source–filter voice: a band-limited harmonic "throat" on a rough, wobbling, falling pitch, shaped into "ah" by three formant band-passes. Footsteps and screams come in four takes and never repeat the same one twice in a row. The main thread sends "play this, this loud on each side" over a bounded channel; `cpal`'s audio thread mixes the playing sounds without allocating or locking.
 - **A watchdog thread** ends the process if the main thread hangs while the mouse is captured. On X11, a hung game holding the mouse grab would otherwise lock the whole desktop.
 
 Logs go to the terminal and to `mycraft.log` in the working directory. The previous run's log is kept as `mycraft.prev.log`. For more detail, run with `RUST_LOG=info`.
