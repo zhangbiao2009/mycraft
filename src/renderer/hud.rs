@@ -1,10 +1,11 @@
-//! 屏幕上的心（生命值）、闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）和死亡画面
-//! （碎掉的心、提示点击的鼠标；不写字，全是像素画）。
+//! 屏幕上的心（生命值）、闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）、死亡画面
+//! （碎掉的心、提示点击的鼠标）和拉弓时准星下面的蓄力条。不写字，全是像素画和矩形。
 //!
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
 use crate::health::{DeathScreen, HEART_COUNT, Health, Heart};
-use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
+use crate::renderer::overlay::CROSSHAIR_HALF_LENGTH;
+use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline, vertex_buffer};
 
 /// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
 ///
@@ -85,16 +86,25 @@ const MOUSE_BELOW_MIDDLE: f32 = 24.0;
 /// 死亡画面最多有多少个顶点（大心和鼠标都画时）。GPU 的顶点缓冲按这个大小建。
 const MAX_DEATH_VERTICES: usize = (opaque_cells(&BROKEN_HEART) + opaque_cells(&MOUSE)) * 6;
 
+/// 蓄力条的槽是 40 × 4 逻辑像素，外面一圈 1 像素的深色描边，整个外框 42 × 6。
+const CHARGE_WIDTH: f32 = 40.0;
+const CHARGE_HEIGHT: f32 = 4.0;
+const CHARGE_BORDER: f32 = 1.0;
+/// 蓄力条外框的顶边在屏幕中线以下多少逻辑像素：准星的下端再往下空 6，压不到准星（一共 16）。
+const CHARGE_BELOW_MIDDLE: f32 = CROSSHAIR_HALF_LENGTH + 6.0;
+/// 蓄力条的顶点数：外框、槽、填的部分，3 个矩形。GPU 的顶点缓冲按这个大小建。
+const MAX_CHARGE_VERTICES: usize = 3 * 6;
+
 /// 描边：接近黑色。
 const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
 /// 满的部分：sRGB (220, 30, 30) 的线性值。
 const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
 /// 空的部分：sRGB (70, 70, 70) 的线性值。
 const GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
-/// 鼠标的身体：sRGB (231, 231, 231) 的线性值。
-const MOUSE_WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
-/// 亮着的左键：sRGB (255, 220, 60) 的线性值。暗着时左键和身体一样白。
-const BUTTON_LIT: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
+/// 鼠标的身体、没拉满的蓄力条：sRGB (231, 231, 231) 的线性值。
+const WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
+/// 亮着的左键、拉满的蓄力条（金黄色）：sRGB (255, 220, 60) 的线性值。暗着时左键和身体一样白。
+const GOLD: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
 
 /// 一排 10 颗心的顶点，屏幕下方居中。每个不透明的图案像素一个矩形（6 个顶点，颜色相同）。
 ///
@@ -175,8 +185,8 @@ pub fn death_screen_vertices(
         let bottom = middle - MOUSE_BELOW_MIDDLE * scale - MOUSE.len() as f32 * p;
         let mouse_color = |cell, _| match cell {
             b'B' => Some(OUTLINE),
-            b'W' => Some(MOUSE_WHITE),
-            b'L' => Some(if lit { BUTTON_LIT } else { MOUSE_WHITE }),
+            b'W' => Some(WHITE),
+            b'L' => Some(if lit { GOLD } else { WHITE }),
             _ => None,
         };
         draw_pattern(
@@ -191,31 +201,96 @@ pub fn death_screen_vertices(
     vertices
 }
 
+/// 蓄力条的顶点：拉弓时画在准星正下方，从左往右填 `draw`（拉弓程度 d，0..1）；
+/// 没在拉弓（`None`）时没有顶点。
+///
+/// 三个矩形叠着画，后画的盖住先画的：
+///
+/// ```text
+///   ┌────────────────────────────────┐  外框：深色描边，整块 42 × 6
+///   │███████████████░░░░░░░░░░░░░░░░░│  槽：深灰，40 × 4
+///   └────────────────────────────────┘  填的部分：从槽的左边起 40 × d，白色；拉满（d = 1）变金黄
+/// ```
+///
+/// 每条边都落在整的物理像素上，描边四边一样粗（取整的办法见函数里的注释）。
+pub fn charge_bar_vertices(
+    draw: Option<f32>,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Vec<HudVertex> {
+    let Some(draw) = draw else {
+        return Vec::new();
+    };
+    let draw = draw.clamp(0.0, 1.0);
+    let screen = (width as f32, height as f32);
+    // 先把描边的粗细、槽的大小和槽左上角的位置取整到整的物理像素，外框再由槽往外加一圈描边得到。
+    // 要是把外框和槽的边各自取整，缩放比例 1.25 时描边是 1.25 像素，左边可能取整成 1、右边成 2，看着歪。
+    let border = (CHARGE_BORDER * scale).round().max(1.0);
+    let track_width = (CHARGE_WIDTH * scale).round();
+    let track_height = (CHARGE_HEIGHT * scale).round();
+    let left = ((screen.0 - track_width) / 2.0).round();
+    let top = (screen.1 / 2.0 - CHARGE_BELOW_MIDDLE * scale).round() - border;
+    let bottom = top - track_height;
+    let fill = if draw >= 1.0 { GOLD } else { WHITE };
+    let frame = (
+        (left - border, bottom - border),
+        (left + track_width + border, top + border),
+    );
+    [
+        pixel_rect(frame.0, frame.1, screen, OUTLINE),
+        pixel_rect((left, bottom), (left + track_width, top), screen, GREY),
+        pixel_rect(
+            (left, bottom),
+            (left + track_width * draw, top),
+            screen,
+            fill,
+        ),
+    ]
+    .concat()
+}
+
+/// 从 `lo`（左下）到 `hi`（右上）的矩形，单位是物理像素（从窗口左下角数起）。
+/// 四条边先取整到最近的物理像素（为什么见 `heart_row_vertices`），再换成 NDC：
+/// `x_ndc = x × 2 / width − 1`，`y_ndc = y × 2 / height − 1`。
+fn pixel_rect(
+    (x0, y0): (f32, f32),
+    (x1, y1): (f32, f32),
+    (width, height): (f32, f32),
+    color: [f32; 4],
+) -> [HudVertex; 6] {
+    let to_ndc = |x: f32, y: f32| {
+        [
+            x.round() * 2.0 / width - 1.0,
+            y.round() * 2.0 / height - 1.0,
+        ]
+    };
+    rect(to_ndc(x0, y0), to_ndc(x1, y1), color)
+}
+
 /// 把一个像素图案画成一个个小矩形，加到 `out` 后面。图案的第 0 行在上。
 ///
 /// `(left, bottom)` 是图案左下角、`p` 是一格的边长，都是物理像素；`screen` 是窗口的宽、高。
-/// 第 k 条竖线在 round(left + k·p)，第 k 条横线在 round(bottom + k·p)（从下往上数），
-/// 为什么取整见 `heart_row_vertices`。`color(格子, 列)` 决定一格画什么颜色，`None` 是透明、不画。
+/// 第 k 条竖线在 round(left + k·p)，第 k 条横线在 round(bottom + k·p)（从下往上数，取整见
+/// `pixel_rect`）：相邻两格共用同一条线。`color(格子, 列)` 决定一格画什么颜色，`None` 是透明、不画。
 fn draw_pattern<const W: usize>(
     pattern: &[&[u8; W]],
     (left, bottom): (f32, f32),
     p: f32,
-    (width, height): (f32, f32),
+    screen: (f32, f32),
     color: impl Fn(u8, usize) -> Option<[f32; 4]>,
     out: &mut Vec<HudVertex>,
 ) {
-    let x_line = |k: usize| (left + k as f32 * p).round();
-    let y_line = |k: usize| (bottom + k as f32 * p).round();
-    let to_ndc = |x: f32, y: f32| [x * 2.0 / width - 1.0, y * 2.0 / height - 1.0];
+    let corner = |col: usize, row: usize| (left + col as f32 * p, bottom + row as f32 * p);
     for (row, cells) in pattern.iter().enumerate() {
         let row_from_bottom = pattern.len() - 1 - row;
         for (col, &cell) in cells.iter().enumerate() {
             let Some(color) = color(cell, col) else {
                 continue;
             };
-            let lo = to_ndc(x_line(col), y_line(row_from_bottom));
-            let hi = to_ndc(x_line(col + 1), y_line(row_from_bottom + 1));
-            out.extend(rect(lo, hi, color));
+            let lo = corner(col, row_from_bottom);
+            let hi = corner(col + 1, row_from_bottom + 1);
+            out.extend(pixel_rect(lo, hi, screen, color));
         }
     }
 }
@@ -306,19 +381,20 @@ impl Tint {
     }
 }
 
-/// 心、闪屏和死亡画面的管线、顶点缓冲，以及上一次写进缓冲的内容（没变就不重写）。
+/// 心、闪屏、死亡画面和蓄力条的管线、顶点缓冲，以及上一次写进缓冲的内容（没变就不重写）。
 pub struct Hud {
     pipeline: wgpu::RenderPipeline,
-    /// 一排心的顶点：不管心是满、半还是空，一排总是 `MAX_HEART_VERTICES` 个。
-    /// 窗口大小定下来以前里面全是 0（所有顶点都在同一点上，什么也画不出来）。
-    hearts_buffer: wgpu::Buffer,
-    /// 上一次画心用的心、窗口尺寸（宽、高、缩放比例）：变了才重写心的缓冲。
+    /// 窗口的宽、高（物理像素）和缩放比例。第一次 `resize` 以前不知道（`None`），先什么也不写、不画。
+    size: Option<(u32, u32, f32)>,
+    /// 上一次画的心，和一排心的顶点：不管心是满、半还是空，一排总是 `MAX_HEART_VERTICES` 个。
     hearts: [Heart; HEART_COUNT],
-    size: (u32, u32, f32),
-    /// 死亡画面的顶点（最多 `MAX_DEATH_VERTICES` 个），上一次画的是哪一种，以及这次要画几个顶点。
-    death_buffer: wgpu::Buffer,
+    heart_row: Batch,
+    /// 上一次画的是哪一种死亡画面，和它的顶点（最多 `MAX_DEATH_VERTICES` 个）。
     death: DeathScreen,
-    death_count: u32,
+    death_screen: Batch,
+    /// 上一次画蓄力条用的拉弓程度（`None`：没在拉弓），和它的顶点（最多 `MAX_CHARGE_VERTICES` 个）。
+    charge: Option<f32>,
+    charge_bar: Batch,
     /// 受伤闪红（纯红）、爆炸闪白（纯白）。
     red: Tint,
     white: Tint,
@@ -362,33 +438,34 @@ impl Hud {
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             },
         );
-        let vertices = |count: usize| count * size_of::<HudVertex>();
         Hud {
             pipeline,
-            hearts_buffer: vertex_buffer(device, "heart vertices", vertices(MAX_HEART_VERTICES)),
+            size: None,
             hearts: [Heart::Full; HEART_COUNT],
-            size: (0, 0, 0.0),
-            death_buffer: vertex_buffer(
+            heart_row: Batch::new::<HudVertex>(device, "heart vertices", MAX_HEART_VERTICES),
+            death: DeathScreen::Hidden,
+            death_screen: Batch::new::<HudVertex>(
                 device,
                 "death screen vertices",
-                vertices(MAX_DEATH_VERTICES),
+                MAX_DEATH_VERTICES,
             ),
-            death: DeathScreen::Hidden,
-            death_count: 0,
+            charge: None,
+            charge_bar: Batch::new::<HudVertex>(device, "charge bar vertices", MAX_CHARGE_VERTICES),
             red: Tint::new(device, "red tint vertices", [1.0, 0.0, 0.0]),
             white: Tint::new(device, "white flash vertices", [1.0, 1.0, 1.0]),
         }
     }
 
-    /// 窗口大小或缩放比例变了：按新的尺寸重画心和死亡画面。surface 重新配置但尺寸没变时
+    /// 窗口大小或缩放比例变了：按新的尺寸重画心、死亡画面和蓄力条。surface 重新配置但尺寸没变时
     /// （比如 F4 切换 VSync）什么也不做。
     pub fn resize(&mut self, queue: &wgpu::Queue, width: u32, height: u32, scale: f32) {
-        if (width, height, scale) == self.size {
+        if self.size == Some((width, height, scale)) {
             return;
         }
-        self.size = (width, height, scale);
+        self.size = Some((width, height, scale));
         self.write_hearts(queue);
         self.write_death(queue);
+        self.write_charge(queue);
     }
 
     /// 生命值变了（心的满 / 半 / 空、闪屏的不透明度、死亡画面），才重写对应的缓冲。
@@ -410,42 +487,51 @@ impl Hud {
         self.white.set(queue, opacity);
     }
 
-    /// 按现在的心和窗口尺寸重写心的缓冲。窗口尺寸还不知道（0）时先不写。
-    fn write_hearts(&self, queue: &wgpu::Queue) {
-        let (width, height, scale) = self.size;
-        if width == 0 || height == 0 {
-            return;
+    /// 拉弓程度变了（包括开始拉、松手），才重写蓄力条。拉弓的那一秒里每帧都在变，
+    /// 每帧写 `MAX_CHARGE_VERTICES` 个顶点。
+    pub fn set_charge(&mut self, queue: &wgpu::Queue, draw: Option<f32>) {
+        if draw != self.charge {
+            self.charge = draw;
+            self.write_charge(queue);
         }
+    }
+
+    /// 按现在的心和窗口尺寸重写心的缓冲。窗口尺寸还不知道时先不写（`resize` 时会补上）。
+    fn write_hearts(&mut self, queue: &wgpu::Queue) {
+        let Some((width, height, scale)) = self.size else {
+            return;
+        };
         let vertices = heart_row_vertices(&self.hearts, width, height, scale);
-        queue.write_buffer(&self.hearts_buffer, 0, bytemuck::cast_slice(&vertices));
+        self.heart_row.write(queue, &vertices);
     }
 
-    /// 按现在的死亡画面和窗口尺寸重写它的缓冲，记下要画几个顶点。
-    /// 窗口尺寸还不知道（0）时先不写（`resize` 时会补上）。活着时没有顶点，什么也不写。
+    /// 按现在的死亡画面和窗口尺寸重写它的缓冲。窗口尺寸还不知道时先不写；活着时没有顶点，什么也不画。
     fn write_death(&mut self, queue: &wgpu::Queue) {
-        let (width, height, scale) = self.size;
-        if width == 0 || height == 0 {
+        let Some((width, height, scale)) = self.size else {
             return;
-        }
+        };
         let vertices = death_screen_vertices(self.death, width, height, scale);
-        if !vertices.is_empty() {
-            queue.write_buffer(&self.death_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
-        self.death_count = vertices.len() as u32;
+        self.death_screen.write(queue, &vertices);
     }
 
-    /// 在所有东西都画完以后调用：先画闪红、再画闪白，然后是死亡画面，最后画心：
-    /// 死亡画面和心都不会被染色。
+    /// 按现在的拉弓程度和窗口尺寸重写蓄力条。窗口尺寸还不知道时先不写；没在拉弓时没有顶点，什么也不画。
+    fn write_charge(&mut self, queue: &wgpu::Queue) {
+        let Some((width, height, scale)) = self.size else {
+            return;
+        };
+        let vertices = charge_bar_vertices(self.charge, width, height, scale);
+        self.charge_bar.write(queue, &vertices);
+    }
+
+    /// 在所有东西都画完以后调用：先画闪红、再画闪白，然后是死亡画面、心，最后是蓄力条：
+    /// 死亡画面、心和蓄力条都不会被染色。
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
         self.red.draw(pass);
         self.white.draw(pass);
-        if self.death_count > 0 {
-            pass.set_vertex_buffer(0, self.death_buffer.slice(..));
-            pass.draw(0..self.death_count, 0..1);
-        }
-        pass.set_vertex_buffer(0, self.hearts_buffer.slice(..));
-        pass.draw(0..MAX_HEART_VERTICES as u32, 0..1);
+        self.death_screen.draw(pass);
+        self.heart_row.draw(pass);
+        self.charge_bar.draw(pass);
     }
 }
 
@@ -618,8 +704,8 @@ mod tests {
     fn only_a_lit_mouse_has_a_yellow_button_and_both_fill_the_buffer_exactly() {
         let lit = death_screen_vertices(DeathScreen::Click { lit: true }, 1280, 720, 1.0);
         let dim = death_screen_vertices(DeathScreen::Click { lit: false }, 1280, 720, 1.0);
-        assert!(distinct_colors(&lit).contains(&color_key(BUTTON_LIT)));
-        assert!(!distinct_colors(&dim).contains(&color_key(BUTTON_LIT)));
+        assert!(distinct_colors(&lit).contains(&color_key(GOLD)));
+        assert!(!distinct_colors(&dim).contains(&color_key(GOLD)));
         assert_eq!(lit.len(), MAX_DEATH_VERTICES);
         assert_eq!(dim.len(), MAX_DEATH_VERTICES);
     }
@@ -628,5 +714,125 @@ mod tests {
     fn the_death_screen_sits_on_whole_physical_pixels() {
         let v = death_screen_vertices(DeathScreen::Click { lit: true }, 1001, 777, 1.25);
         assert_on_whole_pixels(&v, 1001, 777);
+    }
+
+    // ---- 蓄力条 ----
+
+    #[test]
+    fn no_bar_while_the_bow_is_not_drawn() {
+        assert!(charge_bar_vertices(None, 1280, 720, 1.0).is_empty());
+    }
+
+    #[test]
+    fn the_bar_is_centered_just_below_the_crosshair_in_any_window() {
+        for (width, height, scale) in [(1280, 720, 1.0), (1001, 777, 1.25), (2560, 1440, 2.0)] {
+            let v = charge_bar_vertices(Some(0.5), width, height, scale);
+            let (min, max) = bounds(&to_pixels(&v, width, height));
+            assert!(
+                (min.x - (width as f32 - max.x)).abs() <= 1.0,
+                "centered in {width}x{height}"
+            );
+            assert!(((max.x - min.x) - 42.0 * scale).abs() <= 1.0);
+            assert!(
+                ((max.y - min.y) - 6.0 * scale).abs() <= 1.0,
+                "not stretched"
+            );
+            // 横条的顶边在中线以下 16，比准星的下端还低：压不到准星。
+            assert!((max.y - (height as f32 / 2.0 - 16.0 * scale)).abs() <= 1.0);
+            assert!(max.y < height as f32 / 2.0 - CROSSHAIR_HALF_LENGTH * scale);
+        }
+    }
+
+    /// 某种颜色的部分从哪里开始（左边的 x）、有多宽，单位物理像素；没有这种颜色时是 `None`。
+    fn span_of(
+        vertices: &[HudVertex],
+        color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Option<(f32, f32)> {
+        let colored: Vec<HudVertex> = vertices
+            .iter()
+            .copied()
+            .filter(|v| v.color == color)
+            .collect();
+        if colored.is_empty() {
+            return None;
+        }
+        let (min, max) = bounds(&to_pixels(&colored, width, height));
+        Some((min.x, max.x - min.x))
+    }
+
+    #[test]
+    fn the_fill_grows_from_the_left_with_the_draw() {
+        for draw in [0.25, 0.5, 0.75] {
+            let v = charge_bar_vertices(Some(draw), 1280, 720, 1.0);
+            let frame_left = bounds(&to_pixels(&v, 1280, 720)).0.x;
+            let (left, filled) = span_of(&v, WHITE, 1280, 720).unwrap();
+            assert!((filled - 40.0 * draw).abs() <= 1.0, "draw {draw}: {filled}");
+            assert!(
+                (left - (frame_left + 1.0)).abs() < 1e-3,
+                "starts inside the border"
+            );
+        }
+        let just_started = charge_bar_vertices(Some(0.0), 1280, 720, 1.0);
+        let filled = span_of(&just_started, WHITE, 1280, 720).map(|(_, filled)| filled);
+        assert_eq!(filled, Some(0.0));
+    }
+
+    #[test]
+    fn the_fill_is_white_until_full_then_gold() {
+        let almost = distinct_colors(&charge_bar_vertices(Some(0.99), 1280, 720, 1.0));
+        let full = distinct_colors(&charge_bar_vertices(Some(1.0), 1280, 720, 1.0));
+        assert!(almost.contains(&color_key(WHITE)) && !almost.contains(&color_key(GOLD)));
+        assert!(full.contains(&color_key(GOLD)) && !full.contains(&color_key(WHITE)));
+        for colors in [almost, full] {
+            assert!(colors.contains(&color_key(OUTLINE)) && colors.contains(&color_key(GREY)));
+        }
+    }
+
+    /// 缩放比例不是整数时（1.25、1.5），描边在四边也要一样粗，不能一边 1 像素、一边 2 像素。
+    #[test]
+    fn the_bar_border_is_equally_thick_on_every_side() {
+        for (width, height, scale) in [
+            (1280, 720, 1.0),
+            (1001, 777, 1.25),
+            (1920, 1080, 1.5),
+            (1280, 720, 1.5),
+            (2560, 1440, 2.0),
+        ] {
+            let v = charge_bar_vertices(Some(0.5), width, height, scale);
+            let only = |color| -> Vec<HudVertex> {
+                v.iter().copied().filter(|v| v.color == color).collect()
+            };
+            let (frame_min, frame_max) = bounds(&to_pixels(&only(OUTLINE), width, height));
+            let (track_min, track_max) = bounds(&to_pixels(&only(GREY), width, height));
+            let sides = [
+                track_min.x - frame_min.x,
+                frame_max.x - track_max.x,
+                track_min.y - frame_min.y,
+                frame_max.y - track_max.y,
+            ];
+            assert!(
+                sides
+                    .iter()
+                    .all(|&side| (side - sides[0]).abs() < 1e-3 && side >= 1.0),
+                "{width}x{height} @ {scale}: {sides:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_charge_bar_sits_on_whole_physical_pixels() {
+        let v = charge_bar_vertices(Some(0.37), 1001, 777, 1.25);
+        assert_on_whole_pixels(&v, 1001, 777);
+    }
+
+    /// GPU 的顶点缓冲按 `MAX_CHARGE_VERTICES` 建：拉多满都正好装得下。
+    #[test]
+    fn every_bar_fills_the_charge_buffer_exactly() {
+        for draw in [0.0, 0.5, 1.0] {
+            let v = charge_bar_vertices(Some(draw), 1280, 720, 1.0);
+            assert_eq!(v.len(), MAX_CHARGE_VERTICES, "draw {draw}");
+        }
     }
 }

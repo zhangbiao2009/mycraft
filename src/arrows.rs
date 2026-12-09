@@ -43,10 +43,11 @@ use glam::{IVec3, Vec3};
 use crate::mobs::model::{self, EntityVertex};
 use crate::projectile::{Projectile, Swept};
 
-/// 拉满时箭射出去的速度（格/秒）。
-const SPEED: f32 = 40.0;
-/// 箭的重力加速度（格/秒²）：比玩家的 32 小，箭飞得平一些。
-const GRAVITY: f32 = 16.0;
+/// 每一箭射出去的速度（格/秒），不管拉得多满（拉多满只决定伤害和击退）。
+const SPEED: f32 = 60.0;
+/// 箭的重力加速度（格/秒²）：比玩家的 32 小得多，箭飞得很平。
+/// 飞 D 格往下掉 5 / 2 × (D / 60)²：20 格外 0.3 格，30 格外 0.6 格，准星对着哪就射到哪。
+const GRAVITY: f32 = 5.0;
 /// 飞着的箭离射出的地方不到这么远（格）不画，见模块注释"画在哪"。
 const SHOW_AFTER: f32 = 1.5;
 /// 飞了这么久（秒）还没碰到东西就消失。
@@ -76,12 +77,12 @@ pub struct Arrows {
 }
 
 impl Arrows {
-    /// 从眼睛 `eye` 沿视线 `look` 射一支力度 `draw` 的箭：速度 40 × d 格/秒。
+    /// 从眼睛 `eye` 沿视线 `look` 射一支力度 `draw` 的箭：速度都是 60 格/秒，`draw` 记下来算伤害和击退。
     pub fn shoot(&mut self, eye: Vec3, look: Vec3, draw: f32) {
         self.list.push(Arrow {
             flight: Projectile {
                 pos: eye,
-                vel: look.normalize() * SPEED * draw,
+                vel: look.normalize() * SPEED,
             },
             prev: eye,
             draw,
@@ -151,6 +152,8 @@ impl Arrows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision::Aabb;
+    use crate::combat::ray_aabb;
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
 
@@ -182,13 +185,11 @@ mod tests {
     #[test]
     fn a_flying_arrow_is_not_drawn_until_its_tip_is_1_5_from_where_it_was_shot() {
         let mut arrows = Arrows::default();
-        // 拉满：一步飞 0.67 格。
+        // 一步飞 1 格。
         arrows.shoot(Vec3::new(0.5, 10.0, 0.5), Vec3::NEG_Z, 1.0);
         assert_eq!(drawn(&arrows), 0, "just shot, the tip is at the eye");
-        for _ in 0..2 {
-            arrows.update(nothing, no_mobs, DT);
-        }
-        assert_eq!(drawn(&arrows), 0, "1.33 from the eye");
+        arrows.update(nothing, no_mobs, DT);
+        assert_eq!(drawn(&arrows), 0, "1.0 from the eye");
         arrows.update(nothing, no_mobs, DT);
         assert_eq!(drawn(&arrows), model::ARROW_VERTICES, "2.0 from the eye");
     }
@@ -221,33 +222,31 @@ mod tests {
     }
 
     #[test]
-    fn a_full_draw_arrow_flies_40_blocks_per_second_along_the_look() {
-        let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 1.0);
-        steps(&mut arrows, 1, nothing);
-        let tip = tip(&arrows);
-        assert!((tip.z + 40.0 / 60.0).abs() < 1e-4, "{tip}");
-        assert!((tip.y - (100.0 - 16.0 / 3600.0)).abs() < 1e-4, "{tip}");
+    fn every_arrow_flies_60_blocks_per_second_along_the_look() {
+        for draw in [1.0, 0.5, 0.03] {
+            let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, draw);
+            steps(&mut arrows, 1, nothing);
+            let tip = tip(&arrows);
+            assert!((tip.z + 1.0).abs() < 1e-4, "{draw}: {tip}");
+            assert!(
+                (tip.y - (100.0 - 5.0 / 3600.0)).abs() < 1e-4,
+                "{draw}: {tip}"
+            );
+        }
     }
 
     #[test]
-    fn a_half_draw_arrow_flies_half_as_fast() {
-        let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 0.5);
-        steps(&mut arrows, 1, nothing);
-        assert!((tip(&arrows).z + 20.0 / 60.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn an_arrow_arcs_down_at_16_per_second_squared() {
+    fn an_arrow_arcs_down_at_5_per_second_squared() {
         let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 1.0);
         steps(&mut arrows, 60, nothing);
         let vel = arrows.list[0].flight.vel;
-        assert!((vel.y + 16.0).abs() < 1e-3, "{vel}");
+        assert!((vel.y + 5.0).abs() < 1e-3, "{vel}");
     }
 
-    /// 从地面（y < 64 是实心的）上方 1.6 格往前上方 45° 射，箭落在离起点水平多远的地方。
+    /// 从地面（y < 64 是实心的）上方 1.6 格水平往前射，箭落在离起点水平多远的地方。
     fn range(draw: f32) -> f32 {
         let start = Vec3::new(0.5, 65.6, 0.5);
-        let mut arrows = shot(start, Vec3::new(0.0, 1.0, -1.0), draw);
+        let mut arrows = shot(start, Vec3::NEG_Z, draw);
         let ground = |pos: IVec3| pos.y < 64;
         for _ in 0..600 {
             steps(&mut arrows, 1, ground);
@@ -261,12 +260,48 @@ mod tests {
     }
 
     #[test]
-    fn a_fuller_draw_lands_farther() {
-        // 不算起点比地面高的那 1.6 格，射程是 v² / g：拉满 40² / 16 = 100，拉一半 20² / 16 = 25。
+    fn a_level_shot_lands_as_far_whatever_the_draw() {
+        // 掉 1.6 格要 √(2 × 1.6 / 5) ≈ 0.8 秒，这段时间飞了 60 × 0.8 ≈ 48 格。
         let full = range(1.0);
-        assert!((95.0..110.0).contains(&full), "{full}");
-        let half = range(0.5);
-        assert!((20.0..32.0).contains(&half), "{half}");
+        assert!((46.0..50.0).contains(&full), "{full}");
+        let tap = range(0.03);
+        assert!((tap - full).abs() < 1e-3, "{tap} vs {full}");
+    }
+
+    /// 从眼睛 (0.5, 65.6, 0.5) 对准前面 `distance` 格（−Z 方向）一个泥巴人大小的碰撞盒的中心，
+    /// 点一下（d = 0.03）射一箭：`steps` 步以内射中了吗。
+    fn hits_a_mob(distance: f32, steps: usize) -> bool {
+        let eye = Vec3::new(0.5, 65.6, 0.5);
+        let mob = Aabb {
+            min: Vec3::new(0.2, 64.0, -distance - 0.3),
+            max: Vec3::new(0.8, 65.8, -distance + 0.3),
+        };
+        let mut arrows = shot(eye, mob.center() - eye, 0.03);
+        (0..steps).any(|_| {
+            let hits = arrows.update(
+                nothing,
+                |from, dir, reach, _| ray_aabb(from, dir, &mob).filter(|&d| d <= reach).map(|_| 1),
+                DT,
+            );
+            !hits.is_empty()
+        })
+    }
+
+    #[test]
+    fn an_arrow_aimed_at_a_mob_20_blocks_away_hits_it() {
+        assert!(hits_a_mob(20.0, 60));
+    }
+
+    #[test]
+    fn an_arrow_aimed_at_a_mob_30_blocks_away_hits_it() {
+        // 30 格外往下掉 5 / 2 × (30 / 60)² ≈ 0.6 格，还在 1.8 格高的身体上。
+        assert!(hits_a_mob(30.0, 60));
+    }
+
+    #[test]
+    fn a_mob_closer_than_one_step_is_still_hit() {
+        // 身体前面离眼睛只有 0.3 格，比一步（1 格）还近。
+        assert!(hits_a_mob(0.6, 1));
     }
 
     #[test]
@@ -291,10 +326,10 @@ mod tests {
 
     #[test]
     fn a_mob_is_only_looked_for_before_the_block() {
-        // 墙的正面在 z = −1；从 z = 0.5 射，每步走 2/3 格，第 3 步碰到墙时只走了 1/6 格。
+        // 墙的正面在 z = −1；从 z = 0.5 射，每步走 1 格，第 2 步碰到墙时只走了 0.5 格。
         let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
         let mut reaches = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             arrows.update(
                 |pos| pos.z == -2,
                 |_, _, reach, _| {
@@ -304,9 +339,8 @@ mod tests {
                 DT,
             );
         }
-        assert!((reaches[0] - 2.0 / 3.0).abs() < 1e-4, "{reaches:?}");
-        assert!((reaches[1] - 2.0 / 3.0).abs() < 1e-4, "{reaches:?}");
-        assert!((reaches[2] - 1.0 / 6.0).abs() < 1e-4, "{reaches:?}");
+        assert!((reaches[0] - 1.0).abs() < 1e-4, "{reaches:?}");
+        assert!((reaches[1] - 0.5).abs() < 1e-4, "{reaches:?}");
         assert!(is_stuck(&arrows));
     }
 
@@ -382,9 +416,9 @@ mod tests {
     #[test]
     fn the_drawn_arrow_is_interpolated_between_its_last_two_steps() {
         let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
-        // 先飞 3 步（2 格），离眼睛够远了才画出来；再看第 3 步和第 4 步之间。
+        // 先飞 3 步（3 格），离眼睛够远了才画出来；再看第 3 步和第 4 步之间。
         steps(&mut arrows, 4, nothing);
-        let step = 40.0 / 60.0;
+        let step = SPEED * DT;
         assert!((front(&arrows, 0.0) - (0.5 - 3.0 * step)).abs() < 1e-3);
         assert!((front(&arrows, 0.5) - (0.5 - 3.5 * step)).abs() < 1e-3);
         assert!((front(&arrows, 1.0) - (0.5 - 4.0 * step)).abs() < 1e-3);

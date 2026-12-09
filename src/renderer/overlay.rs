@@ -8,7 +8,7 @@ use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
 /// 准星每条臂从中心伸出多长、条有多粗的一半，单位：逻辑像素。
 /// 整个十字是 20 × 2 的两根细条。
-const CROSSHAIR_HALF_LENGTH: f32 = 10.0;
+pub(super) const CROSSHAIR_HALF_LENGTH: f32 = 10.0;
 const CROSSHAIR_HALF_THICKNESS: f32 = 1.0;
 /// 选中框的边长是方块的多少倍。
 const SELECTION_SCALE: f32 = 1.002;

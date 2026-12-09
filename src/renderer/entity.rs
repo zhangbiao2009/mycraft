@@ -8,53 +8,11 @@
 //! 它要在另一个 render pass 里画（先清空深度，见 renderer/mod.rs）。
 
 use crate::mobs::model::EntityVertex;
-use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
+use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline};
 
 /// 一开始的顶点缓冲能放多少个顶点。十来只怪（每只最多 288 个）放得下，平时不用再换；
 /// 放不下时 `Batch::set` 会换一个更大的。
 const INITIAL_VERTICES: usize = 4096;
-
-/// 一份每帧重写的顶点：一个顶点缓冲，和这一帧里面有几个顶点。
-struct Batch {
-    label: &'static str,
-    /// 放不下这一帧的顶点时换一个更大的（见 `set`）。
-    buffer: wgpu::Buffer,
-    count: u32,
-}
-
-impl Batch {
-    fn new(device: &wgpu::Device, label: &'static str) -> Batch {
-        Batch {
-            label,
-            buffer: vertex_buffer(device, label, INITIAL_VERTICES * size_of::<EntityVertex>()),
-            count: 0,
-        }
-    }
-
-    /// 换上这一帧的顶点。缓冲放不下时换一个够大的（大小取 2 的幂，再多一点也不用马上又换），
-    /// 旧的缓冲扔掉；这样渲染这边不用知道一帧最多有多少个怪物、每个怪物多少个顶点。
-    fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vertices: &[EntityVertex]) {
-        let bytes: &[u8] = bytemuck::cast_slice(vertices);
-        if bytes.len() as wgpu::BufferAddress > self.buffer.size() {
-            let size = bytes.len().next_power_of_two();
-            self.buffer = vertex_buffer(device, self.label, size);
-        }
-        if !bytes.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytes);
-        }
-        self.count = vertices.len() as u32;
-    }
-
-    /// 用 `pipeline` 画出来。没有顶点时什么也不画（管线也不用设）。
-    fn draw(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline) {
-        if self.count == 0 {
-            return;
-        }
-        pass.set_pipeline(pipeline);
-        pass.set_vertex_buffer(0, self.buffer.slice(..));
-        pass.draw(0..self.count, 0..1);
-    }
-}
 
 pub struct Entities {
     pipeline: wgpu::RenderPipeline,
@@ -103,8 +61,8 @@ impl Entities {
         );
         Entities {
             pipeline,
-            mobs: Batch::new(device, "mob vertices"),
-            hand: Batch::new(device, "hand vertices"),
+            mobs: Batch::new::<EntityVertex>(device, "mob vertices", INITIAL_VERTICES),
+            hand: Batch::new::<EntityVertex>(device, "hand vertices", INITIAL_VERTICES),
         }
     }
 
@@ -130,11 +88,13 @@ impl Entities {
 
     /// 在方块画完以后调用（要和方块比深度）。没有怪物时什么也不画。
     pub fn draw_mobs(&self, pass: &mut wgpu::RenderPass) {
-        self.mobs.draw(pass, &self.pipeline);
+        pass.set_pipeline(&self.pipeline);
+        self.mobs.draw(pass);
     }
 
     /// 在清空了深度的第二个 pass 里调用：武器只和自己比深度，不会被墙挡住。
     pub fn draw_hand(&self, pass: &mut wgpu::RenderPass) {
-        self.hand.draw(pass, &self.pipeline);
+        pass.set_pipeline(&self.pipeline);
+        self.hand.draw(pass);
     }
 }

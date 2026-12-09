@@ -269,7 +269,7 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
-            // 松开左键：弓拉得够（≥ 0.1 秒）就沿视线射出一支箭；只点了一下（`release` 返回 `None`）不射。
+            // 松开左键：沿视线射出一支箭（只点了一下也射）；没在拉弓时 `release` 返回 `None`，不射。
             // 拉到一半时死了、按了 Esc、窗口失去焦点、按 Q 换了武器，就不能再拉弓了（`can_draw`）：
             // 这一下松开不射，弓在下一帧松掉。
             WindowEvent::MouseInput {
@@ -430,6 +430,8 @@ impl ApplicationHandler for App {
                 // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
                 self.sword.update(frame_time);
                 self.bow.update(frame_time);
+                // 准星下面的蓄力条跟着这一帧拉了多满走；松手、拉到一半被松掉（上面的 `cancel`）时就不画了。
+                renderer.set_charge(self.bow.draw());
 
                 // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
                 load_chunks(

@@ -269,6 +269,11 @@ impl Renderer {
         self.hud.set_flash(&self.queue, opacity);
     }
 
+    /// 蓄力条：拉弓程度 d（0..1），没在拉弓时是 `None`（不画）。
+    pub fn set_charge(&mut self, draw: Option<f32>) {
+        self.hud.set_charge(&self.queue, draw);
+    }
+
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
     ///
     /// 网格是空的（整个区块没有一个看得见的面，比如全是空气）时，只删掉旧网格：

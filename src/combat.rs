@@ -50,12 +50,17 @@
 //!             按下左键 start()
 //!   没在拉 ───────────────────→ 正在拉（held 从 0 往上涨）
 //!     ↑                            │
-//!     └── 松开 release() ──────────┤  拉了 ≥ 0.1 秒：射出一支箭，力度 d = min(held / 1 秒, 1)
+//!     └── 松开 release() ──────────┤  射出一支箭，力度 d = min(held / 1 秒, 1)（只点了一下也射）
 //!     └── 死了 / Esc / 失焦 / Q ───┘  cancel()：直接松掉，不射
 //! ```
 //!
 //! 箭的伤害和击退都按 d 算：伤害 round(6 × d)，击退水平 5 × d、向上 3 × d。
-//! d ≥ 0.1 时伤害至少是 round(0.6) = 1，射中了总会扣血。
+//! 伤害至少 1 点：点一下的箭射中了也扣血。箭飞多快和 d 没关系（M9i，见 arrows.rs），
+//! 所以拉多满只决定打得多疼、推得多远，不决定射到哪。
+//!
+//! M9f 时拉不到 0.1 秒（只是点了一下）不射，那时箭速是 40 × d，点一下的箭两格外就掉地上了。
+//! M9i 起箭速不再跟着 d 变，点一下的箭也能射到准星那里，这条限制就去掉了：
+//! 拿着弓时左键没有别的用处，不用担心误触。
 
 use glam::{IVec3, Vec3};
 
@@ -85,8 +90,6 @@ const FLASH_RANGE: f32 = 16.0;
 const FLASH_TIME: f32 = 0.4;
 /// 拉满弓要多久（秒）。
 const FULL_DRAW: f32 = 1.0;
-/// 拉弓程度不到它就不射（只是点了一下左键）。
-const MIN_DRAW: f32 = 0.1;
 /// 拉满时一箭的伤害。
 const ARROW_DAMAGE: f32 = 6.0;
 
@@ -222,11 +225,11 @@ impl Bow {
         self.held.map(|held| (held / FULL_DRAW).min(1.0))
     }
 
-    /// 松开左键：不再拉。拉得够（d ≥ 0.1）就返回这一箭的 d，只点了一下返回 `None`。
+    /// 松开左键：不再拉，返回这一箭的 d（只点了一下也射，d 很小）；没在拉时返回 `None`。
     pub fn release(&mut self) -> Option<f32> {
         let draw = self.draw();
         self.held = None;
-        draw.filter(|&d| d >= MIN_DRAW)
+        draw
     }
 
     /// 直接松掉，不射箭。
@@ -235,9 +238,9 @@ impl Bow {
     }
 }
 
-/// 力度 d 的一箭扣多少血：round(6 × d)。
+/// 力度 d 的一箭扣多少血：round(6 × d)，至少 1 点（点一下的箭射中了也扣血）。
 pub fn arrow_damage(draw: f32) -> u32 {
-    (ARROW_DAMAGE * draw).round() as u32
+    (ARROW_DAMAGE * draw).round().max(1.0) as u32
 }
 
 /// 一次爆炸对被炸的一方的效果：扣多少血，水平往哪推多快（格/秒），往上抛多快（格/秒）。
@@ -535,9 +538,32 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_under_a_tenth_of_a_second_shoots_nothing() {
-        assert_eq!(drawn_for(0.09).release(), None);
-        assert!(close(drawn_for(0.1).release(), 0.1, 1e-6));
+    fn a_quick_tap_still_shoots() {
+        assert!(close(drawn_for(0.03).release(), 0.03, 1e-6));
+    }
+
+    #[test]
+    fn a_click_with_no_time_in_between_still_shoots() {
+        let mut bow = Bow::default();
+        bow.start();
+        assert_eq!(bow.release(), Some(0.0));
+        assert_eq!(arrow_damage(0.0), 1);
+    }
+
+    #[test]
+    fn releasing_without_drawing_shoots_nothing() {
+        assert_eq!(Bow::default().release(), None);
+    }
+
+    #[test]
+    fn every_release_after_a_start_shoots_once() {
+        let mut bow = Bow::default();
+        for _ in 0..4 {
+            bow.start();
+            bow.update(0.12);
+            assert!(close(bow.release(), 0.12, 1e-6));
+            assert_eq!(bow.release(), None);
+        }
     }
 
     #[test]
@@ -549,8 +575,8 @@ mod tests {
     }
 
     #[test]
-    fn a_full_draw_arrow_does_6_and_weaker_draws_round() {
-        let damage = [1.0, 0.75, 0.5, 0.25, 0.1].map(arrow_damage);
-        assert_eq!(damage, [6, 5, 3, 2, 1]);
+    fn a_full_draw_arrow_does_6_and_even_a_tap_does_1() {
+        let damage = [1.0, 0.75, 0.5, 0.25, 0.1, 0.03, 0.0].map(arrow_damage);
+        assert_eq!(damage, [6, 5, 3, 2, 1, 1, 1]);
     }
 }

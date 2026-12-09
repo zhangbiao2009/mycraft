@@ -57,7 +57,7 @@
 //! ```text
 //!  距离   0 ──────── 8 ──────── 14 ── 16 ──── 20（开始追）
 //!         往后退      │  站住不动   │ 走近 │ 走近
-//!         └──────────── 16 格以内每 2 秒吐一个孢子球 ───┘
+//!         └──────────── 16 格以内每 3 秒吐一个孢子球 ───┘
 //! ```
 //!
 //! - 后退时朝着背离玩家的方向走，脸还朝着玩家（追的时候都面朝玩家），像倒着走；
@@ -145,7 +145,7 @@ const KEEP_NEAR: f32 = 8.0;
 const KEEP_FAR: f32 = 14.0;
 /// 紫蘑菇离玩家（水平）这么近以内才吐孢子球，每隔 `SPIT_INTERVAL` 秒吐一个。
 const SPIT_RANGE: f32 = 16.0;
-const SPIT_INTERVAL: f32 = 2.0;
+const SPIT_INTERVAL: f32 = 3.0;
 /// 紫蘑菇的嘴在脚底往上多高、往前多远（格）：孢子球从这里吐出去。
 const MOUTH_HEIGHT: f32 = 0.55;
 const MOUTH_FORWARD: f32 = 0.35;
@@ -197,7 +197,7 @@ pub enum MobKind {
     Mudling,
     /// 火药桶：走到身边点燃引信，1.5 秒后爆炸。
     Keg,
-    /// 紫蘑菇（M9h）：远程，离玩家 8–14 格，每 2 秒吐一个孢子球。
+    /// 紫蘑菇（M9h）：远程，离玩家 8–14 格，每 3 秒吐一个孢子球（M9i 以前是 2 秒）。
     Mushroom,
 }
 
@@ -1146,13 +1146,13 @@ mod tests {
     }
 
     #[test]
-    fn a_mushroom_spits_at_once_and_then_every_2_seconds() {
+    fn a_mushroom_spits_at_once_and_then_every_3_seconds() {
         let mut mob = mushroom_at(0.5, 0.5);
-        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 126);
+        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 186);
         assert_eq!(acts[0], Some(Act::Spit));
-        assert!(acts[1..=114].iter().all(Option::is_none));
-        // 2 秒是 120 步；冷却按 f32 一步一步减，可能早一步或者晚一步到 0。
-        let again = acts[115..].iter().filter(|&&act| act == Some(Act::Spit));
+        assert!(acts[1..=174].iter().all(Option::is_none));
+        // 3 秒是 180 步；冷却按 f32 一步一步减，可能早一步或者晚一步到 0。
+        let again = acts[175..].iter().filter(|&&act| act == Some(Act::Spit));
         assert_eq!(again.count(), 1);
     }
 
@@ -1987,7 +1987,7 @@ mod tests {
         let world = world();
         let (mut player, mut mobs) = spat_at(&world);
         stand_with(&mut mobs, &mut player, &world, 60);
-        // 1 秒里只吐了一个（每 2 秒一个），打中了：掉 3 点血，孢子球没了。
+        // 1 秒里只吐了一个（每 3 秒一个），打中了：掉 3 点血，孢子球没了。
         assert_eq!(player.health().points(), 17);
         assert!(mobs.spores.is_empty());
     }

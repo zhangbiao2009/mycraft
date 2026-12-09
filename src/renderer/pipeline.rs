@@ -164,6 +164,58 @@ pub(super) fn vertex_buffer(device: &wgpu::Device, label: &str, size: usize) -> 
     })
 }
 
+/// 一份会重写的顶点：一个顶点缓冲，和现在里面有几个顶点。
+/// 怪物、手里的武器（entity.rs）和 HUD 的心、死亡画面、蓄力条（hud.rs）都用它。
+pub(super) struct Batch {
+    label: &'static str,
+    /// 放不下新的顶点时 `set` 会换一个更大的。
+    buffer: wgpu::Buffer,
+    count: u32,
+}
+
+impl Batch {
+    /// 缓冲一开始放得下 `capacity` 个 `V` 类型的顶点；一开始什么也不画。
+    pub(super) fn new<V>(device: &wgpu::Device, label: &'static str, capacity: usize) -> Batch {
+        Batch {
+            label,
+            buffer: vertex_buffer(device, label, capacity * size_of::<V>()),
+            count: 0,
+        }
+    }
+
+    /// 换上新的顶点。缓冲放不下时换一个够大的（大小取 2 的幂，再多一点也不用马上又换），
+    /// 旧的缓冲扔掉；这样调用的一方不用事先知道最多有多少个顶点（比如一帧里有几个怪物）。
+    pub(super) fn set<V: bytemuck::Pod>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[V],
+    ) {
+        let bytes = size_of_val(vertices);
+        if bytes as wgpu::BufferAddress > self.buffer.size() {
+            self.buffer = vertex_buffer(device, self.label, bytes.next_power_of_two());
+        }
+        self.write(queue, vertices);
+    }
+
+    /// 换上新的顶点，个数不能超过缓冲放得下的（HUD 用：最多几个顶点编译时就知道，测试里也查过）。
+    /// 没有顶点时什么也不写，之后也不画。
+    pub(super) fn write<V: bytemuck::Pod>(&mut self, queue: &wgpu::Queue, vertices: &[V]) {
+        if !vertices.is_empty() {
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(vertices));
+        }
+        self.count = vertices.len() as u32;
+    }
+
+    /// 画出来，管线要事先设好。没有顶点时什么也不画。
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass) {
+        if self.count > 0 {
+            pass.set_vertex_buffer(0, self.buffer.slice(..));
+            pass.draw(0..self.count, 0..1);
+        }
+    }
+}
+
 pub(super) fn create_pipeline(
     device: &wgpu::Device,
     surface_format: wgpu::TextureFormat,
