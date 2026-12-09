@@ -70,6 +70,16 @@ struct Arrow {
     life: f32,
 }
 
+/// 一支箭这一步碰到了什么（`Arrows::update` 返回）。调用方拿它记日志、放声音（M10）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrowEvent {
+    /// 射中了一个怪物，它还剩 `health` 点血（0 就是射死了）。`at` 是这一步箭尖出发的地方，
+    /// 离怪物不到一步（1 格）。
+    HitMob { at: Vec3, health: u32 },
+    /// 插在了方块上，`at` 是箭尖（方块的表面上）。每支箭只报一次：插住的那一步。
+    Stuck { at: Vec3 },
+}
+
 /// 所有的箭。
 #[derive(Default)]
 pub struct Arrows {
@@ -94,14 +104,14 @@ impl Arrows {
 
     /// 走一个物理步（见模块注释"每一步"）。`hit_mob(起点, 单位方向, 最远多远, 力度)`
     /// 返回射中的怪物还剩多少血，没射中是 `None`（游戏里就是 `Mobs::arrow_hit`）。
-    /// 返回这一步每个被射中的怪物还剩多少血（大多数时候是空的）。
+    /// 返回这一步射中了哪些怪物、插住了哪些箭（大多数时候是空的）。
     pub fn update(
         &mut self,
         is_solid: impl Fn(IVec3) -> bool,
         mut hit_mob: impl FnMut(Vec3, Vec3, f32, f32) -> Option<u32>,
         dt: f32,
-    ) -> Vec<u32> {
-        let mut hits = Vec::new();
+    ) -> Vec<ArrowEvent> {
+        let mut events = Vec::new();
         self.list.retain_mut(|arrow| {
             arrow.prev = arrow.flight.pos;
             arrow.life -= dt;
@@ -122,18 +132,21 @@ impl Arrows {
             if reach > 0.0
                 && let Some(health) = hit_mob(from, dir, reach, arrow.draw)
             {
-                hits.push(health);
+                events.push(ArrowEvent::HitMob { at: from, health });
                 return false;
             }
             // `fly` 已经让箭停在了方块的表面上。
             if let Some(hit) = block {
                 arrow.stuck_in = Some(hit.block);
                 arrow.life = STUCK_TIME;
+                events.push(ArrowEvent::Stuck {
+                    at: arrow.flight.pos,
+                });
                 return true;
             }
             arrow.flight.pos.y >= 0.0
         });
-        hits
+        events
     }
 
     /// 所有箭的顶点（世界坐标）加到 `out` 后面，位置在上一步和这一步之间按 `alpha` 插值。
@@ -209,7 +222,11 @@ mod tests {
         pos.z == -6
     }
 
-    fn steps(arrows: &mut Arrows, n: usize, is_solid: impl Fn(IVec3) -> bool + Copy) -> Vec<u32> {
+    fn steps(
+        arrows: &mut Arrows,
+        n: usize,
+        is_solid: impl Fn(IVec3) -> bool + Copy,
+    ) -> Vec<ArrowEvent> {
         (0..n)
             .flat_map(|_| arrows.update(is_solid, no_mobs, DT))
             .collect()
@@ -283,7 +300,8 @@ mod tests {
                 |from, dir, reach, _| ray_aabb(from, dir, &mob).filter(|&d| d <= reach).map(|_| 1),
                 DT,
             );
-            !hits.is_empty()
+            hits.iter()
+                .any(|event| matches!(event, ArrowEvent::HitMob { .. }))
         })
     }
 
@@ -314,6 +332,13 @@ mod tests {
         assert!(arrows.list[0].stuck_in.is_some_and(|block| block.z == -6));
         steps(&mut arrows, 10, wall);
         assert_eq!(tip(&arrows), stuck_at);
+    }
+
+    #[test]
+    fn an_arrow_reports_sticking_once_at_its_tip() {
+        let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
+        let events = steps(&mut arrows, 20, wall);
+        assert_eq!(events, [ArrowEvent::Stuck { at: tip(&arrows) }]);
     }
 
     #[test]
@@ -357,7 +382,13 @@ mod tests {
             },
             DT,
         );
-        assert_eq!(hits, [14]);
+        assert_eq!(
+            hits,
+            [ArrowEvent::HitMob {
+                at: eye,
+                health: 14
+            }]
+        );
         assert_eq!(arrows.list.len(), 0);
         let (from, dir, draw) = seen.unwrap();
         assert_eq!(from, eye);

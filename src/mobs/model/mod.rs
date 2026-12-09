@@ -187,8 +187,8 @@ const FALL_PIVOT: Vec3 = Vec3::new(-0.42, 0.0, 0.0);
 const MOVING_EPSILON: f32 = 1e-4;
 /// 走路时四肢最多摆多少（弧度）。
 const MAX_SWING: f32 = 0.6;
-/// 走多远（格）四肢摆半个周期（从往前摆到往后摆）。
-const SWING_STRIDE: f32 = 1.0;
+/// 走多远（格）四肢摆半个周期（从往前摆到往后摆）。脚步声也按它响（见 `sound::footstep`）。
+pub(crate) const SWING_STRIDE: f32 = 1.0;
 
 /// 髋和肩：腿、手臂绕这两条（平行于 X 轴的）线摆。
 const HIP: Vec3 = Vec3::new(0.0, 0.5, 0.0);

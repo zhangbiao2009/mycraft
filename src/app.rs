@@ -15,15 +15,16 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::arrows::Arrows;
+use crate::arrows::{ArrowEvent, Arrows};
 use crate::camera::{Camera, View};
 use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
-use crate::mobs::{Mobs, Swing, model};
+use crate::mobs::{Event, Mobs, Swing, model};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
+use crate::sound::{self, Audio, Sound, Stride};
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
 use crate::workers::{Workers, worker_count};
@@ -96,6 +97,8 @@ pub struct App {
     last_frame: Instant,
     /// 主线程现在在哪一步、上次心跳是什么时候。看门狗线程从另一边读（见 watchdog.rs）。
     heartbeat: Arc<Heartbeat>,
+    /// 声音（M10）：发生了什么就叫它放一个；M 静音。没有声卡时什么也不放。
+    audio: Audio,
 }
 
 impl App {
@@ -116,6 +119,8 @@ impl App {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let workers = Workers::new(worker_count(cores), run_job);
         log::info!("Chunk workers: {}", workers.count());
+        let mut audio = Audio::start();
+        audio.set_listener(player.eye(), START_YAW);
         App {
             renderer: None,
             camera: Camera::new(player.eye(), START_YAW, START_PITCH),
@@ -139,6 +144,7 @@ impl App {
             frame_stats: FrameStats::default(),
             last_frame: Instant::now(),
             heartbeat,
+            audio,
         }
     }
 }
@@ -221,29 +227,38 @@ impl ApplicationHandler for App {
                 match button {
                     MouseButton::Left if self.weapon == Weapon::Bow => self.bow.start(),
                     MouseButton::Left => {
-                        // 每次按下都挥一下剑；砍不砍得到怪物，看下面。
+                        // 每次按下都挥一下剑（"嗖"）；砍不砍得到怪物，看下面。
                         self.sword.swing();
+                        self.audio.play(Sound::Swing);
                         // 怪物要在 3.5 格以内，并且比准星对着的方块近（不能隔着方块砍）。
                         let reach = combat::sword_reach(eye, look, hit.map(|hit| hit.block));
                         match self.mobs.swing(eye, look, reach, &mut self.sword) {
                             // 没对着怪物：和原来一样挖方块。
                             Swing::Miss => {
-                                if let Some(hit) = hit {
-                                    edit_block(
+                                // 挖掉的是什么方块，决定是什么声音：草、石头、木头不一样。
+                                if let Some(hit) = hit
+                                    && let Some(old) = edit_block(
                                         &mut self.world,
                                         renderer,
                                         &self.heartbeat,
                                         hit.block,
                                         Block::Air,
-                                    );
+                                    )
+                                {
+                                    self.audio
+                                        .play_at(sound::dig_sound(old), block_center(hit.block));
                                 }
                             }
                             // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
                             // 只挥剑，不扣血，也不挖它身后的方块。
                             Swing::Cooldown | Swing::Falling => {}
                             // 砍中了（剑的冷却已经在 `Mobs::swing` 里开始了）。
+                            // 怪物就在 3.5 格以内，声音直接放在玩家身上。
                             Swing::Hit { health } => {
-                                log_mob_hit("Hit a mob", health, self.mobs.kills())
+                                log_mob_hit("Hit a mob", health, self.mobs.kills());
+                                for &sound in sound::hit_sounds(health) {
+                                    self.audio.play(sound);
+                                }
                             }
                         }
                     }
@@ -254,13 +269,18 @@ impl ApplicationHandler for App {
                             return;
                         };
                         match player::place_target(&self.world, hit, &self.player.aabb()) {
-                            Ok(pos) => edit_block(
-                                &mut self.world,
-                                renderer,
-                                &self.heartbeat,
-                                pos,
-                                self.selected,
-                            ),
+                            Ok(pos) => {
+                                let placed = edit_block(
+                                    &mut self.world,
+                                    renderer,
+                                    &self.heartbeat,
+                                    pos,
+                                    self.selected,
+                                );
+                                if placed.is_some() {
+                                    self.audio.play_at(Sound::Place, block_center(pos));
+                                }
+                            }
                             Err(reason) => {
                                 log::info!("Cannot place {:?}: {reason:?}", self.selected)
                             }
@@ -280,6 +300,7 @@ impl ApplicationHandler for App {
                 if let Some(draw) = self.bow.release() {
                     self.arrows
                         .shoot(self.camera.position(), self.camera.forward(), draw);
+                    self.audio.play(Sound::Shoot);
                     log::info!("Shot an arrow (draw {draw:.2})");
                 }
             }
@@ -305,6 +326,14 @@ impl ApplicationHandler for App {
                     KeyCode::KeyQ => {
                         self.weapon = self.weapon.toggle();
                         log::info!("Weapon: {}", self.weapon.name());
+                    }
+                    KeyCode::KeyM => {
+                        let state = if self.audio.toggle_mute() {
+                            "off"
+                        } else {
+                            "on"
+                        };
+                        log::info!("Sound: {state}");
                     }
                     KeyCode::KeyV => {
                         self.view = self.view.toggle();
@@ -391,8 +420,9 @@ impl ApplicationHandler for App {
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
                 let input = self.keys.move_input();
                 let before = *self.player.health();
-                let mut blasts = Vec::new();
+                let mut mob_events = Vec::new();
                 for _ in 0..self.timestep.advance(frame_time) {
+                    let stride_before = stride(&self.player);
                     player::update(
                         &mut self.player,
                         &self.world,
@@ -400,8 +430,15 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
+                    // 脚步：只在行走模式、活着时响（飞的时候走过的距离也在增加）。
+                    // 这和"能被打"是同一条规则，用 `vulnerable`，不另写一遍。
+                    if self.player.vulnerable()
+                        && sound::footstep(stride_before, stride(&self.player))
+                    {
+                        self.audio.play(Sound::Step);
+                    }
                     // 怪物在玩家之后走：追的是玩家这一步走到的位置。
-                    blasts.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
+                    mob_events.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
                     let hits = self.arrows.update(
@@ -409,8 +446,16 @@ impl ApplicationHandler for App {
                         |from, dir, reach, draw| self.mobs.arrow_hit(from, dir, reach, draw),
                         PHYSICS_DT,
                     );
-                    for health in hits {
-                        log_mob_hit("Arrow hit a mob", health, self.mobs.kills());
+                    for event in hits {
+                        match event {
+                            ArrowEvent::HitMob { at, health } => {
+                                log_mob_hit("Arrow hit a mob", health, self.mobs.kills());
+                                for &sound in sound::hit_sounds(health) {
+                                    self.audio.play_at(sound, at);
+                                }
+                            }
+                            ArrowEvent::Stuck { at } => self.audio.play_at(Sound::ArrowStick, at),
+                        }
                     }
                 }
                 // 不能再拉弓了（死了、鼠标没锁、换成了剑）：拉到一半的弓直接松掉，不射。
@@ -418,13 +463,24 @@ impl ApplicationHandler for App {
                     self.bow.cancel();
                 }
                 log_health_change(&before, self.player.health());
+                // 这一帧受了伤（怪打、摔、炸、孢子球都算）就"哎"一声，死了换成更长的那声。
+                if let Some(sound) = sound::hurt_sound(&before, self.player.health()) {
+                    self.audio.play(sound);
+                }
                 renderer.set_health(self.player.health());
                 // 闪白先按这一帧的时间淡一点，再换上这一帧的爆炸：刚炸的那一帧是最亮的。
                 self.flash.update(frame_time);
-                for center in blasts {
-                    explode(&mut self.world, renderer, &self.heartbeat, center);
-                    self.flash
-                        .start(center.distance(self.player.aabb().center()));
+                for &event in &mob_events {
+                    match event {
+                        Event::Lit(at) => self.audio.play_at(Sound::Fuse, at),
+                        Event::Spat(at) => self.audio.play_at(Sound::Spit, at),
+                        Event::Exploded(center) => {
+                            explode(&mut self.world, renderer, &self.heartbeat, center);
+                            self.flash
+                                .start(center.distance(self.player.aabb().center()));
+                            self.audio.play_at(Sound::Explosion, center);
+                        }
+                    }
                 }
                 renderer.set_flash(self.flash.opacity());
                 // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
@@ -449,6 +505,9 @@ impl ApplicationHandler for App {
                     .set_position(self.player.interpolated_eye(alpha));
                 self.camera
                     .set_view(self.view, |pos| self.world.is_solid(pos));
+                // 听声音的人在眼睛那里（第三人称也是），朝着视角的方向。
+                self.audio
+                    .set_listener(self.camera.position(), self.camera.yaw());
                 // 箭和怪物拼进同一个顶点数组，一次画完。
                 let mut entities = self.mobs.vertices(alpha);
                 self.arrows.vertices(alpha, &mut entities);
@@ -619,7 +678,8 @@ fn remesh_now<'a>(
 }
 
 /// 把 `pos` 那一格改成 `block`，然后马上重建受影响区块的网格（见 `remesh_now`），
-/// 日志里记下重建了几个区块、花了多久。
+/// 日志里记下重建了几个区块、花了多久。返回原来那一格是什么（挖的声音按它选）；
+/// 没改成（y 超出范围、区块没加载）时返回 `None`，也就不出声。
 ///
 /// 写成自由函数而不是 `&mut self` 方法：`window_event` 里 `renderer` 已经可变借用了
 /// `self.renderer`，这时不能再借用整个 `self`，只能分别借用 `self.world` 等字段。
@@ -629,11 +689,9 @@ fn edit_block(
     heartbeat: &Heartbeat,
     pos: IVec3,
     block: Block,
-) {
+) -> Option<Block> {
     let start = Instant::now();
-    let Some((old, dirty)) = world.set_block(pos, block) else {
-        return;
-    };
+    let (old, dirty) = world.set_block(pos, block)?;
     // 挖、放方块在输入事件里处理，那时主线程在等事件。
     remesh_now(world, renderer, heartbeat, &dirty, Stage::Waiting);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -646,6 +704,7 @@ fn edit_block(
         "{verb} {shown:?} at {pos}: remeshed {} chunks in {ms:.2} ms",
         dirty.len()
     );
+    Some(old)
 }
 
 /// 火药桶在 `center` 爆炸：半径 `BLAST_RADIUS` 的球里的方块变成空气（见 `World::explode`），
@@ -663,6 +722,19 @@ fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, ce
         center.z,
         dirty.len()
     );
+}
+
+/// 方块 `pos` 的中心（挖、放方块的声音从这里发出来）。
+fn block_center(pos: IVec3) -> Vec3 {
+    pos.as_vec3() + Vec3::splat(0.5)
+}
+
+/// 玩家这一步走过多少、在不在地上（判断要不要响脚步，见 `sound::footstep`）。
+fn stride(player: &Player) -> Stride {
+    Stride {
+        walked: player.body().walked(),
+        on_ground: player.body().on_ground(),
+    }
 }
 
 /// 现在能不能拉弓：拿着弓、鼠标锁着、活着。不能的时候，拉到一半的弓松掉、松开左键也不射

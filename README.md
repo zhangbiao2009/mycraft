@@ -17,6 +17,7 @@ It is a learning project. It was built in small milestones, each with its own sh
   - **Purple mushroom:** keeps its distance and spits spore balls that fly in an arc.
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
+- **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
 
 There is no text rendering. Live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -26,10 +27,11 @@ There is no text rendering. Live statistics (FPS, position, chunks, triangles, h
 - A GPU and driver that `wgpu` supports:
   - macOS: Metal;
   - Linux: Vulkan, on X11 or Wayland.
+- On Linux, the ALSA development files to build the audio code (`libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora).
 
   Windows may work but is not tested.
 
-The game uses only seven crates: `winit`, `wgpu`, `glam`, `bytemuck`, `pollster`, `log` and `env_logger`.
+The game uses only eight crates: `winit`, `wgpu`, `glam`, `bytemuck`, `pollster`, `log`, `env_logger` and `cpal` (audio output).
 
 ## Build and run
 
@@ -57,6 +59,7 @@ Click the window to capture the mouse, then look around with the mouse.
 | F | Toggle walking / flight (no damage while flying) |
 | Q | Switch between sword and bow |
 | V | Toggle first / third person |
+| M | Mute / unmute |
 | Esc | Release the mouse |
 | F1 | Debug: wireframe |
 | F2 | Debug: back-face culling on / off |
@@ -78,6 +81,7 @@ The high points; the learning notes go into each one:
 - **Fixed 60 Hz physics** with interpolated rendering, so movement stays smooth on 120 Hz screens.
 - **Voxel ray casting** (Amanatides & Woo DDA) picks the block you are looking at.
 - **Per-axis collision** with sub-steps, so fast falls can't tunnel through the ground.
+- **Sound** is synthesized at startup from noise, sine sweeps, filters and a plucked-string algorithm (Karplus–Strong). The main thread sends "play this, this loud on each side" over a bounded channel; `cpal`'s audio thread mixes the playing sounds without allocating or locking.
 - **A watchdog thread** ends the process if the main thread hangs while the mouse is captured. On X11, a hung game holding the mouse grab would otherwise lock the whole desktop.
 
 Logs go to the terminal and to `mycraft.log` in the working directory. The previous run's log is kept as `mycraft.prev.log`. For more detail, run with `RUST_LOG=info`.
@@ -97,6 +101,7 @@ src/
   mobs/                monsters, spore balls, box models
   world/               blocks, chunks, terrain, mesher, chunk loader
   renderer/            wgpu setup, pipelines, textures, HUD, shaders
+  sound/               sound synthesis, mixing, audio output
 docs/
   notes/               learning notes, one per milestone (Chinese)
   superpowers/plans/   implementation plans, one per milestone

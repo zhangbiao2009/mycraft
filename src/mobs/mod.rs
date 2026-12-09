@@ -263,6 +263,17 @@ enum Act {
     Spit,
 }
 
+/// 这一步怪物们做了什么、在哪儿（`Mobs::update` 返回）。调用方拿它去炸方块、放声音（M10）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// 一个火药桶的引信点着了，位置是它身体的中心。
+    Lit(Vec3),
+    /// 一个火药桶炸了，位置是爆炸的中心（它身体的中心）。炸方块由调用方去做。
+    Exploded(Vec3),
+    /// 一个紫蘑菇吐了一个孢子球，位置是它的嘴。
+    Spat(Vec3),
+}
+
 /// 挥一下剑的结果（见 `Mobs::swing`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swing {
@@ -711,8 +722,8 @@ impl Mobs {
     }
 
     /// 走一个物理步，在 `player::update` 之后调用（怪物追的是玩家这一步走到的位置）。
-    /// 返回这一步爆炸的火药桶的中心（大多数时候是空的）：炸方块由调用方去做。
-    pub fn update(&mut self, world: &World, player: &mut Player, dt: f32) -> Vec<Vec3> {
+    /// 返回这一步发生的事（大多数时候是空的）：炸方块、放声音由调用方去做。
+    pub fn update(&mut self, world: &World, player: &mut Player, dt: f32) -> Vec<Event> {
         for (_, age) in &mut self.blasts {
             *age += dt;
         }
@@ -757,8 +768,10 @@ impl Mobs {
             }
         });
 
+        let mut events = Vec::new();
         let mut centers = Vec::new();
         for mob in &mut self.list {
+            let was_lit = mob.fuse.is_some();
             let act = mob.step(target.as_ref(), &mut self.rng, dt, |pos| {
                 is_solid_for_collision(world, pos)
             });
@@ -773,8 +786,13 @@ impl Mobs {
                     log::debug!("A mushroom spat a spore ball");
                     self.spores
                         .push(Spore::launch(mob.mouth(), player.aabb().center()));
+                    events.push(Event::Spat(mob.mouth()));
                 }
                 None => {}
+            }
+            // 引信这一步刚点着（灭了以后再点着也算）。
+            if !was_lit && mob.fuse.is_some() {
+                events.push(Event::Lit(mob.center()));
             }
         }
 
@@ -801,7 +819,8 @@ impl Mobs {
                 && world.is_meshed(mob.body.chunk())
         });
         self.player_was_dead = player.health().is_dead();
-        centers
+        events.extend(centers.into_iter().map(Event::Exploded));
+        events
     }
 }
 
@@ -1643,6 +1662,17 @@ mod tests {
         blast(center, target).map_or(0, |blast| blast.damage)
     }
 
+    /// 这一步的事件里，爆炸的那些的中心。
+    fn blasts(events: Vec<Event>) -> Vec<Vec3> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Exploded(center) => Some(center),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 这些顶点的包围盒。
     fn bounds(vertices: &[EntityVertex]) -> Aabb {
         Aabb::enclosing(vertices.iter().map(|v| Vec3::from_array(v.position))).unwrap()
@@ -1655,7 +1685,7 @@ mod tests {
         let keg = keg_about_to_blow(&player, Vec3::X * 2.0);
         let center = keg.center();
         let mut mobs = mobs_with(vec![keg]);
-        let blasts = mobs.update(&world, &mut player, DT);
+        let blasts = blasts(mobs.update(&world, &mut player, DT));
         assert_eq!(blasts.len(), 1, "{blasts:?}");
         assert!(
             blasts[0].abs_diff_eq(center, 1e-3),
@@ -1671,7 +1701,7 @@ mod tests {
         let mut player = player_at_spawn(&world);
         let start = player.feet();
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::X * 2.0)]);
-        let center = mobs.update(&world, &mut player, DT)[0];
+        let center = blasts(mobs.update(&world, &mut player, DT))[0];
         let damage = blast_damage(center, player.aabb().center());
         assert!(damage > 0);
         assert_eq!(player.health().points(), 20 - damage);
@@ -1689,7 +1719,7 @@ mod tests {
             keg_about_to_blow(&player, Vec3::NEG_X),
             mudling_near(&player, Vec3::X),
         ]);
-        let center = mobs.update(&world, &mut player, DT)[0];
+        let center = blasts(mobs.update(&world, &mut player, DT))[0];
         assert_eq!(mobs.count(), 1);
         let mudling = &mobs.list[0];
         let damage = blast_damage(center, mudling.center());
@@ -1728,11 +1758,11 @@ mod tests {
         second.strike(Vec3::X);
         assert_eq!(second.health, 5);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::NEG_X), second]);
-        assert_eq!(mobs.update(&world, &mut player, DT).len(), 1);
+        assert_eq!(blasts(mobs.update(&world, &mut player, DT)).len(), 1);
         assert!(mobs.list[0].dying.is_some());
         // 没被炸死的话，它的引信再烧 0.5 秒就该爆炸了。
         for _ in 0..120 {
-            assert!(mobs.update(&world, &mut player, DT).is_empty());
+            assert!(blasts(mobs.update(&world, &mut player, DT)).is_empty());
         }
     }
 
@@ -1745,7 +1775,7 @@ mod tests {
             keg_about_to_blow(&player, Vec3::X * 2.0),
             mudling_near(&player, Vec3::new(-4.5, -2.0, 0.0)),
         ]);
-        let center = mobs.update(&world, &mut player, DT)[0];
+        let center = blasts(mobs.update(&world, &mut player, DT))[0];
         let mudling = &mobs.list[0];
         assert!(horizontal_distance(mudling.feet(), center) > 6.4);
         assert_eq!(mudling.health, 20);
@@ -1774,7 +1804,7 @@ mod tests {
         let world = world();
         let mut player = flying_player(&world);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::ZERO)]);
-        let center = mobs.update(&world, &mut player, DT)[0];
+        let center = blasts(mobs.update(&world, &mut player, DT))[0];
         let cube = mobs.vertices(1.0);
         assert_eq!(cube.len(), 36);
         // 橙黄色，不按面的朝向变暗。
@@ -1970,6 +2000,36 @@ mod tests {
             crate::player::update(player, world, &STILL, 0.0, DT);
             mobs.update(world, player, DT);
         }
+    }
+
+    #[test]
+    fn a_keg_reports_its_fuse_lighting_once() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let keg = Mob::new(MobKind::Keg, player.feet() + Vec3::X * 2.0);
+        let center = keg.center();
+        let mut mobs = mobs_with(vec![keg]);
+        let events = mobs.update(&world, &mut player, DT);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let Event::Lit(at) = events[0] else {
+            panic!("{events:?}");
+        };
+        assert!(at.abs_diff_eq(center, 1e-3), "{at} vs {center}");
+        let again = mobs.update(&world, &mut player, DT);
+        assert!(
+            !again.iter().any(|e| matches!(e, Event::Lit(_))),
+            "{again:?}"
+        );
+    }
+
+    #[test]
+    fn a_mushroom_reports_its_spit_at_its_mouth() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let mushroom = Mob::new(MobKind::Mushroom, player.feet() + Vec3::X * 2.0);
+        let mut mobs = mobs_with(vec![mushroom]);
+        let events = mobs.update(&world, &mut player, DT);
+        assert_eq!(events, [Event::Spat(mobs.list[0].mouth())]);
     }
 
     /// 玩家东边 2 格的紫蘑菇，已经走了一步：吐出了第一个孢子球。

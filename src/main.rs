@@ -20,6 +20,7 @@ mod projectile;
 mod raycast;
 mod renderer;
 mod rng;
+mod sound;
 mod timestep;
 mod watchdog;
 mod workers;
