@@ -4,13 +4,13 @@
 //!
 //! 箭和玩家、怪物一样按固定的物理步更新。一支飞着的箭每一步：
 //!
-//! 1. 受重力飞一步（见 projectile.rs），箭尖从这一步的起点走到终点；
-//! 2. 把这一段扫一遍，找最先碰到的实心方块（`projectile::sweep`）；
-//! 3. 再看这一段上有没有怪物，但只看到方块为止：`reach` 是碰到方块时走了多远，
+//! 1. 受重力飞一步，箭尖从这一步的起点走到终点，把这一段扫一遍，找最先碰到的实心方块
+//!    （这两件事孢子球也要做，都在 `Projectile::fly` 里）；
+//! 2. 再看这一段上有没有怪物，但只看到方块为止：`reach` 是碰到方块时走了多远，
 //!    没碰到方块就是整段的长度。所以箭不会隔着墙射中墙后面的怪物；
-//! 4. 射中了怪物：怪物挨这一箭（见 `Mobs::arrow_hit`），箭消失；
-//! 5. 没射中怪物但碰到了方块：箭尖停在方块的表面上，插在那里，保持飞行时的朝向；
-//! 6. 都没碰到：箭到了这一段的终点，接着飞。
+//! 3. 射中了怪物：怪物挨这一箭（见 `Mobs::arrow_hit`），箭消失；
+//! 4. 没射中怪物但碰到了方块：箭尖停在方块的表面上，插在那里，保持飞行时的朝向；
+//! 5. 都没碰到：箭到了这一段的终点，接着飞。
 //!
 //! 箭从眼睛出发，第一步的线段就从玩家身体里面开始，所以箭**不和玩家求交**：
 //! 要不然每一箭都会射中自己。
@@ -41,7 +41,7 @@
 use glam::{IVec3, Vec3};
 
 use crate::mobs::model::{self, EntityVertex};
-use crate::projectile::{Projectile, sweep};
+use crate::projectile::{Projectile, Swept};
 
 /// 拉满时箭射出去的速度（格/秒）。
 const SPEED: f32 = 40.0;
@@ -111,22 +111,21 @@ impl Arrows {
                 // 插着的方块被挖掉、炸掉（不再是实心的）时马上消失。
                 return is_solid(block);
             }
-            arrow.flight.step(GRAVITY, dt);
-            let (from, to) = (arrow.prev, arrow.flight.pos);
-            let path = to - from;
-            let dir = path.normalize_or_zero();
-            let block = sweep(from, to, &is_solid);
-            // 怪物只看到方块为止：不能隔着方块射中怪物。
-            let reach = block.map_or(path.length(), |hit| hit.distance);
-            // 长度为 0 的一段（直直往上射，正好停在最高点的那一步）没有方向，不找怪物。
+            let Swept {
+                from,
+                dir,
+                reach,
+                block,
+            } = arrow.flight.fly(GRAVITY, dt, &is_solid);
+            // `reach` 只到方块为止，不能隔着方块射中怪物；这一步没动时是 0，不找怪物。
             if reach > 0.0
                 && let Some(health) = hit_mob(from, dir, reach, arrow.draw)
             {
                 hits.push(health);
                 return false;
             }
+            // `fly` 已经让箭停在了方块的表面上。
             if let Some(hit) = block {
-                arrow.flight.pos = from + dir * hit.distance;
                 arrow.stuck_in = Some(hit.block);
                 arrow.life = STUCK_TIME;
                 return true;

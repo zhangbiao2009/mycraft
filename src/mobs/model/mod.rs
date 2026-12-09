@@ -1,4 +1,4 @@
-//! 怪物、剑、弓和箭的长方体模型 → 顶点（玩家的手和人形在子模块 figure.rs 里）。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
+//! 怪物（泥巴人、火药桶、紫蘑菇）、孢子球、剑、弓和箭的长方体模型 → 顶点（玩家的手和人形在子模块 figure.rs 里）。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
 //!
 //! ## 层级变换
 //!
@@ -77,6 +77,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use glam::{Affine3A, Quat, Vec3};
 
 use super::MobKind;
+use super::spore::RADIUS as SPORE_RADIUS;
 use crate::world::block::Face;
 use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
 
@@ -86,7 +87,8 @@ pub use figure::{Figure, Held, figure_vertices, hand_vertices};
 /// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
 pub(super) const BOX_VERTICES: usize = 36;
 /// 一个怪物最多几个顶点：泥巴人 8 个长方体（两条腿、身体、两条手臂、头、两只眼睛），
-/// 火药桶也是 8 个（两条腿、桶身、两圈铁箍、引信、两只眼睛）。
+/// 火药桶也是 8 个（两条腿、桶身、两圈铁箍、引信、两只眼睛），
+/// 紫蘑菇还是 8 个（两条腿、菌柄、盖沿、盖顶、两只眼睛、嘴）。
 pub(super) const MAX_VERTICES_PER_MOB: usize = 8 * BOX_VERTICES;
 
 /// 泥巴人的颜色（线性值，surface 是 sRGB 格式，输出时 GPU 会换算）。
@@ -106,6 +108,20 @@ const FUSE: [f32; 3] = [0.021, 0.017, 0.013];
 const KEG_EYE: [f32; 3] = [1.0, 1.0, 1.0];
 /// 火药桶的腿绕这条（平行于 X 轴的）线摆：桶底。
 const KEG_HIP: Vec3 = Vec3::new(0.0, 0.25, 0.0);
+
+/// 紫蘑菇的颜色（线性值）：菌柄和腿奶白色 sRGB (235, 225, 205)，盖沿紫色 (130, 50, 170)，
+/// 盖顶浅一点的紫 (155, 75, 195)，眼睛发光的黄色 (255, 220, 90)（不变暗），嘴深紫 (45, 15, 55)。
+/// 地上没有紫色的方块，菌盖又比身体宽一圈，远处一眼就能认出来。
+const STEM: [f32; 3] = [0.8308, 0.7529, 0.6105];
+const CAP: [f32; 3] = [0.2232, 0.0319, 0.402];
+const CROWN: [f32; 3] = [0.3278, 0.0704, 0.5457];
+const MUSHROOM_EYE: [f32; 3] = [1.0, 0.7157, 0.1022];
+const MOUTH: [f32; 3] = [0.0262, 0.0048, 0.0382];
+/// 紫蘑菇的腿绕这条（平行于 X 轴的）线摆：菌柄底。
+const MUSHROOM_HIP: Vec3 = Vec3::new(0.0, 0.3, 0.0);
+/// 孢子球的颜色（线性值）：发光的粉紫色 sRGB (230, 150, 255)，不变暗。
+/// 比菌盖亮得多，在草地和天空前面都看得清楚。
+const SPORE: [f32; 3] = [0.7913, 0.305, 1.0];
 
 /// 剑的颜色（线性值）：剑刃浅灰 sRGB (200, 200, 205)，护手深灰 (70, 70, 75)，剑柄棕色 (110, 70, 40)。
 const BLADE: [f32; 3] = [0.578, 0.578, 0.610];
@@ -288,6 +304,33 @@ fn keg(swing: f32) -> [Part; 8] {
         Part::fixed([-0.03, 1.05, -0.03], [0.03, 1.2, 0.03], FUSE),
         Part::glowing([-0.2, 0.6, -0.42], [-0.1, 0.7, -0.4], KEG_EYE),
         Part::glowing([0.1, 0.6, -0.42], [0.2, 0.7, -0.4], KEG_EYE),
+    ]
+}
+
+/// 紫蘑菇的 8 个部件：两条腿、菌柄、盖沿、盖顶、两只眼睛、嘴（眼睛和嘴比菌柄正面往前凸 0.02 格）。
+/// 菌盖（1.1 格宽）比碰撞盒（0.8）宽一圈，像伞一样罩在头上；砍和射还是按碰撞盒算。
+fn mushroom(swing: f32) -> [Part; 8] {
+    [
+        Part::swinging(
+            [-0.26, 0.0, -0.12],
+            [-0.04, 0.3, 0.12],
+            MUSHROOM_HIP,
+            swing,
+            STEM,
+        ),
+        Part::swinging(
+            [0.04, 0.0, -0.12],
+            [0.26, 0.3, 0.12],
+            MUSHROOM_HIP,
+            -swing,
+            STEM,
+        ),
+        Part::fixed([-0.3, 0.3, -0.3], [0.3, 0.95, 0.3], STEM),
+        Part::fixed([-0.55, 0.95, -0.55], [0.55, 1.15, 0.55], CAP),
+        Part::fixed([-0.4, 1.15, -0.4], [0.4, 1.4, 0.4], CROWN),
+        Part::glowing([-0.2, 0.72, -0.32], [-0.08, 0.82, -0.3], MUSHROOM_EYE),
+        Part::glowing([0.08, 0.72, -0.32], [0.2, 0.82, -0.3], MUSHROOM_EYE),
+        Part::fixed([-0.08, 0.5, -0.32], [0.08, 0.6, -0.3], MOUTH),
     ]
 }
 
@@ -487,6 +530,7 @@ pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
     let parts = match pose.kind {
         MobKind::Mudling => mudling(pose.swing),
         MobKind::Keg => keg(pose.swing),
+        MobKind::Mushroom => mushroom(pose.swing),
     };
     // 放大、倒下、转身、搬到脚底：所有部件都一样（见模块注释）。
     let body = Affine3A::from_translation(pose.feet)
@@ -510,14 +554,26 @@ pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
     parts_vertices(parts, body, out);
 }
 
+/// 一个孢子球的 36 个顶点：`center` 处的发光粉紫色小方块，边长 0.3。
+/// 画的大小和打中玩家时用的半径（`spore::RADIUS`）是同一个数，看起来擦到了就是打中了。
+pub(super) fn spore_vertices(center: Vec3, out: &mut Vec<EntityVertex>) {
+    glowing_cube(center, SPORE_RADIUS, SPORE, out);
+}
+
 /// 爆炸过了 `age` 秒时，`center` 处那个橙黄色立方体的 36 个顶点。
 pub(super) fn blast_vertices(center: Vec3, age: f32, out: &mut Vec<EntityVertex>) {
     let half = (1.0 + BLAST_GROWTH * (age / BLAST_TIME).min(1.0)) / 2.0;
+    glowing_cube(center, half, BLAST_ORANGE, out);
+}
+
+/// 以 `center` 为中心、半边长 `half` 的发光（不按面变暗）立方体的 36 个顶点，直接在世界坐标里。
+fn glowing_cube(center: Vec3, half: f32, color: [f32; 3], out: &mut Vec<EntityVertex>) {
+    let half = Vec3::splat(half);
     box_vertices(
-        center - Vec3::splat(half),
-        center + Vec3::splat(half),
+        center - half,
+        center + half,
         Affine3A::IDENTITY,
-        BLAST_ORANGE,
+        color,
         false,
         out,
     );
@@ -831,13 +887,18 @@ mod tests {
 
     #[test]
     fn a_keg_has_two_white_eyes_on_its_front() {
-        let eyes: Vec<Vec3> = vertices_of(keg())
+        assert_two_eyes_in_front(keg(), [1.0, 1.0, 1.0], -0.4);
+    }
+
+    /// `pose` 上颜色是 `color` 的正好是两个方块（两只眼睛）：都在 `front_z` 前面（面朝 −Z），一左一右。
+    fn assert_two_eyes_in_front(pose: Pose, color: [f32; 3], front_z: f32) {
+        let eyes: Vec<Vec3> = vertices_of(pose)
             .iter()
-            .filter(|v| v.color == [1.0, 1.0, 1.0])
+            .filter(|v| v.color == color)
             .map(position)
             .collect();
         assert_eq!(eyes.len(), 2 * BOX_VERTICES);
-        assert!(eyes.iter().all(|p| p.z <= -0.4 + 1e-5), "{eyes:?}");
+        assert!(eyes.iter().all(|p| p.z <= front_z + 1e-5), "{eyes:?}");
         assert_eq!(eyes.iter().filter(|p| p.x < 0.0).count(), BOX_VERTICES);
     }
 
@@ -846,6 +907,87 @@ mod tests {
         assert_srgb(RED_PAINT, [180, 35, 30]);
         assert_srgb(KEG_LEG, [110, 25, 22]);
         assert_srgb(IRON, [60, 60, 65]);
+    }
+
+    // ---- 紫蘑菇 ----
+
+    /// 脚底在原点、面朝 −Z、站着的紫蘑菇。
+    fn mushroom_pose() -> Pose {
+        Pose {
+            kind: MobKind::Mushroom,
+            ..standing()
+        }
+    }
+
+    #[test]
+    fn a_mushroom_is_1_4_tall_and_stands_on_its_feet() {
+        let vertices = vertices_of(mushroom_pose());
+        assert_eq!(vertices.len(), 8 * BOX_VERTICES);
+        let bounds = Aabb::enclosing(vertices.iter().map(position)).unwrap();
+        assert!(bounds.min.y.abs() < 1e-5, "{bounds:?}");
+        assert!((bounds.max.y - 1.4).abs() < 1e-5, "{bounds:?}");
+    }
+
+    #[test]
+    fn a_mushroom_cap_overhangs_its_stem() {
+        let vertices = vertices_of(mushroom_pose());
+        // 眼睛不变暗，先挑出去；剩下的按颜色分成菌柄（和腿）、盖沿、盖顶、嘴。
+        let width = |base| {
+            let points = vertices
+                .iter()
+                .filter(|v| v.color != MUSHROOM_EYE)
+                .filter(|v| base_of(v, &[STEM, CAP, CROWN, MOUTH]) == base)
+                .map(position);
+            let bounds = Aabb::enclosing(points).unwrap();
+            bounds.max.x - bounds.min.x
+        };
+        assert!(width(CAP) >= 1.0, "{}", width(CAP));
+        assert!(width(STEM) <= 0.6 + 1e-5, "{}", width(STEM));
+    }
+
+    #[test]
+    fn a_mushroom_has_two_glowing_eyes_on_its_front() {
+        assert_two_eyes_in_front(mushroom_pose(), MUSHROOM_EYE, -0.3);
+    }
+
+    #[test]
+    fn a_mushroom_s_legs_swing_opposite_ways() {
+        let vertices = vertices_of(Pose {
+            swing: 0.5,
+            ..mushroom_pose()
+        });
+        let leg = |i: usize| {
+            average(
+                vertices[i * BOX_VERTICES..(i + 1) * BOX_VERTICES]
+                    .iter()
+                    .map(position),
+            )
+        };
+        // 正角度让下端往前（−Z）：左腿往前，右腿往后。
+        assert!(leg(0).z < 0.0, "{}", leg(0));
+        assert!(leg(1).z > 0.0, "{}", leg(1));
+    }
+
+    #[test]
+    fn mushrooms_have_a_purple_cap_on_a_cream_stem() {
+        assert_srgb(STEM, [235, 225, 205]);
+        assert_srgb(CAP, [130, 50, 170]);
+        assert_srgb(CROWN, [155, 75, 195]);
+        assert_srgb(MUSHROOM_EYE, [255, 220, 90]);
+        assert_srgb(MOUTH, [45, 15, 55]);
+        assert_srgb(SPORE, [230, 150, 255]);
+    }
+
+    #[test]
+    fn a_spore_is_a_glowing_0_3_cube_around_its_centre() {
+        let center = Vec3::new(3.0, 70.0, -2.0);
+        let mut out = Vec::new();
+        spore_vertices(center, &mut out);
+        assert_eq!(out.len(), BOX_VERTICES);
+        let bounds = Aabb::enclosing(out.iter().map(position)).unwrap();
+        assert!(bounds.min.abs_diff_eq(center - Vec3::splat(0.15), 1e-5));
+        assert!(bounds.max.abs_diff_eq(center + Vec3::splat(0.15), 1e-5));
+        assert!(out.iter().all(|v| v.color == SPORE));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 怪物：泥巴人和火药桶怎么动、怎么打人、怎么爆炸；所有怪物怎么生成、消失。
+//! 怪物：泥巴人、火药桶和紫蘑菇怎么动、怎么打人、怎么爆炸、怎么吐孢子球；所有怪物怎么生成、消失。
 //!
 //! 每个物理步，每个怪物先决定"想往哪走"，再交给和玩家共用的身体（`Body`，见 body.rs）去走：
 //! 重力、碰撞、跳跃、击退都和玩家一样。
@@ -50,10 +50,24 @@
 //!
 //! 已经点着以后看不到玩家了（玩家死了、飞起来了）：照样烧完、爆炸；"跑到 7 格以外"只在看得到玩家时判断。
 //!
+//! ## 紫蘑菇：保持距离（M9h）
+//!
+//! 紫蘑菇不贴身打人，而是站在远处吐孢子球（见 spore.rs）。追的时候按和玩家的水平距离分三段：
+//!
+//! ```text
+//!  距离   0 ──────── 8 ──────── 14 ── 16 ──── 20（开始追）
+//!         往后退      │  站住不动   │ 走近 │ 走近
+//!         └──────────── 16 格以内每 2 秒吐一个孢子球 ───┘
+//! ```
+//!
+//! - 后退时朝着背离玩家的方向走，脸还朝着玩家（追的时候都面朝玩家），像倒着走；
+//! - 8 和 14 中间留 6 格站住不动：要是只有一个距离（比如 11），玩家一动它就一步进一步退，来回抖；
+//! - 吐的范围（16）比 14 大一点：走近的时候到了 16 格就开始吐，不用等走到 14 格。
+//!
 //! ## 按权重随机
 //!
-//! 生成时泥巴人和火药桶的权重是 3 : 1。把 0..1 的随机数分成两段：前 3/4 是泥巴人，后 1/4 是火药桶。
-//! 以后再加怪物，就是把这一段线按权重切成更多段。
+//! 生成时泥巴人、火药桶、紫蘑菇的权重是 3 : 1 : 1。把 0..1 的随机数按权重切成三段：
+//! 前 3/5 是泥巴人，接着 1/5 是火药桶，最后 1/5 是紫蘑菇。以后再加怪物，就是把这一段线切成更多段。
 //!
 //! ## 挨剑（`Mobs::swing`）
 //!
@@ -79,8 +93,18 @@
 //! 被炸死的和被砍死的一样开始倒下。倒下的分支不管引信，所以被炸死的火药桶不会接着爆炸：不会连锁。
 //! 击杀数只算剑砍死的和箭射死的。爆炸处的橙黄色立方体也放在 `Mobs` 里，跟着物理步计时，过 0.25 秒消失；
 //! 炸方块、屏幕闪白不归这里管，`update` 把爆炸中心交给调用方。
+//!
+//! ## 孢子球
+//!
+//! 紫蘑菇吐出的孢子球也放在 `Mobs` 里（怎么瞄、怎么飞见 spore.rs）。`update` 里孢子球先走、怪物后走：
+//! 怪物这一步吐出来的孢子球从嘴边出发，下一步才开始飞。打中玩家时扣 3 点血，
+//! 沿飞行方向的水平分量推开 4、往上 3（走 `Player::hurt`）；死了、飞着的玩家不是目标，孢子球直接穿过去。
+//! 孢子球碰的是 `World::is_solid`，不是怪物走路用的 `is_solid_for_collision`：
+//! 没加载的区块当成空气，孢子球飞过去，4 秒后自己消失。
+//! 不打怪物；F5 关掉怪物时连孢子球一起清掉；吐它的紫蘑菇死了，已经吐出的接着飞。
 
 pub mod model;
+mod spore;
 
 use std::f32::consts::TAU;
 
@@ -95,6 +119,7 @@ use crate::rng::Rng;
 use crate::world::World;
 use crate::world::block::Block;
 use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB, Pose};
+use spore::{Fate, Spore};
 
 /// 同时最多有几个怪物。
 const MAX_MOBS: usize = 10;
@@ -111,9 +136,23 @@ const WANDER_MAX: f32 = 6.0;
 const REACH_MARGIN: f32 = 0.3;
 /// 打一下以后隔多久（秒）才能再打。
 const ATTACK_COOLDOWN: f32 = 1.0;
-/// 生成的权重：泥巴人 : 火药桶 = 3 : 1。
+/// 生成的权重：泥巴人 : 火药桶 : 紫蘑菇 = 3 : 1 : 1。
 const MUDLING_WEIGHT: f32 = 3.0;
 const KEG_WEIGHT: f32 = 1.0;
+const MUSHROOM_WEIGHT: f32 = 1.0;
+/// 紫蘑菇追的时候：离玩家（水平）不到这么远就后退，超过 `KEEP_FAR` 就走近，中间站住。
+const KEEP_NEAR: f32 = 8.0;
+const KEEP_FAR: f32 = 14.0;
+/// 紫蘑菇离玩家（水平）这么近以内才吐孢子球，每隔 `SPIT_INTERVAL` 秒吐一个。
+const SPIT_RANGE: f32 = 16.0;
+const SPIT_INTERVAL: f32 = 2.0;
+/// 紫蘑菇的嘴在脚底往上多高、往前多远（格）：孢子球从这里吐出去。
+const MOUTH_HEIGHT: f32 = 0.55;
+const MOUTH_FORWARD: f32 = 0.35;
+/// 孢子球打中玩家：扣 3 点血，沿飞行方向的水平分量推开 4、往上 3。
+const SPORE_DAMAGE: u32 = 3;
+const SPORE_PUSH: f32 = 4.0;
+const SPORE_UP: f32 = 3.0;
 /// 两个身体中心相距这么近（格）时点燃引信。
 const FUSE_LIGHT: f32 = 3.0;
 /// 引信烧着时，玩家跑到这么远（格）以外就熄灭。
@@ -158,6 +197,8 @@ pub enum MobKind {
     Mudling,
     /// 火药桶：走到身边点燃引信，1.5 秒后爆炸。
     Keg,
+    /// 紫蘑菇（M9h）：远程，离玩家 8–14 格，每 2 秒吐一个孢子球。
+    Mushroom,
 }
 
 /// 一种怪物的数值：碰撞盒的宽和高、生命值、追击速度（格/秒）。
@@ -182,21 +223,32 @@ const KEG: Stats = Stats {
     health: 10,
     chase_speed: 2.5,
 };
+/// 紫蘑菇：0.8 × 1.4 的碰撞盒，12 点血（3 剑，或者 2 支拉满的箭），走近和后退都是 2 格/秒。
+const MUSHROOM: Stats = Stats {
+    width: 0.8,
+    height: 1.4,
+    health: 12,
+    chase_speed: 2.0,
+};
 
 /// 每种怪物的数值（spec 第 6 节的表）。
 fn stats(kind: MobKind) -> &'static Stats {
     match kind {
         MobKind::Mudling => &MUDLING,
         MobKind::Keg => &KEG,
+        MobKind::Mushroom => &MUSHROOM,
     }
 }
 
 /// 按权重选生成哪种怪物：`r` 是 0..1 的随机数（见模块注释"按权重随机"）。
 fn pick_kind(r: f32) -> MobKind {
-    if r * (MUDLING_WEIGHT + KEG_WEIGHT) < MUDLING_WEIGHT {
+    let x = r * (MUDLING_WEIGHT + KEG_WEIGHT + MUSHROOM_WEIGHT);
+    if x < MUDLING_WEIGHT {
         MobKind::Mudling
-    } else {
+    } else if x < MUDLING_WEIGHT + KEG_WEIGHT {
         MobKind::Keg
+    } else {
+        MobKind::Mushroom
     }
 }
 
@@ -207,6 +259,8 @@ enum Act {
     Hit,
     /// 火药桶的引信烧完，炸了。
     Explode,
+    /// 紫蘑菇吐了一个孢子球（从 `Mob::mouth` 对准玩家）。
+    Spit,
 }
 
 /// 挥一下剑的结果（见 `Mobs::swing`）。
@@ -247,7 +301,7 @@ struct Mob {
     behavior: Behavior,
     /// 上一步想往前走却被方块挡住了：这一步着地时起跳。
     bumped: bool,
-    /// 攻击还要冷却多久（秒）。
+    /// 攻击（泥巴人打一下、紫蘑菇吐一个孢子球）还要冷却多久（秒）。
     cooldown: f32,
     /// 还剩多少点血。
     health: u32,
@@ -290,6 +344,11 @@ impl Mob {
     /// 身体（碰撞盒）的中心：火药桶点燃引信、爆炸都按它量距离。
     fn center(&self) -> Vec3 {
         self.body.aabb().center()
+    }
+
+    /// 紫蘑菇的嘴（世界坐标）：脚底往上 0.55 格、往前（面朝的方向）0.35 格，菌柄的正面。
+    fn mouth(&self) -> Vec3 {
+        self.feet() + Vec3::Y * MOUTH_HEIGHT + heading(self.yaw) * MOUTH_FORWARD
     }
 
     /// 火药桶已经炸了：不再动，这一步结束时移除。
@@ -369,7 +428,8 @@ impl Mob {
     }
 
     /// 走一个物理步。`target` 是可以追、可以打的玩家的碰撞盒：玩家死了或者在飞时是 `None`。
-    /// 返回这一步做了什么：泥巴人打玩家（贴身并且冷却好了）、火药桶爆炸，或者 `None`。
+    /// 返回这一步做了什么：泥巴人打玩家（贴身并且冷却好了）、火药桶爆炸、
+    /// 紫蘑菇吐孢子球（16 格以内并且冷却好了），或者 `None`。
     fn step(
         &mut self,
         target: Option<&Aabb>,
@@ -418,16 +478,20 @@ impl Mob {
             return Some(Act::Explode);
         }
 
-        // 只有泥巴人贴身打人。
+        // 只有泥巴人贴身打人；紫蘑菇离玩家 16 格以内时吐孢子球（16 比开始追的 20 近，
+        // 上面的 `decide` 已经让它追起来了）。两个都按冷却来。
         self.cooldown = (self.cooldown - dt).max(0.0);
-        match target {
-            Some(player)
-                if self.kind == MobKind::Mudling
-                    && self.cooldown <= 0.0
-                    && touches(&self.body.aabb(), player) =>
-            {
+        if self.cooldown > 0.0 {
+            return None;
+        }
+        match (self.kind, target, to_player) {
+            (MobKind::Mudling, Some(player), _) if touches(&self.body.aabb(), player) => {
                 self.cooldown = ATTACK_COOLDOWN;
                 Some(Act::Hit)
+            }
+            (MobKind::Mushroom, _, Some(to_player)) if to_player.length() <= SPIT_RANGE => {
+                self.cooldown = SPIT_INTERVAL;
+                Some(Act::Spit)
             }
             _ => None,
         }
@@ -463,13 +527,25 @@ impl Mob {
         match to_player {
             Some(to_player) if to_player.length() <= range => {
                 self.behavior = Behavior::Chase;
+                // 正好站在玩家的位置上时方向是 0：原地不动，不会算出 NaN。
+                let toward = to_player.normalize_or_zero() * stats(self.kind).chase_speed;
+                // 紫蘑菇不贴身：远了走近、近了后退、中间站住（见模块注释"紫蘑菇"）。
+                if self.kind == MobKind::Mushroom {
+                    let distance = to_player.length();
+                    return if distance > KEEP_FAR {
+                        toward
+                    } else if distance < KEEP_NEAR {
+                        -toward
+                    } else {
+                        Vec3::ZERO
+                    };
+                }
                 // 贴身了就站住。要是一直往玩家的中心走，每步 0.05 格，会走过头、掉头、又走过头，
                 // 在玩家身体中间来回抖：脸一会儿朝这边一会儿朝那边，打人往哪推也成了随机的。
                 if in_reach {
                     return Vec3::ZERO;
                 }
-                // 正好站在玩家的位置上时方向是 0：原地不动，不会算出 NaN。
-                return to_player.normalize_or_zero() * stats(self.kind).chase_speed;
+                return toward;
             }
             // 刚跟丢：马上重新做一次游荡的决定。
             _ if self.is_chasing() => self.behavior = Behavior::DECIDE_NOW,
@@ -526,6 +602,8 @@ pub struct Mobs {
     kills: u32,
     /// 爆炸处的橙黄色立方体：(爆炸中心, 炸了多久)。
     blasts: Vec<(Vec3, f32)>,
+    /// 紫蘑菇吐出来、还在飞的孢子球。
+    spores: Vec<Spore>,
 }
 
 impl Mobs {
@@ -539,6 +617,7 @@ impl Mobs {
             player_was_dead: false,
             kills: 0,
             blasts: Vec::new(),
+            spores: Vec::new(),
         }
     }
 
@@ -602,26 +681,31 @@ impl Mobs {
         self.enabled
     }
 
-    /// 开 ↔ 关。关掉时移除所有怪物和爆炸的立方体。
+    /// 开 ↔ 关。关掉时移除所有怪物、爆炸的立方体和孢子球。
     pub fn toggle(&mut self) {
         self.enabled = !self.enabled;
         if !self.enabled {
             self.list.clear();
             self.blasts.clear();
+            self.spores.clear();
         }
     }
 
-    /// 所有怪物和爆炸的立方体拼成的一个顶点数组（世界坐标），一次 draw call 画完。
+    /// 所有怪物、爆炸的立方体和孢子球拼成的一个顶点数组（世界坐标），一次 draw call 画完。
     /// `alpha` 见 `Mob::pose`。
     pub fn vertices(&self, alpha: f32) -> Vec<EntityVertex> {
         let mut out = Vec::with_capacity(
-            self.list.len() * MAX_VERTICES_PER_MOB + self.blasts.len() * model::BOX_VERTICES,
+            self.list.len() * MAX_VERTICES_PER_MOB
+                + (self.blasts.len() + self.spores.len()) * model::BOX_VERTICES,
         );
         for mob in &self.list {
             model::mob_vertices(&mob.pose(alpha), &mut out);
         }
         for &(center, age) in &self.blasts {
             model::blast_vertices(center, age, &mut out);
+        }
+        for spore in &self.spores {
+            model::spore_vertices(spore.position(alpha), &mut out);
         }
         out
     }
@@ -658,6 +742,21 @@ impl Mobs {
 
         // 死了或者在飞（相当于创造模式）：不追、不打（见 `Player::vulnerable`）。
         let target = player.vulnerable().then(|| player.aabb());
+
+        // 孢子球先走，怪物后走：这一步刚吐出来的，下一步才开始飞（见模块注释"孢子球"）。
+        self.spores.retain_mut(|spore| {
+            match spore.step(target.as_ref(), dt, |pos| world.is_solid(pos)) {
+                Fate::Flying => true,
+                Fate::Gone => false,
+                Fate::HitPlayer { dir } => {
+                    log::info!("A spore ball hit the player");
+                    let push = horizontal(dir).normalize_or_zero() * SPORE_PUSH;
+                    player.hurt(SPORE_DAMAGE, push, SPORE_UP);
+                    false
+                }
+            }
+        });
+
         let mut centers = Vec::new();
         for mob in &mut self.list {
             let act = mob.step(target.as_ref(), &mut self.rng, dt, |pos| {
@@ -670,6 +769,11 @@ impl Mobs {
                     player.hurt(HIT_DAMAGE, away * HIT_PUSH, HIT_UP);
                 }
                 Some(Act::Explode) => centers.push(mob.center()),
+                Some(Act::Spit) => {
+                    log::debug!("A mushroom spat a spore ball");
+                    self.spores
+                        .push(Spore::launch(mob.mouth(), player.aabb().center()));
+                }
                 None => {}
             }
         }
@@ -976,11 +1080,122 @@ mod tests {
     }
 
     #[test]
-    fn spawns_are_three_mudlings_to_one_keg() {
+    fn spawns_are_three_mudlings_to_one_keg_to_one_mushroom() {
         assert_eq!(pick_kind(0.0), MobKind::Mudling);
-        assert_eq!(pick_kind(0.74), MobKind::Mudling);
-        assert_eq!(pick_kind(0.75), MobKind::Keg);
-        assert_eq!(pick_kind(0.99), MobKind::Keg);
+        assert_eq!(pick_kind(0.59), MobKind::Mudling);
+        assert_eq!(pick_kind(0.6), MobKind::Keg);
+        assert_eq!(pick_kind(0.79), MobKind::Keg);
+        assert_eq!(pick_kind(0.8), MobKind::Mushroom);
+        assert_eq!(pick_kind(0.99), MobKind::Mushroom);
+    }
+
+    // ---- 紫蘑菇 ----
+
+    fn mushroom_at(x: f32, z: f32) -> Mob {
+        Mob::new(MobKind::Mushroom, Vec3::new(x, 64.0, z))
+    }
+
+    /// 紫蘑菇对着 `player` 走 `steps` 步，返回每一步做了什么。
+    fn mushroom_steps(mob: &mut Mob, player: Option<&Aabb>, steps: usize) -> Vec<Option<Act>> {
+        let mut rng = Rng::new(1);
+        (0..steps)
+            .map(|_| mob.step(player, &mut rng, DT, ground))
+            .collect()
+    }
+
+    #[test]
+    fn a_mushroom_has_a_0_8_by_1_4_body_and_dies_to_3_sword_hits() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        let aabb = mob.body.aabb();
+        assert!((aabb.max - aabb.min - Vec3::new(0.8, 1.4, 0.8)).length() < 1e-5);
+        assert_eq!(mob.strike(Vec3::X), 7);
+        assert_eq!(mob.strike(Vec3::X), 2);
+        assert_eq!(mob.strike(Vec3::X), 0);
+    }
+
+    #[test]
+    fn a_far_mushroom_walks_closer_at_2_blocks_per_second() {
+        // 玩家在 18.5 格外：比 14 格远，走近；1 秒走 2 格，还在 14 格以外。
+        let mut mob = mushroom_at(0.5, 0.5);
+        mushroom_steps(&mut mob, Some(&player_at(19.0, 0.5)), 60);
+        assert!(mob.is_chasing());
+        assert!((mob.feet().x - 2.5).abs() < 0.1, "x {}", mob.feet().x);
+        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
+    }
+
+    #[test]
+    fn a_near_mushroom_backs_off_facing_the_player() {
+        // 玩家在 +X 方向 5 格外：不到 8 格，往 −X 退，脸还朝着 +X。
+        let mut mob = mushroom_at(0.5, 0.5);
+        mushroom_steps(&mut mob, Some(&player_at(5.5, 0.5)), 60);
+        assert!(
+            (mob.feet().x - (0.5 - 2.0)).abs() < 0.1,
+            "x {}",
+            mob.feet().x
+        );
+        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
+    }
+
+    #[test]
+    fn between_8_and_14_blocks_a_mushroom_stands() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 60);
+        let moved = horizontal(mob.feet() - Vec3::new(0.5, 0.0, 0.5)).length();
+        assert!(moved < 0.05, "{moved}");
+        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
+    }
+
+    #[test]
+    fn a_mushroom_spits_at_once_and_then_every_2_seconds() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 126);
+        assert_eq!(acts[0], Some(Act::Spit));
+        assert!(acts[1..=114].iter().all(Option::is_none));
+        // 2 秒是 120 步；冷却按 f32 一步一步减，可能早一步或者晚一步到 0。
+        let again = acts[115..].iter().filter(|&&act| act == Some(Act::Spit));
+        assert_eq!(again.count(), 1);
+    }
+
+    #[test]
+    fn a_mushroom_does_not_spit_beyond_16_blocks() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        let acts = mushroom_steps(&mut mob, Some(&player_at(19.0, 0.5)), 30);
+        assert!(mob.is_chasing());
+        assert!(acts.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_mushroom_without_a_target_never_spits() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        let acts = mushroom_steps(&mut mob, None, 300);
+        assert!(acts.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_dying_mushroom_does_not_spit() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        mob.hurt(12, Vec3::ZERO, 0.0);
+        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 120);
+        assert!(acts.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_mushroom_on_top_of_the_player_stays_finite() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        mushroom_steps(&mut mob, Some(&player_at(0.5, 0.5)), 60);
+        assert!(mob.feet().is_finite(), "{}", mob.feet());
+        assert!(mob.yaw.is_finite());
+    }
+
+    #[test]
+    fn the_mouth_is_in_front_of_the_face() {
+        let mut mob = mushroom_at(0.5, 0.5);
+        mob.yaw = FRAC_PI_2;
+        let mouth = mob.mouth() - mob.feet();
+        assert!(
+            mouth.abs_diff_eq(Vec3::new(0.35, 0.55, 0.0), 1e-5),
+            "{mouth}"
+        );
     }
 
     #[test]
@@ -1744,6 +1959,79 @@ mod tests {
             .push(Mob::new(MobKind::Mudling, Vec3::new(70.5, 80.0, 0.5)));
         mobs.update(&world, &mut player, DT);
         assert_eq!(mobs.count(), 0);
+    }
+
+    // ---- 孢子球 ----
+    // 出生点那一行 x 在 −1..3 的四列一样高：紫蘑菇放在玩家东边 2 格，中间是平地。
+
+    /// 玩家站着不动，和怪物一起走 `steps` 步（和游戏里一样：先玩家，再怪物）。
+    fn stand_with(mobs: &mut Mobs, player: &mut Player, world: &World, steps: usize) {
+        for _ in 0..steps {
+            crate::player::update(player, world, &STILL, 0.0, DT);
+            mobs.update(world, player, DT);
+        }
+    }
+
+    /// 玩家东边 2 格的紫蘑菇，已经走了一步：吐出了第一个孢子球。
+    fn spat_at(world: &World) -> (Player, Mobs) {
+        let mut player = player_at_spawn(world);
+        let mushroom = Mob::new(MobKind::Mushroom, player.feet() + Vec3::X * 2.0);
+        let mut mobs = mobs_with(vec![mushroom]);
+        mobs.update(world, &mut player, DT);
+        assert_eq!(mobs.spores.len(), 1);
+        (player, mobs)
+    }
+
+    #[test]
+    fn a_mushroom_next_to_the_player_spits_a_spore_that_hurts() {
+        let world = world();
+        let (mut player, mut mobs) = spat_at(&world);
+        stand_with(&mut mobs, &mut player, &world, 60);
+        // 1 秒里只吐了一个（每 2 秒一个），打中了：掉 3 点血，孢子球没了。
+        assert_eq!(player.health().points(), 17);
+        assert!(mobs.spores.is_empty());
+    }
+
+    #[test]
+    fn a_spore_hit_pushes_the_player_away_from_the_mushroom() {
+        let world = world();
+        let (mut player, mut mobs) = spat_at(&world);
+        let start = player.feet();
+        stand_with(&mut mobs, &mut player, &world, 60);
+        // 孢子球从 +X 飞过来，把玩家往 −X 推。
+        assert!(player.feet().x < start.x - 0.05, "{}", player.feet());
+    }
+
+    #[test]
+    fn turning_mobs_off_removes_the_spores() {
+        let world = world();
+        let (_, mut mobs) = spat_at(&world);
+        mobs.toggle();
+        assert!(mobs.spores.is_empty());
+        assert!(mobs.vertices(1.0).is_empty());
+    }
+
+    #[test]
+    fn flying_players_are_not_hit_by_spores() {
+        let world = world();
+        let (mut player, mut mobs) = spat_at(&world);
+        crate::player::toggle_mode(&mut player, &world);
+        // 走着的玩家十来步就被打中了（孢子球没了）；飞着的，孢子球从身上穿过去，还在飞。
+        for _ in 0..15 {
+            mobs.update(&world, &mut player, DT);
+        }
+        assert_eq!(mobs.spores.len(), 1);
+        assert_eq!(player.health().points(), 20);
+    }
+
+    #[test]
+    fn spores_are_drawn_with_the_mobs() {
+        let world = world();
+        let (_, mobs) = spat_at(&world);
+        assert_eq!(
+            mobs.vertices(1.0).len(),
+            model::MAX_VERTICES_PER_MOB + model::BOX_VERTICES
+        );
     }
 
     #[test]

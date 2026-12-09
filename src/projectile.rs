@@ -1,4 +1,4 @@
-//! 抛出去的东西（M9f 的箭，以后的孢子球也用）：重力下飞行，每一步扫过的线段上碰到哪个方块。
+//! 抛出去的东西（M9f 的箭、M9h 的孢子球）：重力下飞行，每一步扫过的线段上碰到哪个方块。
 //!
 //! ## 飞一步：先改速度，再走
 //!
@@ -41,6 +41,41 @@ impl Projectile {
         self.vel.y -= gravity * dt;
         self.pos += self.vel * dt;
     }
+
+    /// 飞一个物理步（`step`），再把这一步走过的线段扫一遍（`sweep`）。
+    /// 碰到方块时停在方块的表面上（位置从来不会在方块里面）。
+    /// 返回扫过的这一段：调用方拿它找打中了谁（箭找怪物，孢子球找玩家），再决定碰到方块以后怎么办。
+    pub fn fly(&mut self, gravity: f32, dt: f32, is_solid: impl Fn(IVec3) -> bool) -> Swept {
+        let from = self.pos;
+        self.step(gravity, dt);
+        let path = self.pos - from;
+        let dir = path.normalize_or_zero();
+        let block = sweep(from, self.pos, is_solid);
+        if let Some(hit) = block {
+            self.pos = from + dir * hit.distance;
+        }
+        Swept {
+            from,
+            dir,
+            reach: block.map_or(path.length(), |hit| hit.distance),
+            block,
+        }
+    }
+}
+
+/// 抛出去的东西一个物理步扫过的一段（见 `Projectile::fly`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Swept {
+    /// 这一步从哪儿出发。
+    pub from: Vec3,
+    /// 往哪个方向飞（单位向量）；这一步没动时是 0。
+    pub dir: Vec3,
+    /// 从 `from` 沿 `dir` 找打中了谁时，最远看多远：碰到方块时只看到方块为止（不能隔着方块打中），
+    /// 没碰到时是整段的长度。长度为 0 的一段（直直往上抛，正好停在最高点的那一步）没有方向，是 0：
+    /// 调用方看到 0 就不用找了。
+    pub reach: f32,
+    /// 这一步最先碰到的方块。
+    pub block: Option<BlockHit>,
 }
 
 /// 线段碰到的方块，和从线段起点走到它表面有多远（格）。
@@ -143,6 +178,55 @@ mod tests {
         .unwrap();
         assert_eq!(hit.block, IVec3::new(1, 8, 0));
         assert!(close(hit.distance, 1.5 * 2f32.sqrt(), 1e-4), "{hit:?}");
+    }
+
+    #[test]
+    fn flying_a_step_reports_the_segment_it_swept() {
+        let start = Vec3::new(0.5, 10.5, 0.5);
+        let mut p = Projectile {
+            pos: start,
+            vel: Vec3::new(6.0, 0.0, 0.0),
+        };
+        let swept = p.fly(0.0, 0.5, |_| false);
+        assert_eq!(swept.from, start);
+        assert!(swept.dir.abs_diff_eq(Vec3::X, 1e-6), "{swept:?}");
+        assert!(close(swept.reach, 3.0, 1e-5), "{swept:?}");
+        assert_eq!(swept.block, None);
+        assert!(p.pos.abs_diff_eq(start + Vec3::X * 3.0, 1e-5), "{}", p.pos);
+    }
+
+    #[test]
+    fn a_step_into_a_block_stops_on_its_face_and_reaches_only_that_far() {
+        let start = Vec3::new(0.5, 10.5, 0.5);
+        let mut p = Projectile {
+            pos: start,
+            vel: Vec3::new(12.0, 0.0, 0.0),
+        };
+        let swept = p.fly(0.0, 0.5, two_blocks);
+        assert_eq!(swept.block.map(|hit| hit.block), Some(IVec3::new(3, 10, 0)));
+        // 只看到方块为止：找打中了谁的时候不能隔着方块。
+        assert!(close(swept.reach, 2.5, 1e-5), "{swept:?}");
+        // 停在方块的表面上，不在方块里面。
+        assert!(
+            p.pos.abs_diff_eq(Vec3::new(3.0, 10.5, 0.5), 1e-5),
+            "{}",
+            p.pos
+        );
+    }
+
+    #[test]
+    fn a_step_that_goes_nowhere_reaches_nothing() {
+        // 直直往上抛，这一步正好停在最高点：速度先减成 0，再走 0 格。
+        let at = Vec3::new(0.5, 10.5, 0.5);
+        let mut p = Projectile {
+            pos: at,
+            vel: Vec3::new(0.0, 12.0 * DT, 0.0),
+        };
+        let swept = p.fly(12.0, DT, |_| true);
+        assert_eq!(swept.reach, 0.0);
+        assert_eq!(swept.dir, Vec3::ZERO);
+        assert_eq!(swept.block, None);
+        assert_eq!(p.pos, at);
     }
 
     #[test]
