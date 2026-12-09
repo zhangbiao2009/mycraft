@@ -1,4 +1,4 @@
-//! 怪物、剑、弓和箭的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
+//! 怪物、剑、弓和箭的长方体模型 → 顶点（玩家的手和人形在子模块 figure.rs 里）。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
 //!
 //! ## 层级变换
 //!
@@ -80,6 +80,9 @@ use super::MobKind;
 use crate::world::block::Face;
 use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
 
+mod figure;
+pub use figure::{Figure, Held, figure_vertices, hand_vertices};
+
 /// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
 pub(super) const BOX_VERTICES: usize = 36;
 /// 一个怪物最多几个顶点：泥巴人 8 个长方体（两条腿、身体、两条手臂、头、两只眼睛），
@@ -116,6 +119,8 @@ const TILT: f32 = -0.9;
 const LEAN: f32 = 0.35;
 /// 挥砍时最多往前下方劈多少（弧度）。
 const CHOP: f32 = 1.0;
+/// 握柄多长（格）：从护手往下 0.14 格。
+const HANDLE_LENGTH: f32 = 0.14;
 
 /// 弓的颜色（线性值）：弓身棕色 sRGB (140, 90, 45)，弓弦浅灰 (220, 220, 220)。
 const BOW_WOOD: [f32; 3] = [0.262, 0.102, 0.026];
@@ -145,6 +150,8 @@ const FEATHER: [f32; 3] = [0.871, 0.871, 0.871];
 const ARROW_LENGTH: f32 = 0.5;
 /// 一支箭有几个长方体、几个顶点。
 const ARROW_BOXES: usize = 4;
+/// 弓有几个长方体：握把、两段弓臂、两半弓弦。
+const BOW_BOXES: usize = 5;
 pub const ARROW_VERTICES: usize = ARROW_BOXES * BOX_VERTICES;
 
 /// 爆炸处的立方体：橙黄色 sRGB (255, 190, 40)，不变暗；0.25 秒内边长从 1 格涨到 4 格，然后消失。
@@ -159,6 +166,13 @@ const FLASH_WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
 /// 倒下时绕这条（平行于 Z 轴的）线转：身体最左边（手臂外侧）贴地的那条线。
 const FALL_PIVOT: Vec3 = Vec3::new(-0.42, 0.0, 0.0);
+
+/// 一步里水平移动超过这么多格才算"在走"（四肢摆不摆用它判断）。
+const MOVING_EPSILON: f32 = 1e-4;
+/// 走路时四肢最多摆多少（弧度）。
+const MAX_SWING: f32 = 0.6;
+/// 走多远（格）四肢摆半个周期（从往前摆到往后摆）。
+const SWING_STRIDE: f32 = 1.0;
 
 /// 髋和肩：腿、手臂绕这两条（平行于 X 轴的）线摆。
 const HIP: Vec3 = Vec3::new(0.0, 0.5, 0.0);
@@ -280,7 +294,7 @@ fn keg(swing: f32) -> [Part; 8] {
 /// 剑的 3 个部件，剑自己的坐标：握柄上端（护手底面中心）是原点，剑刃朝 +Y。
 fn sword_parts() -> [Part; 3] {
     [
-        Part::fixed([-0.02, -0.14, -0.02], [0.02, 0.0, 0.02], HANDLE),
+        Part::fixed([-0.02, -HANDLE_LENGTH, -0.02], [0.02, 0.0, 0.02], HANDLE),
         Part::fixed([-0.08, 0.0, -0.025], [0.08, 0.03, 0.025], GUARD),
         Part::fixed([-0.03, 0.03, -0.008], [0.03, 0.55, 0.008], BLADE),
     ]
@@ -315,7 +329,7 @@ fn nock(pull: f32) -> Vec3 {
 }
 
 /// 弓的 5 个部件（弓自己的坐标），弦的中间（搭箭的地方）在 `nock`。
-fn bow_parts(nock: Vec3) -> [Part; 5] {
+fn bow_parts(nock: Vec3) -> [Part; BOW_BOXES] {
     let tip = upper_tip();
     let lower_tip = tip * Vec3::new(1.0, -1.0, 1.0);
     [
@@ -372,6 +386,17 @@ fn parts_vertices(
     }
 }
 
+/// 走路时四肢摆多少（弧度）：`walked` 是一共走过的水平距离，`step` 是这一步走了多远。
+/// 摆动的相位跟着走过的距离走，所以走得快摆得也快；这一步没动（不到 0.0001 格，比如顶着墙走）
+/// 就算站着，四肢是直的。怪物和玩家（第三人称）都用它。
+pub fn limb_swing(walked: f32, step: f32) -> f32 {
+    if step > MOVING_EPSILON {
+        MAX_SWING * (walked * PI / SWING_STRIDE).sin()
+    } else {
+        0.0
+    }
+}
+
 /// 两种颜色各取一半。
 fn mix(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
@@ -382,46 +407,68 @@ fn about(pivot: Vec3, rotation: Affine3A) -> Affine3A {
     Affine3A::from_translation(pivot) * rotation * Affine3A::from_translation(-pivot)
 }
 
-/// 右手里的剑的顶点（世界坐标）。`to_world` 是 `Camera::to_world()`；
-/// `progress` 是挥砍进度（0..1），没在挥时是 `None`。挥砍的角度按 sin(π·进度) 变：
+/// 右手里的剑的顶点（世界坐标）加到 `out` 后面。`to_world` 是 `Camera::to_world()`；
+/// `progress` 是挥砍进度（0..1），没在挥时是 `None`。挥砍的角度按 `swing_arc` 变：
 /// 从静止的位置劈下去，进度一半时劈得最深，再回到静止的位置。
-pub fn sword_vertices(to_world: Affine3A, progress: Option<f32>) -> Vec<EntityVertex> {
-    let chop = progress.map_or(0.0, |p| CHOP * (PI * p).sin());
+fn sword_vertices(to_world: Affine3A, progress: Option<f32>, out: &mut Vec<EntityVertex>) {
     // 从右往左：先往前倾，再往中间斜，再绕握柄往前下方劈，最后搬到右下角、换到世界坐标。
-    let hand = to_world
-        * Affine3A::from_translation(GRIP)
-        * Affine3A::from_rotation_x(-chop)
-        * Affine3A::from_rotation_z(LEAN)
-        * Affine3A::from_rotation_x(TILT);
-    let parts = sword_parts();
-    let mut out = Vec::with_capacity(parts.len() * BOX_VERTICES);
-    parts_vertices(parts, hand, &mut out);
-    out
+    parts_vertices(
+        sword_parts(),
+        sword_hand(to_world, progress) * sword_tilt(),
+        out,
+    );
 }
 
-/// 右手里的弓的顶点（世界坐标）。`to_world` 是 `Camera::to_world()`；
+/// 右手里的弓的顶点（世界坐标）加到 `out` 后面。`to_world` 是 `Camera::to_world()`；
 /// `draw` 是拉弓的程度（0..=1），没在拉时是 `None`。拉弓时弦的中间往后拉 0.25 × d，
 /// 一支箭搭在弦上（箭尾在弦的中间），跟着往后退。
-pub fn bow_vertices(to_world: Affine3A, draw: Option<f32>) -> Vec<EntityVertex> {
-    let nock = nock(draw.unwrap_or(0.0) * MAX_PULL);
+fn bow_vertices(to_world: Affine3A, draw: Option<f32>, out: &mut Vec<EntityVertex>) {
     // 从右往左：先转一点露出弓弦，再往中间斜，再搬到右下角、换到世界坐标。
-    let hand = to_world
-        * Affine3A::from_translation(BOW_GRIP)
+    let hand = bow_hand(to_world)
         * Affine3A::from_rotation_z(BOW_LEAN)
         * Affine3A::from_rotation_y(BOW_TURN);
-    let parts = bow_parts(nock);
-    let mut out = Vec::with_capacity(parts.len() * BOX_VERTICES + ARROW_VERTICES);
-    parts_vertices(parts, hand, &mut out);
+    bow_with_arrow(hand, draw, out);
+}
+
+/// 挥一下剑的弧线：挥砍进度 `progress`（0..1）从 0 变到 1 再回到 0，按 sin(π·进度) 变，
+/// 进度一半时最大；没在挥（`None`）时是 0。第一人称剑往下劈多少、第三人称右臂往上甩多少
+/// （见 figure.rs）都按它变，两边才对得上。
+fn swing_arc(progress: Option<f32>) -> f32 {
+    progress.map_or(0.0, |p| (PI * p).sin())
+}
+
+/// 第一人称握剑的那只手的坐标系（相机坐标里，原点在握柄上端）：搬到右下角，再跟着挥砍绕握柄转。
+/// 剑和手臂（见 figure.rs）都挂在它上面，所以挥剑时手和剑一起劈。
+fn sword_hand(to_world: Affine3A, progress: Option<f32>) -> Affine3A {
+    to_world
+        * Affine3A::from_translation(GRIP)
+        * Affine3A::from_rotation_x(-CHOP * swing_arc(progress))
+}
+
+/// 剑在手里的姿势：先往前倾，再往屏幕中间斜。
+fn sword_tilt() -> Affine3A {
+    Affine3A::from_rotation_z(LEAN) * Affine3A::from_rotation_x(TILT)
+}
+
+/// 第一人称握弓的那只手的坐标系：原点在握把中间，搬到右下角。
+fn bow_hand(to_world: Affine3A) -> Affine3A {
+    to_world * Affine3A::from_translation(BOW_GRIP)
+}
+
+/// 弓（拉到 `draw`）的部件经过 `transform` 加到 `out` 后面；拉着的时候弦上再搭一支箭。
+/// 第一人称（`bow_vertices`）和第三人称（figure.rs）都用它。
+fn bow_with_arrow(transform: Affine3A, draw: Option<f32>, out: &mut Vec<EntityVertex>) {
+    let nock = nock(draw.unwrap_or(0.0) * MAX_PULL);
+    parts_vertices(bow_parts(nock), transform, out);
     if draw.is_some() {
         // 箭尖在箭尾前面 0.5 格，箭尾搭在弦的中间。
         let tip = nock + Vec3::new(NOCK_SIDE, 0.0, -ARROW_LENGTH);
         parts_vertices(
             arrow_parts(),
-            hand * Affine3A::from_translation(tip),
-            &mut out,
+            transform * Affine3A::from_translation(tip),
+            out,
         );
     }
-    out
 }
 
 /// 一支箭的顶点（世界坐标）加到 `out` 后面：箭尖在 `tip`，朝着 `dir`（不用是单位向量）。
@@ -508,6 +555,18 @@ mod tests {
     use crate::camera::heading;
     use crate::collision::Aabb;
 
+    #[test]
+    fn limbs_hold_still_when_the_step_did_not_move() {
+        assert_eq!(limb_swing(0.5, 0.0), 0.0);
+        assert_eq!(limb_swing(0.5, 1e-5), 0.0);
+    }
+
+    #[test]
+    fn limbs_swing_with_the_distance_walked() {
+        assert!((limb_swing(0.5, 0.07) - MAX_SWING).abs() < 1e-5);
+        assert!(limb_swing(1.0, 0.07).abs() < 1e-5);
+    }
+
     /// 脚底在原点、面朝 −Z、四肢直着、没变红也没倒下的泥巴人。
     fn standing() -> Pose {
         Pose {
@@ -554,11 +613,11 @@ mod tests {
         out
     }
 
-    fn position(v: &EntityVertex) -> Vec3 {
+    pub(super) fn position(v: &EntityVertex) -> Vec3 {
         Vec3::from_array(v.position)
     }
 
-    fn average(points: impl Iterator<Item = Vec3>) -> Vec3 {
+    pub(super) fn average(points: impl Iterator<Item = Vec3>) -> Vec3 {
         let (sum, n) = points.fold((Vec3::ZERO, 0), |(sum, n), p| (sum + p, n + 1));
         assert!(n > 0);
         sum / n as f32
@@ -840,8 +899,15 @@ mod tests {
     // ---- 剑 ----
 
     /// 相机坐标里的剑（相机在原点，看向 −Z）。
-    fn sword(progress: Option<f32>) -> Vec<EntityVertex> {
-        sword_vertices(Affine3A::IDENTITY, progress)
+    pub(super) fn sword(progress: Option<f32>) -> Vec<EntityVertex> {
+        sword_at(Affine3A::IDENTITY, progress)
+    }
+
+    /// 相机的 `to_world` 是 `to_world` 时的剑。
+    fn sword_at(to_world: Affine3A, progress: Option<f32>) -> Vec<EntityVertex> {
+        let mut out = Vec::new();
+        sword_vertices(to_world, progress, &mut out);
+        out
     }
 
     /// 这个顶点是哪个部件的：颜色是 `bases` 之一乘上某个面的亮度，返回那个基础颜色。
@@ -937,7 +1003,7 @@ mod tests {
     fn the_sword_follows_the_camera() {
         let to_world = some_camera();
         assert!(same_positions(
-            &sword_vertices(to_world, None),
+            &sword_at(to_world, None),
             &moved(sword(None), to_world),
             1e-4
         ));
@@ -1000,8 +1066,15 @@ mod tests {
     // ---- 弓 ----
 
     /// 相机坐标里的弓（相机在原点，看向 −Z）。
-    fn bow(draw: Option<f32>) -> Vec<EntityVertex> {
-        bow_vertices(Affine3A::IDENTITY, draw)
+    pub(super) fn bow(draw: Option<f32>) -> Vec<EntityVertex> {
+        bow_at(Affine3A::IDENTITY, draw)
+    }
+
+    /// 相机的 `to_world` 是 `to_world` 时的弓。
+    fn bow_at(to_world: Affine3A, draw: Option<f32>) -> Vec<EntityVertex> {
+        let mut out = Vec::new();
+        bow_vertices(to_world, draw, &mut out);
+        out
     }
 
     /// `base` 颜色的那些部件的顶点位置。
@@ -1104,7 +1177,7 @@ mod tests {
     fn the_bow_follows_the_camera() {
         let to_world = some_camera();
         assert!(same_positions(
-            &bow_vertices(to_world, Some(0.5)),
+            &bow_at(to_world, Some(0.5)),
             &moved(bow(Some(0.5)), to_world),
             1e-4
         ));

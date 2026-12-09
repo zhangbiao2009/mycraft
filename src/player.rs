@@ -234,7 +234,17 @@ impl Player {
 
     /// 渲染用的眼睛位置：在上一步和这一步之间按 `alpha`（0..1）插值。
     pub fn interpolated_eye(&self, alpha: f32) -> Vec3 {
-        eye_above_feet(self.body.interpolated_feet(alpha))
+        eye_above_feet(self.interpolated_feet(alpha))
+    }
+
+    /// 渲染用的脚底位置（第三人称画人形用）：在上一步和这一步之间按 `alpha` 插值。
+    pub fn interpolated_feet(&self, alpha: f32) -> Vec3 {
+        self.body.interpolated_feet(alpha)
+    }
+
+    /// 玩家的身体：第三人称里手脚怎么摆，看它走了多远（`walked`、`horizontal_step`）。
+    pub fn body(&self) -> &Body {
+        &self.body
     }
 }
 

@@ -16,7 +16,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::arrows::Arrows;
-use crate::camera::Camera;
+use crate::camera::{Camera, View};
 use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
@@ -77,6 +77,8 @@ pub struct App {
     bow: Bow,
     /// 所有射出去的箭（见 arrows.rs）。和玩家、怪物一起按固定步长更新。
     arrows: Arrows,
+    /// 第一人称还是第三人称，V 切换（见 camera.rs"第三人称"）。
+    view: View,
     /// 爆炸时屏幕闪白（见 combat.rs）。每帧更新一次。
     flash: Flash,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
@@ -127,6 +129,7 @@ impl App {
             weapon: Weapon::default(),
             bow: Bow::default(),
             arrows: Arrows::default(),
+            view: View::default(),
             flash: Flash::default(),
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
@@ -303,6 +306,10 @@ impl ApplicationHandler for App {
                         self.weapon = self.weapon.toggle();
                         log::info!("Weapon: {}", self.weapon.name());
                     }
+                    KeyCode::KeyV => {
+                        self.view = self.view.toggle();
+                        log::info!("View: {}", self.view.name());
+                    }
                     KeyCode::F1 if renderer.supports_wireframe() => {
                         toggle(&mut self.debug.wireframe, "Wireframe");
                     }
@@ -434,19 +441,42 @@ impl ApplicationHandler for App {
                     self.player.chunk(),
                 );
                 // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
+                // 第三人称时画面从眼睛后面看过来，身后有墙就拉近（瞄准还是从眼睛，见 camera.rs）。
                 let alpha = self.timestep.alpha();
                 self.camera
                     .set_position(self.player.interpolated_eye(alpha));
+                self.camera
+                    .set_view(self.view, |pos| self.world.is_solid(pos));
                 // 箭和怪物拼进同一个顶点数组，一次画完。
                 let mut entities = self.mobs.vertices(alpha);
                 self.arrows.vertices(alpha, &mut entities);
+                let held = match self.weapon {
+                    Weapon::Sword => model::Held::Sword(self.sword.progress()),
+                    Weapon::Bow => model::Held::Bow(self.bow.draw()),
+                };
+                match self.view {
+                    // 第一人称：右下角拿着武器的手，跟着这一帧的相机（插值以后的位置）走。
+                    View::First => {
+                        renderer.set_hand(&model::hand_vertices(self.camera.to_world(), held));
+                    }
+                    // 第三人称：整个人和怪物一起画在世界里，右下角什么也不画。
+                    View::Third => {
+                        let figure = model::Figure {
+                            feet: self.player.interpolated_feet(alpha),
+                            yaw: self.camera.yaw(),
+                            pitch: self.camera.pitch(),
+                            swing: {
+                                let body = self.player.body();
+                                model::limb_swing(body.walked(), body.horizontal_step())
+                            },
+                            held,
+                            camera_back: self.camera.back(),
+                        };
+                        model::figure_vertices(&figure, &mut entities);
+                        renderer.set_hand(&[]);
+                    }
+                }
                 renderer.set_mobs(&entities);
-                // 右手里的剑或弓跟着这一帧的相机（插值以后的位置）走。
-                let to_world = self.camera.to_world();
-                renderer.set_hand(&match self.weapon {
-                    Weapon::Sword => model::sword_vertices(to_world, self.sword.progress()),
-                    Weapon::Bow => model::bow_vertices(to_world, self.bow.draw()),
-                });
                 // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());

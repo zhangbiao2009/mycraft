@@ -14,9 +14,36 @@
 //!   GPU 会自动把结果除以 w（透视除法），得到 NDC。
 //!
 //! 两个矩阵乘在一起就是 `view_proj`，每帧传给 shader 一次。
+//!
+//! ## 第三人称（M9g）
+//!
+//! 按 V 切到第三人称：相机退到眼睛正后方（沿视线的反方向）4 格，从背后看着整个人。
+//!
+//! ```text
+//!   相机 ●─ ─ ─ ─ ─ ─ ─ ─●眼睛 ─────────► 视线
+//!         ←── back = 4 ──→
+//! ```
+//!
+//! 相机的 `position` 还是**眼睛**，只是画画面时从 `position − 视线 × back` 看过去。
+//! 这样挖方块、放方块、砍怪、射箭这些"从眼睛沿视线"的事一行都不用改；
+//! 相机又正好在这条视线上，所以屏幕中间的准星还是对着同一个地方。
+//!
+//! 身后有墙时，相机不能退到墙后面去，分两步：
+//! 1. 从眼睛往身后打一条射线（和准星选方块是同一个 DDA），碰到实心方块就先停在它的表面上；
+//! 2. 再一点一点往眼睛拉（每次 0.05 格），直到相机周围边长 0.5 的小方盒（往各个方向 0.25 格）
+//!    里一个实心方块也没有。最近拉到眼睛上。
+//!
+//! 只沿射线留一段距离不够：斜着贴墙、在 1 格宽的隧道里斜着看时，射线擦着墙走，
+//! 停下的地方离墙面其实只有几厘米。近裁剪面在相机前面 0.1 格，它的四个角往旁边、往上下
+//! 还要伸出去 0.17 格左右（宽屏更多），就伸进墙里了：屏幕上一大块是墙后面的天空和山洞。
+//! 小方盒把近裁剪面整个包在里面（21:9 的宽屏，四个角离相机也只有 0.2 格），
+//! 方盒里没有实心方块，近裁剪面就不会碰到墙，不管从哪个方向看。
 
 use glam::camera::rh;
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, IVec3, Mat4, Vec3};
+
+use crate::collision::{Aabb, overlaps_solid};
+use crate::raycast::raycast_with_distance;
 
 /// 鼠标灵敏度：鼠标移动 1 个单位，视角转多少弧度。手感参数，可以随意调。
 const MOUSE_SENSITIVITY: f32 = 0.002;
@@ -25,6 +52,12 @@ const FOV_Y: f32 = 70f32.to_radians();
 /// 近裁剪面和远裁剪面：比 near 更近、比 far 更远的东西都不画。
 const Z_NEAR: f32 = 0.1;
 const Z_FAR: f32 = 1000.0;
+/// 第三人称时相机在眼睛后面多远（格）。
+const THIRD_PERSON_BACK: f32 = 4.0;
+/// 相机周围要空出多大（格，往各个方向）：近裁剪面的四个角都在这个范围里（见模块注释"第三人称"）。
+const CLEARANCE: f32 = 0.25;
+/// 相机碰到墙以后，每次往眼睛拉多少（格）。
+const PULL_STEP: f32 = 0.05;
 /// pitch 的上下限。到了正 90° 时，视线和"上"方向（+Y）平行，
 /// view 矩阵就算不出哪边是左、哪边是右，画面会突然翻转。所以停在 89°。
 const MAX_PITCH: f32 = 89f32.to_radians();
@@ -36,12 +69,62 @@ pub fn heading(yaw: f32) -> Vec3 {
     Vec3::new(sin_yaw, 0.0, -cos_yaw)
 }
 
+/// 从哪儿看：第一人称（从眼睛看，开局）还是第三人称（从身后看）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    First,
+    Third,
+}
+
+impl View {
+    /// 按 V：换成另一种。
+    pub fn toggle(self) -> View {
+        match self {
+            View::First => View::Third,
+            View::Third => View::First,
+        }
+    }
+
+    /// 日志里用的名字。
+    pub fn name(self) -> &'static str {
+        match self {
+            View::First => "first person",
+            View::Third => "third person",
+        }
+    }
+}
+
+/// 第三人称时相机该退到眼睛后面多远（见模块注释"第三人称"）：身后什么都没有就是 4 格；
+/// 有实心方块挡着，就从它的表面往眼睛拉，直到相机周围 0.25 格以内没有实心方块（最近就在眼睛上）。
+/// `look` 是视线方向。
+fn third_person_back(eye: Vec3, look: Vec3, is_solid: impl Fn(IVec3) -> bool) -> f32 {
+    let mut back = raycast_with_distance(eye, -look, THIRD_PERSON_BACK, &is_solid)
+        .map_or(THIRD_PERSON_BACK, |(_, distance)| distance);
+    let crowded = |back: f32| {
+        let camera = eye - look * back;
+        let room = Aabb {
+            min: camera,
+            max: camera,
+        }
+        .expand(CLEARANCE);
+        overlaps_solid(&room, &is_solid)
+    };
+    while back > 0.0 && crowded(back) {
+        back = (back - PULL_STEP).max(0.0);
+    }
+    back
+}
+
 pub struct Camera {
+    /// 眼睛的位置。第三人称时画面从它后面 `back` 格看过来，但瞄准还是从这里。
     position: Vec3,
     /// 水平转角（弧度）。0 表示看向 -Z，增大表示向右转。
     yaw: f32,
     /// 俯仰角（弧度）。0 表示平视，正值抬头，负值低头。
     pitch: f32,
+    /// 画画面时相机在眼睛后面多远（格）：第一人称是 0。
+    back: f32,
 }
 
 impl Camera {
@@ -50,6 +133,7 @@ impl Camera {
             position,
             yaw,
             pitch: pitch.clamp(-MAX_PITCH, MAX_PITCH),
+            back: 0.0,
         }
     }
 
@@ -74,6 +158,26 @@ impl Camera {
         self.yaw
     }
 
+    /// 俯仰角（弧度）。第三人称里人形的头跟着它上下转。
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    /// 画画面时相机在眼睛后面多远（格）：第一人称是 0。
+    pub fn back(&self) -> f32 {
+        self.back
+    }
+
+    /// 按 `view` 决定画画面时相机退到眼睛后面多远（见模块注释"第三人称"）：
+    /// 第一人称不退，第三人称往身后退，碰到 `is_solid` 的方块就停在它前面。
+    /// 眼睛（`set_position`）或视线（`rotate`）变了以后、画画面以前调用。
+    pub fn set_view(&mut self, view: View, is_solid: impl Fn(IVec3) -> bool) {
+        self.back = match view {
+            View::First => 0.0,
+            View::Third => third_person_back(self.position, self.forward(), is_solid),
+        };
+    }
+
     /// 视线方向（单位向量）。射线拾取也沿这个方向。
     ///
     /// 先在水平面上按 yaw 转（yaw = 0 时是 (0, 0, -1)），再按 pitch 抬高或压低。
@@ -94,7 +198,9 @@ impl Camera {
 
     /// view 矩阵和 projection 矩阵的乘积。`aspect` 是窗口的宽 / 高。
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y);
+        // 第三人称时从眼睛后面 `back` 格看过来，看的方向不变。
+        let forward = self.forward();
+        let view = rh::view::look_to_mat4(self.position - forward * self.back, forward, Vec3::Y);
         // wgpu 的 NDC 约定：深度范围 0..1，Y 轴向上。glam 0.34 按图形 API 提供了三种投影矩阵：
         // - `opengl`：深度 -1..1。用在 wgpu 上，近处的一半深度范围会被裁掉；
         // - `vulkan`：深度 0..1，但 Y 向下。wgpu 已经在内部替 Vulkan 翻转了 Y，再用它画面会上下颠倒；
@@ -109,6 +215,121 @@ impl Camera {
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    #[test]
+    fn view_toggles_between_first_and_third_person() {
+        assert_eq!(View::default(), View::First);
+        assert_eq!(View::First.toggle(), View::Third);
+        assert_eq!(View::Third.toggle(), View::First);
+        assert_eq!(View::Third.name(), "third person");
+    }
+
+    #[test]
+    fn third_person_looks_at_the_eye_from_behind() {
+        let eye = Vec3::new(3.0, 70.0, -2.0);
+        let mut cam = Camera::new(eye, 0.7, -0.3);
+        cam.set_view(View::Third, |_| false);
+        assert_eq!(cam.position(), eye);
+        let clip = cam.view_proj(1.6) * eye.extend(1.0);
+        assert!((clip.w - 4.0).abs() < 1e-3, "{}", clip.w);
+        assert!((clip.x / clip.w).abs() < 1e-4 && (clip.y / clip.w).abs() < 1e-4);
+        // 切回第一人称：又从眼睛看出去，眼睛前面 1 格的点离相机 1 格。
+        cam.set_view(View::First, |_| false);
+        let ahead = cam.view_proj(1.6) * (eye + cam.forward()).extend(1.0);
+        assert!((ahead.w - 1.0).abs() < 1e-3, "{}", ahead.w);
+    }
+
+    #[test]
+    fn with_nothing_behind_the_camera_backs_off_4() {
+        let back = third_person_back(Vec3::new(0.5, 70.0, 0.5), Vec3::NEG_Z, |_| false);
+        assert_eq!(back, 4.0);
+    }
+
+    #[test]
+    fn the_camera_stops_short_of_a_wall_behind() {
+        // 往 −Z 看，身后（+Z）z = 2 那一层是墙，表面在 z = 2，离眼睛 1.5 格。
+        // 相机周围要空出 0.25 格：最远退到 1.25 格（按 0.05 格一步拉回来）。
+        let back = third_person_back(Vec3::new(0.5, 70.5, 0.5), Vec3::NEG_Z, |p| p.z == 2);
+        assert!((1.2..=1.25 + 1e-4).contains(&back), "{back}");
+    }
+
+    #[test]
+    fn a_wall_right_behind_puts_the_camera_at_the_eye() {
+        let back = third_person_back(Vec3::new(0.5, 70.5, 0.8), Vec3::NEG_Z, |p| p.z == 1);
+        assert_eq!(back, 0.0);
+    }
+
+    #[test]
+    fn looking_up_the_camera_stops_above_the_ground() {
+        // 地面的顶面在 y = 10，眼睛高出 1.62；抬头 80°，身后的方向是往下斜着的。
+        let eye = Vec3::new(0.5, 11.62, 0.5);
+        let cam = Camera::new(eye, 0.0, 80f32.to_radians());
+        let back = third_person_back(eye, cam.forward(), |p| p.y <= 9);
+        assert!(back < THIRD_PERSON_BACK);
+        assert!((eye - cam.forward() * back).y >= 10.0);
+    }
+
+    /// 第三人称时近裁剪面的四个角（世界坐标），窗口的宽 / 高是 `aspect`。
+    /// 眼睛的相机坐标里，真正的相机在 (0, 0, back)，近裁剪面在它前面 Z_NEAR 格。
+    fn near_corners(cam: &Camera, aspect: f32) -> [Vec3; 4] {
+        let half_height = Z_NEAR * (FOV_Y / 2.0).tan();
+        let half_width = half_height * aspect;
+        [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].map(|(sx, sy)| {
+            cam.to_world().transform_point3(Vec3::new(
+                sx * half_width,
+                sy * half_height,
+                cam.back - Z_NEAR,
+            ))
+        })
+    }
+
+    /// 在 `is_solid` 的世界里，眼睛在 `eye`，往各个方向看（yaw、pitch 的度数）：
+    /// 第三人称的近裁剪面一个角也不能在实心方块里（不然就看到墙后面去了）。
+    fn assert_near_plane_stays_in_air(
+        eye: Vec3,
+        yaws: impl Iterator<Item = i32> + Clone,
+        pitches: impl Iterator<Item = i32> + Clone,
+        is_solid: impl Fn(IVec3) -> bool + Copy,
+    ) {
+        for yaw in yaws {
+            for pitch in pitches.clone() {
+                let mut cam =
+                    Camera::new(eye, (yaw as f32).to_radians(), (pitch as f32).to_radians());
+                cam.set_view(View::Third, is_solid);
+                for corner in near_corners(&cam, 21.0 / 9.0) {
+                    assert!(
+                        !is_solid(corner.floor().as_ivec3()),
+                        "yaw {yaw}°, pitch {pitch}°: back {}, corner {corner}",
+                        cam.back
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_a_tunnel_the_near_plane_never_enters_the_walls() {
+        // 1 格宽、2 格高、沿 z 方向的隧道：只有 x = 0、y = 10 和 11 是空的。脚底在 y = 10。
+        let tunnel = |p: IVec3| !(p.x == 0 && (p.y == 10 || p.y == 11));
+        assert_near_plane_stays_in_air(
+            Vec3::new(0.5, 11.62, 0.5),
+            (-40..=40).step_by(2),
+            (-60..=60).step_by(3),
+            tunnel,
+        );
+    }
+
+    #[test]
+    fn beside_a_wall_the_near_plane_never_enters_it() {
+        // x ≥ 1 是墙，y ≤ 9 是地面；人贴着墙站（身体宽 0.6，眼睛离墙 0.3 格）。
+        let wall = |p: IVec3| p.x >= 1 || p.y <= 9;
+        assert_near_plane_stays_in_air(
+            Vec3::new(0.7, 11.62, 0.5),
+            (-90..=90).step_by(1),
+            (-60..=60).step_by(5),
+            wall,
+        );
+    }
 
     #[test]
     fn looks_down_negative_z_by_default() {

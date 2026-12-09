@@ -71,6 +71,8 @@ pub struct Body {
     on_ground: bool,
     /// 击退带来的额外水平速度（y 总是 0），按指数衰减。
     knockback: Vec3,
+    /// 一共走过（飞过）的水平距离（格）。四肢摆动的相位跟着它走（见 `mobs::model::limb_swing`）。
+    walked: f32,
     half_width: f32,
     height: f32,
 }
@@ -84,6 +86,7 @@ impl Body {
             vertical_speed: 0.0,
             on_ground: false,
             knockback: Vec3::ZERO,
+            walked: 0.0,
             half_width: width / 2.0,
             height,
         }
@@ -121,9 +124,15 @@ impl Body {
         self.previous_feet.lerp(self.feet, alpha)
     }
 
-    /// 这一步走了多远：这一步走完的位置 − 开始时（`begin_step`）的位置。
-    pub fn step_displacement(&self) -> Vec3 {
-        self.feet - self.previous_feet
+    /// 这一步在水平方向走了多远（格）：这一步走完的位置 − 开始时（`begin_step`）的位置。
+    /// 它几乎是 0 时就算站着，四肢不摆。
+    pub fn horizontal_step(&self) -> f32 {
+        (self.feet - self.previous_feet).with_y(0.0).length()
+    }
+
+    /// 一共走过（飞过）的水平距离（格）：被墙挡住、直直往下掉都不算。
+    pub fn walked(&self) -> f32 {
+        self.walked
     }
 
     /// 一步物理开始前调用：记下现在的位置，渲染时从这里插值到这一步走完的位置。
@@ -154,6 +163,7 @@ impl Body {
             is_solid,
         );
         self.feet += moved.offset;
+        self.walked += moved.offset.with_y(0.0).length();
         self.on_ground = moved.blocked.y && self.vertical_speed < 0.0;
         if moved.blocked.y {
             self.vertical_speed = 0.0;
@@ -164,6 +174,7 @@ impl Body {
     /// 飞行：直接挪 `displacement`，没有重力、没有碰撞。
     pub fn fly(&mut self, displacement: Vec3) {
         self.feet += displacement;
+        self.walked += displacement.with_y(0.0).length();
     }
 
     /// 被打了：额外的水平速度 `push`（y 不用），竖直速度直接设成 `up`，离开地面。
@@ -221,6 +232,39 @@ mod tests {
         }
         assert!(body.on_ground());
         body
+    }
+
+    #[test]
+    fn walking_adds_up_the_horizontal_distance() {
+        let mut body = standing(0.5);
+        assert_eq!(body.walked(), 0.0);
+        for _ in 0..60 {
+            body.walk(Vec3::new(3.0, 0.0, 4.0), false, DT, ground);
+        }
+        // 1 秒、5 格/秒。
+        assert!((body.walked() - 5.0).abs() < 1e-3, "{}", body.walked());
+    }
+
+    #[test]
+    fn falling_and_walking_into_a_wall_walk_nowhere() {
+        let mut body = Body::new(Vec3::new(0.5, 70.0, 0.5), 0.6, 1.8);
+        for _ in 0..60 {
+            // x = 1 那一列是墙：往 +X 走一点就被挡住。
+            body.walk(Vec3::X * 3.0, false, DT, |p| ground(p) || p.x == 1);
+        }
+        let blocked = body.walked();
+        assert!(blocked < 0.3, "{blocked}");
+        for _ in 0..30 {
+            body.walk(Vec3::X * 3.0, false, DT, |p| ground(p) || p.x == 1);
+        }
+        assert_eq!(body.walked(), blocked);
+    }
+
+    #[test]
+    fn flying_adds_up_only_the_horizontal_part() {
+        let mut body = Body::new(Vec3::ZERO, 0.6, 1.8);
+        body.fly(Vec3::new(3.0, 7.0, -4.0));
+        assert_eq!(body.walked(), 5.0);
     }
 
     #[test]

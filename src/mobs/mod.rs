@@ -82,7 +82,7 @@
 
 pub mod model;
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 use glam::{IVec3, Vec3};
 
@@ -124,12 +124,6 @@ const FUSE_TIME: f32 = 1.5;
 const FLASH_PERIOD: f32 = 0.2;
 /// 爆炸前身体变到多大（倍）。
 const MAX_SWELL: f32 = 1.2;
-/// 一步里水平移动超过这么多格才算"在走"（四肢摆不摆用它判断）。
-const MOVING_EPSILON: f32 = 1e-4;
-/// 走路时四肢最多摆多少（弧度）。
-const MAX_SWING: f32 = 0.6;
-/// 走多远（格）四肢摆半个周期（从往前摆到往后摆）。
-const SWING_STRIDE: f32 = 1.0;
 
 /// 每隔多久（秒）试一次生成。
 const SPAWN_INTERVAL: f32 = 2.0;
@@ -250,8 +244,6 @@ struct Mob {
     body: Body,
     /// 面朝的方向，和相机同一个约定：`camera::heading(yaw)` 是前方。
     yaw: f32,
-    /// 一共走过的水平距离。四肢摆动的相位跟着它走（见 model.rs）。
-    walked: f32,
     behavior: Behavior,
     /// 上一步想往前走却被方块挡住了：这一步着地时起跳。
     bumped: bool,
@@ -281,7 +273,6 @@ impl Mob {
             kind,
             body: Body::new(feet, width, height),
             yaw: 0.0,
-            walked: 0.0,
             behavior: Behavior::DECIDE_NOW,
             bumped: false,
             cooldown: 0.0,
@@ -350,13 +341,7 @@ impl Mob {
     /// 画这个怪物用的姿势：位置在上一步和这一步之间按 `alpha`（0..1）插值，画面才平滑。
     /// 四肢摆动的相位跟着走过的距离走，所以走得快摆得也快，站着时四肢是直的。
     fn pose(&self, alpha: f32) -> Pose {
-        // 这一步没动（水平移动不到 0.0001 格）就算站着。
-        let moving = horizontal(self.body.step_displacement()).length() > MOVING_EPSILON;
-        let swing = if moving {
-            MAX_SWING * (self.walked * PI / SWING_STRIDE).sin()
-        } else {
-            0.0
-        };
+        let swing = model::limb_swing(self.body.walked(), self.body.horizontal_step());
         // 倒下的时候一直是红的，四肢不摆（就算被击退推着滑）。
         let (red, fall, swing) = match self.dying {
             Some(time) => (true, (time / FALL_TIME).min(1.0), 0.0),
@@ -427,7 +412,6 @@ impl Mob {
         }
 
         let blocked = self.body.walk(velocity, self.bumped, dt, is_solid);
-        self.walked += horizontal(self.body.step_displacement()).length();
         self.bumped = (blocked.x || blocked.z) && velocity != Vec3::ZERO;
 
         if self.exploded() {
@@ -746,7 +730,7 @@ mod tests {
     use crate::combat::{SWORD_REACH, sword_reach};
     use crate::player::{MoveInput, spawn_point};
     use glam::IVec2;
-    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+    use std::f32::consts::FRAC_PI_2;
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
 
@@ -923,21 +907,26 @@ mod tests {
     #[test]
     fn a_standing_mudling_has_straight_limbs() {
         let mut mob = mudling_at(0.5, 0.5);
-        mob.walked = 1.23;
-        mob.behavior = Behavior::Wander {
-            left: 5.0,
-            velocity: Vec3::ZERO,
+        let wander = |mob: &mut Mob, speed: f32, steps: usize| {
+            mob.behavior = Behavior::Wander {
+                left: 5.0,
+                velocity: Vec3::X * speed,
+            };
+            for _ in 0..steps {
+                mob.step(None, &mut Rng::new(1), DT, ground);
+            }
         };
-        mob.step(None, &mut Rng::new(1), DT, ground);
+        // 以 1.2 格/秒走 24 步（每步 0.02 格，一共 0.48 格），再站住：走过的距离不是 0，四肢也是直的。
+        wander(&mut mob, 1.2, 24);
+        wander(&mut mob, 0.0, 1);
         assert_eq!(mob.pose(1.0).swing, 0.0);
-        // 走着的时候按走过的距离摆：这一步以 1.2 格/秒走了 0.02 格，一共 1.25 格，
-        // 摆到 0.6 × sin(1.25π) = −0.6 × sin(π/4)。
-        mob.behavior = Behavior::Wander {
-            left: 5.0,
-            velocity: Vec3::X * 1.2,
-        };
-        mob.step(None, &mut Rng::new(1), DT, ground);
-        assert!((mob.pose(1.0).swing + 0.6 * FRAC_PI_4.sin()).abs() < 1e-3);
+        // 再走一步，一共 0.5 格：按走过的距离摆，摆到 0.6 × sin(0.5π) = 0.6。
+        wander(&mut mob, 1.2, 1);
+        assert!(
+            (mob.pose(1.0).swing - 0.6).abs() < 1e-3,
+            "{}",
+            mob.pose(1.0).swing
+        );
     }
 
     #[test]

@@ -244,12 +244,12 @@ impl Renderer {
         }
     }
 
-    /// 换上这一帧所有怪物的顶点（世界坐标，见 mobs/model.rs）。
+    /// 换上这一帧所有怪物的顶点（世界坐标，见 mobs/model/mod.rs）。
     pub fn set_mobs(&mut self, vertices: &[EntityVertex]) {
         self.entities.set_mobs(&self.device, &self.queue, vertices);
     }
 
-    /// 换上这一帧右手里的武器的顶点（已经换到世界坐标，见 `mobs::model::sword_vertices`、`bow_vertices`）。
+    /// 换上这一帧右手里的武器的顶点（已经换到世界坐标，见 `mobs::model::hand_vertices`）。
     pub fn set_hand(&mut self, vertices: &[EntityVertex]) {
         self.entities.set_hand(&self.device, &self.queue, vertices);
     }
@@ -491,7 +491,7 @@ impl Renderer {
             self.overlay.draw(&mut pass);
         }
         {
-            // 第二个 pass：右手里的剑或弓，和盖在最上面的闪屏、心。
+            // 第二个 pass：第一人称右手里的剑或弓（和手），和盖在最上面的闪屏、心。第三人称时手是空的，只画闪屏和心。
             // 颜色 load = Load：接着第一个 pass 画好的画面往上画，不清屏。
             // 深度照样重新清成 1.0（见 `begin_pass`）。剑和弓离眼睛 0.5–1.3 格，比玩家身体的半宽（0.3）远得多，
             // 贴着墙站时，武器的一大半其实在墙"里面"；要是还用方块留下的深度，这一半就被墙挡住了。
