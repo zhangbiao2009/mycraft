@@ -32,13 +32,14 @@
 //!
 //! ## 生成和消失（`Mobs`）
 //!
-//! 怪物开着时每 3 秒试一次：不到 6 个，就在玩家周围水平 20–36 格的随机一列找生成点。
+//! 怪物开着时每 2 秒试一次：不到 10 个，就在玩家周围水平 20–36 格的随机一列找生成点。
 //! 那一列要有网格、最高的方块要是天然的地面（草、土、沙子、石头），不然这一次就不生成。
 //! 离玩家水平超过 80 格、或者所在的区块卸载了（没有网格）的怪物直接移除。
 //!
 //! 玩家复活时，移除复活点 16 格以内的怪物，免得一复活就被围住。
-//! "复活"这件事发生在 `player::update` 里面，`Mobs` 看不到，所以每一步记下玩家是不是死着：
-//! 上一步还死着、这一步活了，就是刚复活。
+//! "复活"是玩家在死亡画面上点击时发生的（`Player::request_respawn`），`Mobs` 不知道，
+//! 所以每一步记下玩家是不是死着：上一步还死着、这一步活了，就是刚复活。
+//! 这样不管以后复活从哪里触发，这里都不用改。
 //!
 //! ## 火药桶的引信
 //!
@@ -88,7 +89,7 @@ use crate::world::block::Block;
 use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB, Pose};
 
 /// 同时最多有几个怪物。
-const MAX_MOBS: usize = 6;
+const MAX_MOBS: usize = 10;
 /// 游荡时走路的速度（格/秒）。
 const WANDER_SPEED: f32 = 1.2;
 /// 玩家在这个水平距离以内时开始追。
@@ -123,7 +124,7 @@ const MAX_SWING: f32 = 0.6;
 const SWING_STRIDE: f32 = 1.0;
 
 /// 每隔多久（秒）试一次生成。
-const SPAWN_INTERVAL: f32 = 3.0;
+const SPAWN_INTERVAL: f32 = 2.0;
 /// 生成点离玩家的水平距离范围（格）：太近会凭空出现在眼前，太远还没走过来就被移除了。
 const SPAWN_MIN: f32 = 20.0;
 const SPAWN_MAX: f32 = 36.0;
@@ -598,7 +599,7 @@ impl Mobs {
         out
     }
 
-    /// 走一个物理步：在 `player::update` 之后调用（要看到玩家这一步有没有复活）。
+    /// 走一个物理步，在 `player::update` 之后调用（怪物追的是玩家这一步走到的位置）。
     /// 返回这一步爆炸的火药桶的中心（大多数时候是空的）：炸方块由调用方去做。
     pub fn update(&mut self, world: &World, player: &mut Player, dt: f32) -> Vec<Vec3> {
         for (_, age) in &mut self.blasts {
@@ -1512,29 +1513,36 @@ mod tests {
     }
 
     #[test]
-    fn mudlings_appear_at_most_one_per_3_seconds_and_never_more_than_6() {
+    fn mobs_appear_at_most_one_per_2_seconds_up_to_10() {
         let world = world();
         let mut player = flying_player(&world);
         let mut mobs = Mobs::new(1);
-        let mut last_spawn: Option<usize> = None;
-        let mut previous = 0;
+        let (mut last_spawn, mut previous, mut peak) = (None::<usize>, 0, 0);
+        let mut closest = usize::MAX;
         for i in 0..120 * 60 {
             mobs.update(&world, &mut player, DT);
             let count = mobs.count();
-            assert!(count <= MAX_MOBS, "{count} mobs");
-            if i < 179 {
+            assert!(count <= 10, "{count} mobs");
+            if i < 119 {
                 assert_eq!(count, 0, "step {i}");
             }
             if count > previous {
                 assert_eq!(count, previous + 1, "step {i}");
                 if let Some(last) = last_spawn {
-                    assert!(i - last >= 179, "spawns at {last} and {i}");
+                    assert!(i - last >= 119, "spawns at {last} and {i}");
+                    closest = closest.min(i - last);
                 }
                 last_spawn = Some(i);
             }
+            peak = peak.max(count);
             previous = count;
         }
-        assert!(last_spawn.is_some(), "nothing spawned in 120 s");
+        assert_eq!(peak, 10, "the cap is never reached");
+        // 有连着两次都找到生成点的时候：最近的两次只隔 2 秒。
+        assert!(
+            closest <= 121,
+            "the closest two spawns are {closest} steps apart"
+        );
     }
 
     #[test]
@@ -1699,6 +1707,8 @@ mod tests {
         };
         let mut steps = 0;
         loop {
+            // 和游戏里一样：点击发生在两个物理步之间，先请求复活，再走一步。
+            player.request_respawn();
             crate::player::update(&mut player, &world, &STILL, 0.0, DT);
             mobs.update(&world, &mut player, DT);
             if !player.health().is_dead() {
@@ -1711,7 +1721,7 @@ mod tests {
             );
             assert_eq!(within_16(&mobs, &player), 2, "step {steps}");
             steps += 1;
-            assert!(steps <= 4 * 60, "never respawned");
+            assert!(steps <= 2 * 60, "never respawned");
         }
 
         assert_eq!(player.health().points(), 20);

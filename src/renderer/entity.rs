@@ -1,6 +1,6 @@
 //! 怪物和剑的管线和顶点缓冲。
 //!
-//! 怪物很少（最多 6 个，每个 288 个顶点），每帧在 CPU 上把所有怪物拼成一个顶点数组
+//! 怪物很少（十来个，每个最多 288 个顶点），每帧在 CPU 上把所有怪物拼成一个顶点数组
 //! （见 mobs/model.rs），整个写进一个顶点缓冲，一次 draw call 画完。
 //! 不用实例化，也不做视锥剔除：省下的那点 GPU 时间抵不上多写的代码。
 //!
@@ -10,8 +10,9 @@
 use crate::mobs::model::EntityVertex;
 use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
-/// 一开始的顶点缓冲能放多少个顶点。6 个泥巴人是 6 × 288 = 1728 个，平时不用再换。
-const INITIAL_VERTICES: usize = 2048;
+/// 一开始的顶点缓冲能放多少个顶点。十来只怪（每只最多 288 个）放得下，平时不用再换；
+/// 放不下时 `Batch::set` 会换一个更大的。
+const INITIAL_VERTICES: usize = 4096;
 
 /// 一份每帧重写的顶点：一个顶点缓冲，和这一帧里面有几个顶点。
 struct Batch {

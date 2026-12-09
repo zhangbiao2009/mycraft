@@ -58,15 +58,17 @@ pub(super) const BOX_VERTICES: usize = 36;
 pub(super) const MAX_VERTICES_PER_MOB: usize = 8 * BOX_VERTICES;
 
 /// 泥巴人的颜色（线性值，surface 是 sRGB 格式，输出时 GPU 会换算）。
-/// 泥：sRGB (110, 78, 48)；腿深一点：(90, 62, 38)；眼睛是发光的橙色：(255, 150, 30)。
-const MUD: [f32; 3] = [0.156, 0.076, 0.030];
-const LEG: [f32; 3] = [0.102, 0.048, 0.019];
+/// 黑灰色的泥：sRGB (60, 58, 62)；腿深一点：(40, 38, 42)；眼睛是发光的橙色：(255, 150, 30)。
+/// 原来是泥土褐色，和土、树干几乎一个颜色，远处看不出来；黑灰色在草地、土、沙子、石头上都是最暗的一块。
+const MUD: [f32; 3] = [0.045, 0.042, 0.048];
+const LEG: [f32; 3] = [0.021, 0.019, 0.023];
 const EYE: [f32; 3] = [1.0, 0.305, 0.013];
 
-/// 火药桶的颜色（线性值）：桶身木色 sRGB (150, 100, 55)，腿深一点 (100, 65, 35)，
+/// 火药桶的颜色（线性值）：桶身刷了红漆 sRGB (180, 35, 30)，腿深红 (110, 25, 22)，
 /// 铁箍深灰 (60, 60, 65)，引信近黑 (40, 35, 30)，眼睛白色（不变暗）。
-const WOOD: [f32; 3] = [0.305, 0.127, 0.038];
-const KEG_LEG: [f32; 3] = [0.127, 0.053, 0.017];
+/// 地上没有这么红的方块，远处一眼就能认出来。
+const RED_PAINT: [f32; 3] = [0.456, 0.017, 0.013];
+const KEG_LEG: [f32; 3] = [0.156, 0.0097, 0.008];
 const IRON: [f32; 3] = [0.045, 0.045, 0.053];
 const FUSE: [f32; 3] = [0.021, 0.017, 0.013];
 const KEG_EYE: [f32; 3] = [1.0, 1.0, 1.0];
@@ -189,7 +191,7 @@ fn mudling(swing: f32) -> [Part; 8] {
     ]
 }
 
-/// 火药桶的 8 个部件：竖着的木桶，两圈铁箍，两条短腿，顶上一根引信，正面两只白眼睛。
+/// 火药桶的 8 个部件：竖着的红漆木桶，两圈铁箍，两条短腿，顶上一根引信，正面两只白眼睛。
 /// 铁箍和眼睛比桶身往外凸 0.02 格：贴在同一个平面上会 z-fighting。
 fn keg(swing: f32) -> [Part; 8] {
     [
@@ -207,7 +209,7 @@ fn keg(swing: f32) -> [Part; 8] {
             -swing,
             KEG_LEG,
         ),
-        Part::fixed([-0.4, 0.25, -0.4], [0.4, 1.05, 0.4], WOOD),
+        Part::fixed([-0.4, 0.25, -0.4], [0.4, 1.05, 0.4], RED_PAINT),
         Part::fixed([-0.42, 0.38, -0.42], [0.42, 0.46, 0.42], IRON),
         Part::fixed([-0.42, 0.84, -0.42], [0.42, 0.92, 0.42], IRON),
         Part::fixed([-0.03, 1.05, -0.03], [0.03, 1.2, 0.03], FUSE),
@@ -520,12 +522,42 @@ mod tests {
         assert!(tops > 0 && sides > 0);
     }
 
+    /// 线性颜色换回 sRGB 的 0..255（surface 输出时 GPU 做的就是这个换算）。
+    fn srgb(linear: [f32; 3]) -> [i32; 3] {
+        linear.map(|c| {
+            let s = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0).round() as i32
+        })
+    }
+
+    /// `color` 的每个通道和 sRGB 的 `expected` 最多差 1。
+    fn assert_srgb(color: [f32; 3], expected: [i32; 3]) {
+        let actual = srgb(color);
+        assert!(
+            (0..3).all(|i| (actual[i] - expected[i]).abs() <= 1),
+            "sRGB {actual:?}, expected {expected:?}"
+        );
+    }
+
+    /// 部件用哪个颜色常量，别的测试已经核对过（头顶等于 `MUD`、桶身顶面等于 `RED_PAINT`）；
+    /// 这里只管常量本身在屏幕上是什么颜色。
+    #[test]
+    fn mudlings_are_dark_grey_with_orange_eyes() {
+        assert_srgb(MUD, [60, 58, 62]);
+        assert_srgb(LEG, [40, 38, 42]);
+        assert_srgb(EYE, [255, 150, 30]);
+    }
+
     #[test]
     fn a_red_mudling_is_red_all_over() {
         let reddish =
             |v: &EntityVertex| v.color[0] > 5.0 * v.color[1] && v.color[0] > 5.0 * v.color[2];
         assert!(pose_with(true, 0.0).iter().all(reddish));
-        // 对照：不红的时候，泥的颜色红绿只差两倍，不是每个顶点都满足。
+        // 对照：不红的时候，黑灰色的身体三个通道差不多，橙色的眼睛红绿也只差三倍多，都不满足。
         assert!(!pose_with(false, 0.0).iter().all(reddish));
     }
 
@@ -569,6 +601,13 @@ mod tests {
     }
 
     #[test]
+    fn kegs_are_painted_red_with_dark_iron_hoops() {
+        assert_srgb(RED_PAINT, [180, 35, 30]);
+        assert_srgb(KEG_LEG, [110, 25, 22]);
+        assert_srgb(IRON, [60, 60, 65]);
+    }
+
+    #[test]
     fn a_flashing_keg_is_mixed_half_with_white_and_red_wins() {
         let top = face_shade(Face::PosY);
         let plain = vertices_of(keg());
@@ -576,13 +615,13 @@ mod tests {
             white: true,
             ..keg()
         });
-        // 桶身的顶面：只有它是木色乘顶面的亮度。
+        // 桶身的顶面：只有它是红漆乘顶面的亮度。
         let barrel_top: Vec<usize> = (0..plain.len())
-            .filter(|&i| plain[i].color == WOOD.map(|c| c * top))
+            .filter(|&i| plain[i].color == RED_PAINT.map(|c| c * top))
             .collect();
         assert_eq!(barrel_top.len(), 6);
         for i in barrel_top {
-            let expected = WOOD.map(|c| (c + 1.0) / 2.0 * top);
+            let expected = RED_PAINT.map(|c| (c + 1.0) / 2.0 * top);
             assert!(
                 (0..3).all(|k| (white[i].color[k] - expected[k]).abs() < 1e-6),
                 "{:?}",

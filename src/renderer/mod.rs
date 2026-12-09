@@ -259,10 +259,9 @@ impl Renderer {
         self.overlay.set_selection(&self.queue, block);
     }
 
-    /// 按玩家现在的生命值更新屏幕上的心和闪屏（受伤闪红、死了以后一直是红的）。
+    /// 按玩家现在的生命值更新屏幕上的心、闪屏（受伤闪红、死了以后一直是红的）和死亡画面。
     pub fn set_health(&mut self, health: &Health) {
-        self.hud
-            .set_health(&self.queue, health.hearts(), health.screen_tint());
+        self.hud.set_health(&self.queue, health);
     }
 
     /// 爆炸时屏幕闪白的不透明度（见 `combat::Flash`）；0 时不画。

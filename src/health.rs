@@ -40,8 +40,12 @@ const DEATH_OPACITY: f32 = 0.45;
 const REGEN_DELAY: f32 = 5.0;
 /// 开始回血以后，每过多久回 1 点，单位：秒。
 const REGEN_INTERVAL: f32 = 1.0;
-/// 死了以后过多久复活，单位：秒。
-const RESPAWN_DELAY: f32 = 3.0;
+/// 死了以后过多久才能点击复活，单位：秒。这之前的点击不算：
+/// 正挥着剑被打死时，手还在连点，不能一下就跳过死亡画面。
+const RESPAWN_DELAY: f32 = 1.0;
+/// 死亡画面上鼠标的左键一亮一暗的周期，单位：秒。前一半亮，后一半暗
+/// （和火药桶闪白的写法一样，见 mobs/mod.rs 的 `FLASH_PERIOD`）。
+const BLINK_PERIOD: f32 = 1.0;
 /// 落差不超过这么多格就不掉血。
 const SAFE_FALL: f32 = 3.0;
 /// 算摔伤时留的余量，单位：格（见 `fall_damage`）。
@@ -72,6 +76,17 @@ pub enum Heart {
     Half,
     /// 0 点。
     Empty,
+}
+
+/// 死亡画面上要画什么（不写字，全是像素画，见 renderer/hud.rs）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathScreen {
+    /// 活着：什么也不画。
+    Hidden,
+    /// 刚死不到 `RESPAWN_DELAY` 秒：只有碎掉的心。
+    Heart,
+    /// 可以点击复活了：碎掉的心，下面一个鼠标，左键亮或暗（提示"点一下"）。
+    Click { lit: bool },
 }
 
 /// 生命值，以及和它有关的几个计时器。
@@ -141,10 +156,25 @@ impl Health {
         }
     }
 
-    /// 死了 `RESPAWN_DELAY` 秒，该复活了。致命的那一下也是"最后一次受伤"，
-    /// 所以 `since_damage` 就是死了多久。
-    pub fn respawn_due(&self) -> bool {
+    /// 死了至少 `RESPAWN_DELAY` 秒，点一下就能复活了。致命的那一下也是"最后一次受伤"，
+    /// 所以 `since_damage` 就是死了多久。不点就一直死着：死亡画面停在那里等玩家。
+    pub fn can_respawn(&self) -> bool {
         self.is_dead() && self.since_damage >= RESPAWN_DELAY
+    }
+
+    /// 这一刻的死亡画面：死了不到 `RESPAWN_DELAY` 秒只有心；之后加上鼠标，
+    /// 左键每 `BLINK_PERIOD` 秒亮、暗各一次，鼠标刚出现时是亮的。
+    pub fn death_screen(&self) -> DeathScreen {
+        if !self.is_dead() {
+            DeathScreen::Hidden
+        } else if !self.can_respawn() {
+            DeathScreen::Heart
+        } else {
+            let t = self.since_damage - RESPAWN_DELAY;
+            DeathScreen::Click {
+                lit: t % BLINK_PERIOD < BLINK_PERIOD / 2.0,
+            }
+        }
     }
 
     /// 盖在屏幕上的红色有多不透明：死了一直是 `DEATH_OPACITY`；
@@ -311,22 +341,38 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_stays_red_while_dead_and_respawn_is_due_after_three_seconds() {
+    fn a_dead_player_can_respawn_after_one_second_and_stays_dead_until_then() {
         let mut health = Health::default();
         health.damage(20);
-        wait(&mut health, 2.9);
-        assert!((health.screen_tint() - 0.45).abs() < 1e-6);
-        assert!(!health.respawn_due());
+        wait(&mut health, 0.9);
+        assert!(!health.can_respawn());
         wait(&mut health, 0.2);
-        assert!(health.respawn_due());
+        assert!(health.can_respawn());
+        wait(&mut health, 60.0);
+        assert!(health.is_dead() && health.can_respawn());
+        assert!((health.screen_tint() - 0.45).abs() < 1e-6);
     }
 
     #[test]
-    fn a_living_player_is_never_due_to_respawn() {
+    fn a_living_player_can_never_respawn() {
         let mut health = Health::default();
         health.damage(19);
         wait(&mut health, 10.0);
-        assert!(!health.respawn_due());
+        assert!(!health.can_respawn());
+    }
+
+    #[test]
+    fn the_death_screen_shows_the_heart_then_a_mouse_whose_button_blinks() {
+        let mut health = Health::default();
+        assert_eq!(health.death_screen(), DeathScreen::Hidden);
+        health.damage(20);
+        wait(&mut health, 0.5);
+        assert_eq!(health.death_screen(), DeathScreen::Heart);
+        for (at, lit) in [(1.1, true), (1.6, false), (2.1, true), (2.6, false)] {
+            let mut h = health;
+            wait(&mut h, at - 0.5);
+            assert_eq!(h.death_screen(), DeathScreen::Click { lit }, "at {at} s");
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! 屏幕上的心（生命值）和闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）。
+//! 屏幕上的心（生命值）、闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）和死亡画面
+//! （碎掉的心、提示点击的鼠标；不写字，全是像素画）。
 //!
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
-use crate::health::{HEART_COUNT, Heart};
+use crate::health::{DeathScreen, HEART_COUNT, Health, Heart};
 use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
 /// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
@@ -31,8 +32,7 @@ const HEART_PATTERN: [&[u8; PATTERN_WIDTH]; PATTERN_HEIGHT] = [
 const PATTERN_WIDTH: usize = 9;
 const PATTERN_HEIGHT: usize = 8;
 /// 一颗心里不透明（不是 `.`）的像素有几个：每个画成一个小矩形。
-/// 改了图案要跟着改；测试 `the_heart_buffer_fits_every_possible_row_exactly` 会核对。
-const PIXELS_PER_HEART: usize = 46;
+const PIXELS_PER_HEART: usize = opaque_cells(&HEART_PATTERN);
 /// 一排心有多少个顶点：每个像素 2 个三角形、6 个顶点。GPU 的顶点缓冲按这个大小建。
 const MAX_HEART_VERTICES: usize = HEART_COUNT * PIXELS_PER_HEART * 6;
 
@@ -47,12 +47,54 @@ const BOTTOM_MARGIN: f32 = 12.0;
 /// 半心：前几列（第 0–4 列）的填充是红的，后面的是灰的。
 const HALF_RED_COLUMNS: usize = 5;
 
+/// 死亡画面上碎掉的大心，第 0 行在上。`B` 是描边（中间那道裂缝也是），`R` 是红色，`.` 是透明。
+const BROKEN_HEART: [&[u8; 13]; 11] = [
+    b"..BBB...BBB..",
+    b".BRRRB.BRRRB.",
+    b"BRRRRRBRRRRRB",
+    b"BRRRRRBRRRRRB",
+    b"BRRRRBRRRRRRB",
+    b".BRRRRBRRRRB.",
+    b"..BRRRRBRRB..",
+    b"...BRRBRRB...",
+    b"....BRBRB....",
+    b".....BBB.....",
+    b"......B......",
+];
+/// 死亡画面上提示"点一下"的鼠标，第 0 行在上。`B` 描边，`W` 白色的身体，`L` 左键（一闪一闪），`.` 透明。
+const MOUSE: [&[u8; 9]; 12] = [
+    b".BBBBBBB.",
+    b"BLLLBWWWB",
+    b"BLLLBWWWB",
+    b"BLLLBWWWB",
+    b"BBBBBBBBB",
+    b"BWWWWWWWB",
+    b"BWWWWWWWB",
+    b"BWWWWWWWB",
+    b"BWWWWWWWB",
+    b"BWWWWWWWB",
+    b".BWWWWWB.",
+    b"..BBBBB..",
+];
+/// 大心、鼠标的一个图案像素各是多少逻辑像素：大心 13 × 11 格是 104 × 88，鼠标 9 × 12 格是 36 × 48。
+const BIG_HEART_PIXEL: f32 = 8.0;
+const MOUSE_PIXEL: f32 = 4.0;
+/// 大心的底边在屏幕中线以上、鼠标的顶边在中线以下多少逻辑像素。准星半长 10，两样都压不到它。
+const HEART_ABOVE_MIDDLE: f32 = 16.0;
+const MOUSE_BELOW_MIDDLE: f32 = 24.0;
+/// 死亡画面最多有多少个顶点（大心和鼠标都画时）。GPU 的顶点缓冲按这个大小建。
+const MAX_DEATH_VERTICES: usize = (opaque_cells(&BROKEN_HEART) + opaque_cells(&MOUSE)) * 6;
+
 /// 描边：接近黑色。
 const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
 /// 满的部分：sRGB (220, 30, 30) 的线性值。
 const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
 /// 空的部分：sRGB (70, 70, 70) 的线性值。
 const GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
+/// 鼠标的身体：sRGB (231, 231, 231) 的线性值。
+const MOUSE_WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
+/// 亮着的左键：sRGB (255, 220, 60) 的线性值。暗着时左键和身体一样白。
+const BUTTON_LIT: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
 
 /// 一排 10 颗心的顶点，屏幕下方居中。每个不透明的图案像素一个矩形（6 个顶点，颜色相同）。
 ///
@@ -79,30 +121,121 @@ pub fn heart_row_vertices(
     height: u32,
     scale: f32,
 ) -> Vec<HudVertex> {
-    let (width, height) = (width as f32, height as f32);
+    let screen = (width as f32, height as f32);
     let p = PIXEL_SIZE * scale;
-    let left = (width - ROW_COLUMNS as f32 * p) / 2.0;
+    let left = (screen.0 - ROW_COLUMNS as f32 * p) / 2.0;
     let bottom = BOTTOM_MARGIN * scale;
+    let mut vertices = Vec::with_capacity(MAX_HEART_VERTICES);
+    for (i, &heart) in hearts.iter().enumerate() {
+        let heart_left = left + (i * (PATTERN_WIDTH + GAP)) as f32 * p;
+        draw_pattern(
+            &HEART_PATTERN,
+            (heart_left, bottom),
+            p,
+            screen,
+            |cell, col| pixel_color(heart, cell, col),
+            &mut vertices,
+        );
+    }
+    vertices
+}
+
+/// 死亡画面的顶点：屏幕正中偏上一颗碎掉的大心；可以点击复活以后，正中偏下再加一个鼠标，
+/// 左键亮着是黄色、暗着是白色。活着时没有顶点。大小、取整和心一样（见 `heart_row_vertices`）。
+pub fn death_screen_vertices(
+    death: DeathScreen,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Vec<HudVertex> {
+    if death == DeathScreen::Hidden {
+        return Vec::new();
+    }
+    let screen = (width as f32, height as f32);
+    let middle = screen.1 / 2.0;
+    let mut vertices = Vec::with_capacity(MAX_DEATH_VERTICES);
+
+    let p = BIG_HEART_PIXEL * scale;
+    let left = (screen.0 - BROKEN_HEART[0].len() as f32 * p) / 2.0;
+    let bottom = middle + HEART_ABOVE_MIDDLE * scale;
+    // 大心和满心的配色一样：描边、红色。
+    let heart_color = |cell, col| pixel_color(Heart::Full, cell, col);
+    draw_pattern(
+        &BROKEN_HEART,
+        (left, bottom),
+        p,
+        screen,
+        heart_color,
+        &mut vertices,
+    );
+
+    if let DeathScreen::Click { lit } = death {
+        let p = MOUSE_PIXEL * scale;
+        let left = (screen.0 - MOUSE[0].len() as f32 * p) / 2.0;
+        let bottom = middle - MOUSE_BELOW_MIDDLE * scale - MOUSE.len() as f32 * p;
+        let mouse_color = |cell, _| match cell {
+            b'B' => Some(OUTLINE),
+            b'W' => Some(MOUSE_WHITE),
+            b'L' => Some(if lit { BUTTON_LIT } else { MOUSE_WHITE }),
+            _ => None,
+        };
+        draw_pattern(
+            &MOUSE,
+            (left, bottom),
+            p,
+            screen,
+            mouse_color,
+            &mut vertices,
+        );
+    }
+    vertices
+}
+
+/// 把一个像素图案画成一个个小矩形，加到 `out` 后面。图案的第 0 行在上。
+///
+/// `(left, bottom)` 是图案左下角、`p` 是一格的边长，都是物理像素；`screen` 是窗口的宽、高。
+/// 第 k 条竖线在 round(left + k·p)，第 k 条横线在 round(bottom + k·p)（从下往上数），
+/// 为什么取整见 `heart_row_vertices`。`color(格子, 列)` 决定一格画什么颜色，`None` 是透明、不画。
+fn draw_pattern<const W: usize>(
+    pattern: &[&[u8; W]],
+    (left, bottom): (f32, f32),
+    p: f32,
+    (width, height): (f32, f32),
+    color: impl Fn(u8, usize) -> Option<[f32; 4]>,
+    out: &mut Vec<HudVertex>,
+) {
     let x_line = |k: usize| (left + k as f32 * p).round();
     let y_line = |k: usize| (bottom + k as f32 * p).round();
     let to_ndc = |x: f32, y: f32| [x * 2.0 / width - 1.0, y * 2.0 / height - 1.0];
-
-    let mut vertices = Vec::with_capacity(MAX_HEART_VERTICES);
-    for (i, &heart) in hearts.iter().enumerate() {
-        for (row, cells) in HEART_PATTERN.iter().enumerate() {
-            for (col, &cell) in cells.iter().enumerate() {
-                let Some(color) = pixel_color(heart, cell, col) else {
-                    continue;
-                };
-                let column = i * (PATTERN_WIDTH + GAP) + col;
-                let row_from_bottom = PATTERN_HEIGHT - 1 - row;
-                let lo = to_ndc(x_line(column), y_line(row_from_bottom));
-                let hi = to_ndc(x_line(column + 1), y_line(row_from_bottom + 1));
-                vertices.extend(rect(lo, hi, color));
-            }
+    for (row, cells) in pattern.iter().enumerate() {
+        let row_from_bottom = pattern.len() - 1 - row;
+        for (col, &cell) in cells.iter().enumerate() {
+            let Some(color) = color(cell, col) else {
+                continue;
+            };
+            let lo = to_ndc(x_line(col), y_line(row_from_bottom));
+            let hi = to_ndc(x_line(col + 1), y_line(row_from_bottom + 1));
+            out.extend(rect(lo, hi, color));
         }
     }
-    vertices
+}
+
+/// 图案里不透明（不是 `.`）的格子有几个。`const fn`：GPU 缓冲的大小在编译时就从图案数出来，
+/// 改了图案不用再手算。
+const fn opaque_cells<const W: usize>(pattern: &[&[u8; W]]) -> usize {
+    let mut count = 0;
+    let mut row = 0;
+    while row < pattern.len() {
+        let mut col = 0;
+        while col < W {
+            if pattern[row][col] != b'.' {
+                count += 1;
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    count
 }
 
 /// 图案里的一格画成什么颜色；透明的格子返回 `None`。
@@ -173,7 +306,7 @@ impl Tint {
     }
 }
 
-/// 心和闪屏的管线、顶点缓冲，以及上一次写进缓冲的内容（没变就不重写）。
+/// 心、闪屏和死亡画面的管线、顶点缓冲，以及上一次写进缓冲的内容（没变就不重写）。
 pub struct Hud {
     pipeline: wgpu::RenderPipeline,
     /// 一排心的顶点：不管心是满、半还是空，一排总是 `MAX_HEART_VERTICES` 个。
@@ -182,6 +315,10 @@ pub struct Hud {
     /// 上一次画心用的心、窗口尺寸（宽、高、缩放比例）：变了才重写心的缓冲。
     hearts: [Heart; HEART_COUNT],
     size: (u32, u32, f32),
+    /// 死亡画面的顶点（最多 `MAX_DEATH_VERTICES` 个），上一次画的是哪一种，以及这次要画几个顶点。
+    death_buffer: wgpu::Buffer,
+    death: DeathScreen,
+    death_count: u32,
     /// 受伤闪红（纯红）、爆炸闪白（纯白）。
     red: Tint,
     white: Tint,
@@ -201,8 +338,8 @@ impl Hud {
         // - 不做深度测试（Always）、不写深度：永远画在最上层；
         // - 不剔除、画实心：心和闪屏没有"背面"，F1、F2 的调试开关也不该影响它们；
         // - alpha 混合：最终颜色 = 输出 × α + 背景 × (1 − α)。
-        //   闪屏的 α 是 0.35 或 0.45，后面的画面透过来，只是偏红；
-        //   心的 α 是 1，结果就是心自己的颜色，正好盖住后面。
+        //   闪屏的 α 小于 1（受伤 0.35、死了 0.45、闪白最多 0.8），后面的画面透过来，只是偏红或偏白；
+        //   心和死亡画面的 α 是 1，结果就是它们自己的颜色，正好盖住后面。
         let pipeline = create_pipeline(
             device,
             surface_format,
@@ -231,12 +368,19 @@ impl Hud {
             hearts_buffer: vertex_buffer(device, "heart vertices", vertices(MAX_HEART_VERTICES)),
             hearts: [Heart::Full; HEART_COUNT],
             size: (0, 0, 0.0),
+            death_buffer: vertex_buffer(
+                device,
+                "death screen vertices",
+                vertices(MAX_DEATH_VERTICES),
+            ),
+            death: DeathScreen::Hidden,
+            death_count: 0,
             red: Tint::new(device, "red tint vertices", [1.0, 0.0, 0.0]),
             white: Tint::new(device, "white flash vertices", [1.0, 1.0, 1.0]),
         }
     }
 
-    /// 窗口大小或缩放比例变了：按新的尺寸重画心。surface 重新配置但尺寸没变时
+    /// 窗口大小或缩放比例变了：按新的尺寸重画心和死亡画面。surface 重新配置但尺寸没变时
     /// （比如 F4 切换 VSync）什么也不做。
     pub fn resize(&mut self, queue: &wgpu::Queue, width: u32, height: u32, scale: f32) {
         if (width, height, scale) == self.size {
@@ -244,15 +388,21 @@ impl Hud {
         }
         self.size = (width, height, scale);
         self.write_hearts(queue);
+        self.write_death(queue);
     }
 
-    /// 生命值变了（心的满 / 半 / 空，或者闪屏的不透明度），才重写对应的缓冲。
-    pub fn set_health(&mut self, queue: &wgpu::Queue, hearts: [Heart; HEART_COUNT], tint: f32) {
+    /// 生命值变了（心的满 / 半 / 空、闪屏的不透明度、死亡画面），才重写对应的缓冲。
+    pub fn set_health(&mut self, queue: &wgpu::Queue, health: &Health) {
+        let (hearts, death) = (health.hearts(), health.death_screen());
         if hearts != self.hearts {
             self.hearts = hearts;
             self.write_hearts(queue);
         }
-        self.red.set(queue, tint);
+        if death != self.death {
+            self.death = death;
+            self.write_death(queue);
+        }
+        self.red.set(queue, health.screen_tint());
     }
 
     /// 爆炸闪白的不透明度变了，才重写它的缓冲。
@@ -270,11 +420,30 @@ impl Hud {
         queue.write_buffer(&self.hearts_buffer, 0, bytemuck::cast_slice(&vertices));
     }
 
-    /// 在所有东西都画完以后调用：先画闪红、再画闪白，最后画心，心不会被染色。
+    /// 按现在的死亡画面和窗口尺寸重写它的缓冲，记下要画几个顶点。
+    /// 窗口尺寸还不知道（0）时先不写（`resize` 时会补上）。活着时没有顶点，什么也不写。
+    fn write_death(&mut self, queue: &wgpu::Queue) {
+        let (width, height, scale) = self.size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let vertices = death_screen_vertices(self.death, width, height, scale);
+        if !vertices.is_empty() {
+            queue.write_buffer(&self.death_buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+        self.death_count = vertices.len() as u32;
+    }
+
+    /// 在所有东西都画完以后调用：先画闪红、再画闪白，然后是死亡画面，最后画心：
+    /// 死亡画面和心都不会被染色。
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
         self.red.draw(pass);
         self.white.draw(pass);
+        if self.death_count > 0 {
+            pass.set_vertex_buffer(0, self.death_buffer.slice(..));
+            pass.draw(0..self.death_count, 0..1);
+        }
         pass.set_vertex_buffer(0, self.hearts_buffer.slice(..));
         pass.draw(0..MAX_HEART_VERTICES as u32, 0..1);
     }
@@ -348,15 +517,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_vertex_sits_on_a_whole_physical_pixel() {
-        let v = heart_row_vertices(&[Heart::Half; HEART_COUNT], 1001, 777, 1.25);
-        for p in to_pixels(&v, 1001, 777) {
+    /// 每个顶点都落在整的物理像素上。
+    fn assert_on_whole_pixels(vertices: &[HudVertex], width: u32, height: u32) {
+        for p in to_pixels(vertices, width, height) {
             assert!(
                 (p.x - p.x.round()).abs() < 1e-3 && (p.y - p.y.round()).abs() < 1e-3,
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn every_vertex_sits_on_a_whole_physical_pixel() {
+        let v = heart_row_vertices(&[Heart::Half; HEART_COUNT], 1001, 777, 1.25);
+        assert_on_whole_pixels(&v, 1001, 777);
     }
 
     #[test]
@@ -400,5 +574,59 @@ mod tests {
         let (min, max) = bounds(&v.map(|v| Vec2::from(v.position)));
         assert_eq!((min, max), (Vec2::splat(-1.0), Vec2::splat(1.0)));
         assert!(v.iter().all(|v| v.color == [1.0, 0.0, 0.0, 0.35]));
+    }
+
+    // ---- 死亡画面 ----
+
+    #[test]
+    fn nothing_is_drawn_while_alive() {
+        assert!(death_screen_vertices(DeathScreen::Hidden, 1280, 720, 1.0).is_empty());
+    }
+
+    #[test]
+    fn the_broken_heart_is_centered_just_above_the_middle_in_any_window() {
+        for (width, height, scale) in [(1280, 720, 1.0), (1001, 777, 1.25), (2560, 1440, 2.0)] {
+            let v = death_screen_vertices(DeathScreen::Heart, width, height, scale);
+            let (min, max) = bounds(&to_pixels(&v, width, height));
+            assert!(
+                (min.x - (width as f32 - max.x)).abs() <= 1.0,
+                "centered in {width}x{height}"
+            );
+            assert!(((max.x - min.x) - 104.0 * scale).abs() <= 1.0);
+            assert!(
+                ((max.y - min.y) - 88.0 * scale).abs() <= 1.0,
+                "not stretched"
+            );
+            assert!((min.y - (height as f32 / 2.0 + 16.0 * scale)).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn the_mouse_appears_centered_just_below_the_middle() {
+        let (width, height, scale) = (1001, 777, 1.25);
+        let heart = death_screen_vertices(DeathScreen::Heart, width, height, scale);
+        let both = death_screen_vertices(DeathScreen::Click { lit: true }, width, height, scale);
+        assert_eq!(&both[..heart.len()], &heart[..]);
+        let (min, max) = bounds(&to_pixels(&both[heart.len()..], width, height));
+        assert!((min.x - (width as f32 - max.x)).abs() <= 1.0);
+        assert!(((max.x - min.x) - 36.0 * scale).abs() <= 1.0);
+        assert!(((max.y - min.y) - 48.0 * scale).abs() <= 1.0);
+        assert!((max.y - (height as f32 / 2.0 - 24.0 * scale)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn only_a_lit_mouse_has_a_yellow_button_and_both_fill_the_buffer_exactly() {
+        let lit = death_screen_vertices(DeathScreen::Click { lit: true }, 1280, 720, 1.0);
+        let dim = death_screen_vertices(DeathScreen::Click { lit: false }, 1280, 720, 1.0);
+        assert!(distinct_colors(&lit).contains(&color_key(BUTTON_LIT)));
+        assert!(!distinct_colors(&dim).contains(&color_key(BUTTON_LIT)));
+        assert_eq!(lit.len(), MAX_DEATH_VERTICES);
+        assert_eq!(dim.len(), MAX_DEATH_VERTICES);
+    }
+
+    #[test]
+    fn the_death_screen_sits_on_whole_physical_pixels() {
+        let v = death_screen_vertices(DeathScreen::Click { lit: true }, 1001, 777, 1.25);
+        assert_on_whole_pixels(&v, 1001, 777);
     }
 }

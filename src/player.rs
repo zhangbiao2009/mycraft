@@ -21,7 +21,8 @@
 //! （`Health::damage(0)` 什么也不做）。从台阶上走下去，最高点就是台阶的高度；
 //! 跳一下，最高点是跳起来的最高处。飞行时不算摔伤，切换模式时最高点重新从当前高度算起。
 //!
-//! 死了以后输入当作没按（不能走、不能跳），重力照常；3 秒后在出生点复活（见 `update`）。
+//! 死了以后输入当作没按（不能走、不能跳），重力照常；死了 1 秒以后点一下左键，在出生点复活
+//! （见 `request_respawn`、`update`）。
 
 use glam::{IVec2, IVec3, Vec3};
 
@@ -95,6 +96,8 @@ pub struct Player {
     health: Health,
     /// 离开地面以后到过的最高脚底高度，落地时用它算落差。站在地上时等于脚底高度。
     fall_start: f32,
+    /// 死亡画面上点了一下，下一个物理步复活（见 `request_respawn`）。
+    respawn_requested: bool,
     /// 已经复活（满血了），还在等出生点那一列加载好，好把人放到地面上。
     respawning: bool,
 }
@@ -107,6 +110,7 @@ impl Player {
             mode: Mode::Walk,
             health: Health::default(),
             fall_start: feet.y,
+            respawn_requested: false,
             respawning: false,
         }
     }
@@ -214,12 +218,18 @@ impl Player {
         true
     }
 
-    /// 死了 3 秒，复活：满血，先挪到出生点那一列上（高度不变），
-    /// 等那一列加载好了，`update` 再把人放到地面上。
-    fn begin_respawn(&mut self) {
-        self.health = Health::default();
-        self.respawning = true;
-        self.teleport(Vec3::new(SPAWN_X, self.body.feet().y, SPAWN_Z));
+    /// 死亡画面上点了一下左键：死了至少 1 秒，就记下"要复活"，返回 `true`；
+    /// 还活着、刚死不到 1 秒（见 `Health::can_respawn`）、或者已经点过了，什么也不做，返回 `false`。
+    ///
+    /// 这里只是记下来，真正复活在下一个物理步（`update`）里：点击发生在两个物理步之间，
+    /// 下一步之前可能还要画几帧。要是在这里就把人挪到出生点那一列上，这几帧画出来的
+    /// 是"还没落地"的样子（死在高处就悬在半空，死在矿洞里就在地下），然后才跳到地面上。
+    pub fn request_respawn(&mut self) -> bool {
+        if self.respawn_requested || !self.health.can_respawn() {
+            return false;
+        }
+        self.respawn_requested = true;
+        true
     }
 
     /// 渲染用的眼睛位置：在上一步和这一步之间按 `alpha`（0..1）插值。
@@ -273,14 +283,19 @@ pub fn spawn_point(world: &World) -> Option<Vec3> {
 /// 暂停的这一步也要记：玩家没动，两个位置一样，画面就不动；
 /// 不记的话，相机会在更早的位置和现在之间按插值系数来回晃，直到恢复行走。
 ///
-/// 生命值的计时（回血、死了多久）放在暂停检查前面，暂停时也照走。死了 3 秒就复活：
-/// 先挪到出生点那一列上；那一列还没加载（死在很远的地方，出生点早就卸载了）时，
+/// 生命值的计时（回血、死了多久）放在暂停检查前面，暂停时也照走。玩家在死亡画面上点过一下
+/// （`Player::request_respawn`）的话，这一步复活：先挪到出生点那一列上，再放到地面上；
+/// 那一列还没加载（死在很远的地方，出生点早就卸载了）时，
 /// 这一步到此为止，等加载器把那里加载好了，再放到地面上。
 pub fn update(player: &mut Player, world: &World, input: &MoveInput, yaw: f32, dt: f32) {
     player.body.begin_step();
     player.health.tick(dt);
-    if player.health.respawn_due() {
-        player.begin_respawn();
+    if player.respawn_requested {
+        // 复活：满血，先挪到出生点那一列上（高度不变），紧接着下面把人放到地面上。
+        player.respawn_requested = false;
+        player.health = Health::default();
+        player.respawning = true;
+        player.teleport(Vec3::new(SPAWN_X, player.body.feet().y, SPAWN_Z));
     }
     if player.respawning {
         // 人已经在出生点那一列上了：这一列还没加载就等着（物理也一起暂停）。
@@ -973,26 +988,76 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_player_respawns_on_the_spawn_column_three_seconds_later_with_full_health() {
+    fn a_dead_player_stays_dead_until_a_respawn_is_requested() {
         let world = World::generate(SEED, IVec2::ZERO, 1);
         let spawn = spawn_point(&world).unwrap();
         let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
         p.health.damage(20);
-        for _ in 0..170 {
+        for _ in 0..10 * 60 {
             update(&mut p, &world, &STILL, 0.0, DT);
         }
-        assert!(p.health().is_dead());
-        // 一步一步走到复活的那一步
-        let mut steps = 0;
-        while p.health().is_dead() && steps < 30 {
-            update(&mut p, &world, &STILL, 0.0, DT);
-            steps += 1;
-        }
+        assert!(p.health().is_dead(), "no automatic respawn");
+        // 点了一下：先挪到出生点那一列上，下一步落到地面上
+        assert!(p.request_respawn());
+        update(&mut p, &world, &STILL, 0.0, DT);
         assert_eq!(p.health().points(), 20);
         assert_eq!((p.feet().x, p.feet().z), (spawn.x, spawn.z));
         assert!((p.feet().y - spawn.y).abs() <= SKIN + 1e-4);
         // 瞬移不插值：复活的这一步，画面不会从死的地方 (8.5, 8.5) 滑过来
         assert!(p.interpolated_eye(0.0).distance(p.eye()) < 0.1);
+    }
+
+    /// 死掉，站着等过 1 秒（60 步正好 1 秒，多走一步免得浮点误差差一点点），点一下复活。
+    fn die_and_click(p: &mut Player, world: &World) {
+        p.health.damage(20);
+        for _ in 0..61 {
+            update(p, world, &STILL, 0.0, DT);
+        }
+        assert!(p.request_respawn());
+    }
+
+    #[test]
+    fn a_requested_respawn_waits_for_the_next_physics_step() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let spawn = spawn_point(&world).unwrap();
+        let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
+        p.health.damage(20);
+        for _ in 0..61 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        let (feet, eye) = (p.feet(), p.interpolated_eye(0.5));
+        assert!(p.request_respawn());
+        // 点击和下一个物理步之间可能还要画几帧：画面还停在死的地方，还是死亡画面，
+        // 不能先瞬移到出生点那一列上、却还没落地（可能在半空，也可能在地下）。
+        assert_eq!(p.feet(), feet);
+        assert_eq!(p.interpolated_eye(0.5), eye);
+        assert!(p.health().is_dead());
+        assert!(
+            !p.request_respawn(),
+            "a second click before the step does nothing"
+        );
+        // 下一步：满血、站在出生点上。
+        update(&mut p, &world, &STILL, 0.0, DT);
+        assert_eq!(p.health().points(), 20);
+        assert_eq!((p.feet().x, p.feet().z), (spawn.x, spawn.z));
+        assert!((p.feet().y - spawn.y).abs() <= SKIN + 1e-4);
+    }
+
+    #[test]
+    fn respawn_requests_in_the_first_second_are_ignored() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
+        p.health.damage(20);
+        for _ in 0..54 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+            assert!(!p.request_respawn());
+        }
+        assert!(p.health().is_dead());
+        for _ in 0..7 {
+            update(&mut p, &world, &STILL, 0.0, DT);
+        }
+        assert!(p.request_respawn());
+        assert!(!p.request_respawn(), "already requested");
     }
 
     #[test]
@@ -1008,8 +1073,8 @@ mod tests {
         for _ in 0..10 {
             update(&mut p, &world, &STILL, 0.0, DT);
         }
-        p.health.damage(20);
-        for _ in 0..300 {
+        die_and_click(&mut p, &world);
+        for _ in 0..240 {
             update(&mut p, &world, &STILL, 0.0, DT);
         }
         assert_eq!(p.health().points(), 20);
@@ -1020,8 +1085,8 @@ mod tests {
         // 什么区块都没有的世界：死在这里的人不会往下掉，物理一直暂停
         let empty = World::new(SEED);
         let mut p = Player::new(Vec3::new(800.5, 90.0, 0.5));
-        p.health.damage(20);
-        for _ in 0..200 {
+        die_and_click(&mut p, &empty);
+        for _ in 0..140 {
             update(&mut p, &empty, &STILL, 0.0, DT);
         }
         assert_eq!(p.health().points(), 20);
@@ -1040,10 +1105,8 @@ mod tests {
         }
         assert_eq!(spawn_point(&world), None);
         let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
-        p.health.damage(20);
-        for _ in 0..240 {
-            update(&mut p, &world, &STILL, 0.0, DT);
-        }
+        die_and_click(&mut p, &world);
+        update(&mut p, &world, &STILL, 0.0, DT);
         assert_eq!(p.health().points(), 20);
         assert_eq!(p.mode(), Mode::Fly);
         // 不再等了：按键又能动了

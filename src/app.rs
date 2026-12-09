@@ -189,13 +189,17 @@ impl ApplicationHandler for App {
             }
             // 锁定以后，左键挥剑：对着近处的怪物就砍它，否则挖掉准星对着的方块；
             // 右键在准星对着的方块被瞄准的那个面外面放一个方块。
-            // 死了的时候不能砍、不能挖也不能放。
+            // 死了的时候不能砍、不能挖也不能放：死亡画面上点左键是复活（死了 1 秒以后才算）。
+            // 没锁定时的第一下点击走上面那个分支，只锁定鼠标，不会顺便复活。
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
                 ..
             } if self.cursor_grabbed => {
                 if self.player.health().is_dead() {
+                    if button == MouseButton::Left && self.player.request_respawn() {
+                        log::info!("Respawned");
+                    }
                     return;
                 }
                 let (eye, look) = (self.camera.position(), self.camera.forward());
@@ -361,7 +365,7 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
-                    // 怪物在玩家之后走：要看到玩家这一步有没有复活（见 `Mobs::update`）。
+                    // 怪物在玩家之后走：追的是玩家这一步走到的位置。
                     blasts.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
                 }
                 log_health_change(&before, self.player.health());
@@ -580,8 +584,8 @@ fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, ce
     );
 }
 
-/// 这一帧的物理跑完后，生命值和之前比有什么变化，写进日志：掉血、死了、复活了。
-/// 回血一点一点地加，太频繁，不记。
+/// 这一帧的物理跑完后，生命值和之前比有什么变化，写进日志：掉血、死了。
+/// 回血一点一点地加，太频繁，不记。复活是点击触发的，在 `MouseInput` 那里记。
 fn log_health_change(before: &Health, now: &Health) {
     if now.points() < before.points() {
         log::info!(
@@ -590,10 +594,9 @@ fn log_health_change(before: &Health, now: &Health) {
             now.points()
         );
     }
-    match (before.is_dead(), now.is_dead()) {
-        (false, true) => log::info!("Player died"),
-        (true, false) => log::info!("Respawned"),
-        _ => {}
+    // 复活不在物理循环里发生（是点击触发的，见 `MouseInput`），那里自己打日志。
+    if !before.is_dead() && now.is_dead() {
+        log::info!("Player died");
     }
 }
 
