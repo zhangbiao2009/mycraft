@@ -324,9 +324,7 @@ pub fn toggle_mode(player: &mut Player, world: &World) {
 /// 准星对着的方块：从眼睛 `eye` 沿视线方向 `look` 做射线拾取，最远 `REACH` 格。
 /// 世界外面（y 超出范围、没有网格的区块）当作空气，打不中。
 pub fn target(world: &World, eye: Vec3, look: Vec3) -> Option<RayHit> {
-    raycast(eye, look, REACH, |pos| {
-        world.block(pos).is_some_and(Block::is_solid)
-    })
+    raycast(eye, look, REACH, |pos| world.is_solid(pos))
 }
 
 /// 方块放不下的原因。

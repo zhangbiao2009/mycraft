@@ -225,7 +225,7 @@ impl World {
     pub fn highest_solid(&self, x: i32, z: i32) -> Option<i32> {
         (0..CHUNK_HEIGHT)
             .rev()
-            .find(|&y| self.block(IVec3::new(x, y, z)).is_some_and(Block::is_solid))
+            .find(|&y| self.is_solid(IVec3::new(x, y, z)))
     }
 
     /// 所有加载了（有网格）的区块。
@@ -263,6 +263,12 @@ impl World {
     pub fn block(&self, pos: IVec3) -> Option<Block> {
         let (chunk_pos, local) = self.locate(pos)?;
         Some(self.chunks[&chunk_pos].chunk.get(local))
+    }
+
+    /// `pos` 那一格加载了、并且是实心的方块。世界外面（y 超出范围、没加载的区块）都当空气：
+    /// 射线拾取、箭都用这个规则（碰撞正好反过来，见 `body::is_solid_for_collision`）。
+    pub fn is_solid(&self, pos: IVec3) -> bool {
+        self.block(pos).is_some_and(Block::is_solid)
     }
 
     /// 把 `pos` 那一格改成 `block`，返回原来的方块和网格需要重建的区块。

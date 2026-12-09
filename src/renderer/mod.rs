@@ -249,9 +249,9 @@ impl Renderer {
         self.entities.set_mobs(&self.device, &self.queue, vertices);
     }
 
-    /// 换上这一帧右手里那把剑的顶点（已经换到世界坐标，见 `mobs::model::sword_vertices`）。
-    pub fn set_sword(&mut self, vertices: &[EntityVertex]) {
-        self.entities.set_sword(&self.device, &self.queue, vertices);
+    /// 换上这一帧右手里的武器的顶点（已经换到世界坐标，见 `mobs::model::sword_vertices`、`bow_vertices`）。
+    pub fn set_hand(&mut self, vertices: &[EntityVertex]) {
+        self.entities.set_hand(&self.device, &self.queue, vertices);
     }
 
     /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
@@ -491,11 +491,11 @@ impl Renderer {
             self.overlay.draw(&mut pass);
         }
         {
-            // 第二个 pass：右手里的剑，和盖在最上面的闪屏、心。
+            // 第二个 pass：右手里的剑或弓，和盖在最上面的闪屏、心。
             // 颜色 load = Load：接着第一个 pass 画好的画面往上画，不清屏。
-            // 深度照样重新清成 1.0（见 `begin_pass`）。剑离眼睛 0.7–1.3 格，比玩家身体的半宽（0.3）远得多，
-            // 贴着墙站时，剑的一大半其实在墙"里面"；要是还用方块留下的深度，这一半就被墙挡住了。
-            // 清掉以后剑只和自己比深度，永远画在世界的前面。
+            // 深度照样重新清成 1.0（见 `begin_pass`）。剑和弓离眼睛 0.5–1.3 格，比玩家身体的半宽（0.3）远得多，
+            // 贴着墙站时，武器的一大半其实在墙"里面"；要是还用方块留下的深度，这一半就被墙挡住了。
+            // 清掉以后武器只和自己比深度，永远画在世界的前面。
             let mut pass = begin_pass(
                 &mut encoder,
                 "hand pass",
@@ -503,10 +503,10 @@ impl Renderer {
                 &self.depth_view,
                 wgpu::LoadOp::Load,
             );
-            // bind group 不会从上一个 pass 带过来，要重新设（剑用里面的相机矩阵）。
+            // bind group 不会从上一个 pass 带过来，要重新设（武器用里面的相机矩阵）。
             pass.set_bind_group(0, &self.bind_group, &[]);
-            self.entities.draw_sword(&mut pass);
-            // 心和闪屏盖在最上面：受伤闪红也盖住剑。闪屏也会盖住准星，不过只是半透明的红，准星还看得见。
+            self.entities.draw_hand(&mut pass);
+            // 心和闪屏盖在最上面：受伤闪红也盖住武器。闪屏也会盖住准星，不过只是半透明的红，准星还看得见。
             self.hud.draw(&mut pass);
         }
         self.queue.submit([encoder.finish()]);

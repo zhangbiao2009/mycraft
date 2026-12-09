@@ -64,12 +64,20 @@
 //! （不挡住后面的活怪物；只对着它时这一下什么也不做，不挖它身后的方块）；
 //! 但还受重力，致命一击的击退也照常衰减，所以会被推着倒下。
 //!
+//! ## 挨箭（`Mobs::arrow_hit`）
+//!
+//! 箭每个物理步扫过一条线段（见 arrows.rs），找打中了谁和剑一样：射线和每个没在倒下的怪物的
+//! 碰撞盒求交，取 `reach` 以内最近的那个（`reach` 是这一步扫到的方块的距离，没碰到方块时是整段的长度，
+//! 所以不会隔着方块射中怪物）。伤害和击退按拉弓的程度 d 算（见 combat.rs"拉弓"）：
+//! 扣 round(6 × d) 点血、变红 0.3 秒，沿箭飞行方向的水平分量击退 5 × d、往上 3 × d。
+//! 泥巴人 4 箭射死，火药桶 2 箭。射死的也算击杀，和剑一样开始倒下，被射死的火药桶也不爆炸。
+//!
 //! ## 爆炸
 //!
 //! 火药桶爆炸时，`Mobs::update` 等所有怪物都走完这一步，再按 `combat::blast` 伤害玩家
 //! （走 `Player::hurt`，飞着、死了的玩家不受伤）和每个没在倒下、没爆炸的怪物：扣血、变红、被推开，
 //! 被炸死的和被砍死的一样开始倒下。倒下的分支不管引信，所以被炸死的火药桶不会接着爆炸：不会连锁。
-//! 击杀数只算剑砍死的。爆炸处的橙黄色立方体也放在 `Mobs` 里，跟着物理步计时，过 0.25 秒消失；
+//! 击杀数只算剑砍死的和箭射死的。爆炸处的橙黄色立方体也放在 `Mobs` 里，跟着物理步计时，过 0.25 秒消失；
 //! 炸方块、屏幕闪白不归这里管，`update` 把爆炸中心交给调用方。
 
 pub mod model;
@@ -81,7 +89,7 @@ use glam::{IVec3, Vec3};
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
-use crate::combat::{Blast, Sword, blast, ray_aabb};
+use crate::combat::{Blast, Sword, arrow_damage, blast, ray_aabb};
 use crate::player::Player;
 use crate::rng::Rng;
 use crate::world::World;
@@ -141,6 +149,9 @@ const HIT_UP: f32 = 5.0;
 const SWORD_DAMAGE: u32 = 5;
 const STRIKE_PUSH: f32 = 8.0;
 const STRIKE_UP: f32 = 5.0;
+/// 拉满的一箭：水平击退速度、向上的速度（格/秒），都按拉弓的程度变小。伤害见 `combat::arrow_damage`。
+const ARROW_PUSH: f32 = 5.0;
+const ARROW_UP: f32 = 3.0;
 /// 被砍中以后身体红多久（秒）。
 const RED_TIME: f32 = 0.3;
 /// 死了以后倒下要多久（秒），倒完就移除。
@@ -314,7 +325,17 @@ impl Mob {
         )
     }
 
-    /// 受伤（被剑砍、被炸）：扣 `amount` 点血、变红、击退 `push`（水平，格/秒）、向上 `up`（格/秒），
+    /// 被力度 `draw` 的箭射中（飞行方向 `dir`）：沿飞行方向的水平分量击退。返回还剩多少血。
+    fn shot(&mut self, dir: Vec3, draw: f32) -> u32 {
+        // 直上直下射中时没有水平方向：只往上弹，不会算出 NaN。
+        self.hurt(
+            arrow_damage(draw),
+            horizontal(dir).normalize_or_zero() * ARROW_PUSH * draw,
+            ARROW_UP * draw,
+        )
+    }
+
+    /// 受伤（被剑砍、被箭射、被炸）：扣 `amount` 点血、变红、击退 `push`（水平，格/秒）、向上 `up`（格/秒），
     /// 血到 0 就开始倒下。返回还剩多少血。
     fn hurt(&mut self, amount: u32, push: Vec3, up: f32) -> u32 {
         self.health = self.health.saturating_sub(amount);
@@ -491,6 +512,11 @@ fn touches(mob: &Aabb, player: &Aabb) -> bool {
     mob.expand(REACH_MARGIN).intersects(player)
 }
 
+/// 从 `origin` 沿 `dir`（单位向量）的射线进入怪物碰撞盒时走了多远；`reach` 以外算碰不到。
+fn ray_distance(mob: &Mob, origin: Vec3, dir: Vec3, reach: f32) -> Option<f32> {
+    ray_aabb(origin, dir, &mob.body.aabb()).filter(|&d| d <= reach)
+}
+
 /// 去掉竖直分量。
 fn horizontal(v: Vec3) -> Vec3 {
     v.with_y(0.0)
@@ -512,7 +538,7 @@ pub struct Mobs {
     spawn_timer: f32,
     /// 上一步结束时玩家是不是死着（见模块注释"生成和消失"）。
     player_was_dead: bool,
-    /// 一共砍死了几个。
+    /// 一共杀死了几个（剑砍死的、箭射死的；被炸死的不算）。
     kills: u32,
     /// 爆炸处的橙黄色立方体：(爆炸中心, 炸了多久)。
     blasts: Vec<(Vec3, f32)>,
@@ -539,18 +565,14 @@ impl Mobs {
     /// 从眼睛 `eye` 沿视线 `look` 挥一下剑：`reach` 以内最近的、没在倒下的怪物挨砍（见模块注释）。
     /// `sword` 还在冷却时对着怪物也不扣血；砍中了才开始冷却（挥空、挖方块都不算）。
     pub fn swing(&mut self, eye: Vec3, look: Vec3, reach: f32, sword: &mut Sword) -> Swing {
-        // 射线从眼睛到这个怪物的碰撞盒有多远；在 reach 以外就算没对着。
-        let distance = |mob: &Mob| ray_aabb(eye, look, &mob.body.aabb()).filter(|&d| d <= reach);
-        let nearest = self
-            .list
-            .iter_mut()
-            .filter(|mob| mob.dying.is_none())
-            .filter_map(|mob| Some((distance(mob)?, mob)))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((_, mob)) = nearest else {
+        let Some(mob) = self.nearest_standing(eye, look, reach) else {
             // 射线穿过倒下的怪物（不挡住后面的活怪物）；可要是只对着倒下的怪物，
             // 它还在眼前，这一下不能当成"没对着怪物"去挖它身后的方块。
-            return if self.list.iter().any(|mob| distance(mob).is_some()) {
+            let on_a_falling_mob = self
+                .list
+                .iter()
+                .any(|mob| ray_distance(mob, eye, look, reach).is_some());
+            return if on_a_falling_mob {
                 Swing::Falling
             } else {
                 Swing::Miss
@@ -565,6 +587,27 @@ impl Mobs {
             self.kills += 1;
         }
         Swing::Hit { health }
+    }
+
+    /// 力度 `draw` 的箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格：
+    /// 路上最近的、没在倒下的怪物挨这一箭（见模块注释"挨箭"）。
+    /// 返回它还剩多少血（0 就是射死了）；路上没有怪物时是 `None`，箭接着飞。
+    pub fn arrow_hit(&mut self, from: Vec3, dir: Vec3, reach: f32, draw: f32) -> Option<u32> {
+        let health = self.nearest_standing(from, dir, reach)?.shot(dir, draw);
+        if health == 0 {
+            self.kills += 1;
+        }
+        Some(health)
+    }
+
+    /// 从 `origin` 沿 `dir` 的射线，`reach` 以内最近的、没在倒下的怪物（剑和箭都用它找打中了谁）。
+    fn nearest_standing(&mut self, origin: Vec3, dir: Vec3, reach: f32) -> Option<&mut Mob> {
+        self.list
+            .iter_mut()
+            .filter(|mob| mob.dying.is_none())
+            .filter_map(|mob| Some((ray_distance(mob, origin, dir, reach)?, mob)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, mob)| mob)
     }
 
     pub fn count(&self) -> usize {
@@ -1244,6 +1287,105 @@ mod tests {
         assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Falling);
         assert_eq!(mobs.kills(), 1);
         assert_eq!(mobs.list[0].health, 0);
+    }
+
+    // ---- 挨箭 ----
+
+    /// 从 `EYE` 沿 −Z 射一箭，力度 `draw`，射程 10 格。
+    fn shoot_at(mobs: &mut Mobs, draw: f32) -> Option<u32> {
+        mobs.arrow_hit(EYE, Vec3::NEG_Z, 10.0, draw)
+    }
+
+    #[test]
+    fn four_full_draw_arrows_kill_a_mudling_and_count_as_a_kill() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        let hits: Vec<Option<u32>> = (0..4).map(|_| shoot_at(&mut mobs, 1.0)).collect();
+        assert_eq!(hits, [Some(14), Some(8), Some(2), Some(0)]);
+        assert_eq!(mobs.kills(), 1);
+    }
+
+    #[test]
+    fn two_full_draw_arrows_kill_a_keg() {
+        let mut mobs = mobs_with(vec![keg_at(0.5, -1.5)]);
+        assert_eq!(shoot_at(&mut mobs, 1.0), Some(4));
+        assert_eq!(shoot_at(&mut mobs, 1.0), Some(0));
+        assert_eq!(mobs.kills(), 1);
+    }
+
+    #[test]
+    fn an_arrow_stops_at_its_reach() {
+        // 近面在 z = −1.15，离眼睛 1.65。
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+        assert_eq!(mobs.arrow_hit(EYE, Vec3::NEG_Z, 1.6, 1.0), None);
+        assert_eq!(mobs.list[0].health, 20);
+        assert_eq!(mobs.arrow_hit(EYE, Vec3::NEG_Z, 1.7, 1.0), Some(14));
+    }
+
+    #[test]
+    fn an_arrow_flies_past_a_falling_mob_into_the_one_behind() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5), mudling_at(0.5, -2.5)]);
+        for _ in 0..4 {
+            shoot_at(&mut mobs, 1.0);
+        }
+        assert_eq!(mobs.list[0].health, 0);
+        assert_eq!(shoot_at(&mut mobs, 1.0), Some(14));
+        assert_eq!(mobs.list[1].health, 14);
+        assert_eq!(mobs.kills(), 1);
+    }
+
+    /// 被射中以后走一步，挪了多少。
+    fn moved_after_one_step(mob: &mut Mob) -> Vec3 {
+        let before = mob.feet();
+        mob.step(None, &mut Rng::new(1), DT, ground);
+        mob.feet() - before
+    }
+
+    #[test]
+    fn an_arrow_pushes_along_its_flight_and_lifts_by_its_draw() {
+        // 箭往前下方飞：击退只用水平方向（−Z）。
+        let dir = Vec3::new(0.0, -0.5, -1.0).normalize();
+        for (draw, health) in [(1.0, 14), (0.5, 17)] {
+            let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
+            assert_eq!(
+                mobs.arrow_hit(Vec3::new(0.5, 65.8, 1.0), dir, 10.0, draw),
+                Some(health)
+            );
+            let mob = &mut mobs.list[0];
+            assert!(mob.pose(1.0).red);
+            let moved = moved_after_one_step(mob);
+            // 竖直速度直接设成 3 × d，这一步先减掉重力再走。
+            let lift = (ARROW_UP * draw - 32.0 * DT) * DT;
+            assert!((moved.y - lift).abs() < 2e-3, "{draw}: {moved} vs {lift}");
+            // 击退水平 5 × d 格/秒，这一步往 −Z 推了大约 5 × d / 60；游荡的那一点抵不掉它。
+            assert!(moved.z < -0.05 * draw, "{draw}: {moved}");
+            // 游荡一步最多走 0.02 格。
+            assert!(moved.x.abs() < 0.03, "{draw}: {moved}");
+        }
+    }
+
+    #[test]
+    fn an_arrow_fired_straight_down_only_lifts() {
+        let mut mobs = mobs_with(vec![mudling_at(0.5, 0.5)]);
+        assert_eq!(
+            mobs.arrow_hit(Vec3::new(0.5, 70.0, 0.5), Vec3::NEG_Y, 10.0, 1.0),
+            Some(14)
+        );
+        let moved = moved_after_one_step(&mut mobs.list[0]);
+        assert!(moved.is_finite(), "{moved}");
+        assert!(moved.y > 0.0, "{moved}");
+        assert!(moved.x.abs() < 0.03 && moved.z.abs() < 0.03, "{moved}");
+    }
+
+    #[test]
+    fn an_arrow_killed_burning_keg_never_explodes() {
+        let (keg, player, mut rng) = lit_keg();
+        let mut mobs = mobs_with(vec![keg]);
+        let from = Vec3::new(0.5, 64.6, 3.0);
+        assert_eq!(mobs.arrow_hit(from, Vec3::NEG_Z, 10.0, 1.0), Some(4));
+        // 射中不会熄灭引信。
+        assert!(mobs.list[0].fuse.is_some());
+        assert_eq!(mobs.arrow_hit(from, Vec3::NEG_Z, 10.0, 1.0), Some(0));
+        assert!(steps_until_it_blows(&mut mobs.list[0], &player, &mut rng, 120).is_empty());
     }
 
     // ---- 所有怪物（Mobs）----

@@ -1,10 +1,10 @@
-//! 怪物和剑的管线和顶点缓冲。
+//! 怪物（和箭）、右手里的武器（剑或弓）的管线和顶点缓冲。
 //!
 //! 怪物很少（十来个，每个最多 288 个顶点），每帧在 CPU 上把所有怪物拼成一个顶点数组
 //! （见 mobs/model.rs），整个写进一个顶点缓冲，一次 draw call 画完。
 //! 不用实例化，也不做视锥剔除：省下的那点 GPU 时间抵不上多写的代码。
 //!
-//! 剑也是这样的长方体（顶点已经换到世界坐标），用同一条管线，只是放在另一个顶点缓冲里：
+//! 右手里的剑或弓也是这样的长方体（顶点已经换到世界坐标），用同一条管线，只是放在另一个顶点缓冲里：
 //! 它要在另一个 render pass 里画（先清空深度，见 renderer/mod.rs）。
 
 use crate::mobs::model::EntityVertex;
@@ -59,7 +59,8 @@ impl Batch {
 pub struct Entities {
     pipeline: wgpu::RenderPipeline,
     mobs: Batch,
-    sword: Batch,
+    /// 右手里的武器：剑或弓。
+    hand: Batch,
 }
 
 impl Entities {
@@ -103,7 +104,7 @@ impl Entities {
         Entities {
             pipeline,
             mobs: Batch::new(device, "mob vertices"),
-            sword: Batch::new(device, "sword vertices"),
+            hand: Batch::new(device, "hand vertices"),
         }
     }
 
@@ -117,14 +118,14 @@ impl Entities {
         self.mobs.set(device, queue, vertices);
     }
 
-    /// 换上这一帧剑的顶点。
-    pub fn set_sword(
+    /// 换上这一帧右手里的武器的顶点。
+    pub fn set_hand(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vertices: &[EntityVertex],
     ) {
-        self.sword.set(device, queue, vertices);
+        self.hand.set(device, queue, vertices);
     }
 
     /// 在方块画完以后调用（要和方块比深度）。没有怪物时什么也不画。
@@ -132,8 +133,8 @@ impl Entities {
         self.mobs.draw(pass, &self.pipeline);
     }
 
-    /// 在清空了深度的第二个 pass 里调用：剑只和自己比深度，不会被墙挡住。
-    pub fn draw_sword(&self, pass: &mut wgpu::RenderPass) {
-        self.sword.draw(pass, &self.pipeline);
+    /// 在清空了深度的第二个 pass 里调用：武器只和自己比深度，不会被墙挡住。
+    pub fn draw_hand(&self, pass: &mut wgpu::RenderPass) {
+        self.hand.draw(pass, &self.pipeline);
     }
 }

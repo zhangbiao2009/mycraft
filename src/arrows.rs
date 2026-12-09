@@ -1,0 +1,393 @@
+//! 所有射出去的箭：射出、飞、射中怪物、插在方块上、消失。
+//!
+//! ## 每一步
+//!
+//! 箭和玩家、怪物一样按固定的物理步更新。一支飞着的箭每一步：
+//!
+//! 1. 受重力飞一步（见 projectile.rs），箭尖从这一步的起点走到终点；
+//! 2. 把这一段扫一遍，找最先碰到的实心方块（`projectile::sweep`）；
+//! 3. 再看这一段上有没有怪物，但只看到方块为止：`reach` 是碰到方块时走了多远，
+//!    没碰到方块就是整段的长度。所以箭不会隔着墙射中墙后面的怪物；
+//! 4. 射中了怪物：怪物挨这一箭（见 `Mobs::arrow_hit`），箭消失；
+//! 5. 没射中怪物但碰到了方块：箭尖停在方块的表面上，插在那里，保持飞行时的朝向；
+//! 6. 都没碰到：箭到了这一段的终点，接着飞。
+//!
+//! 箭从眼睛出发，第一步的线段就从玩家身体里面开始，所以箭**不和玩家求交**：
+//! 要不然每一箭都会射中自己。
+//!
+//! ## 怪物和方块从外面传进来
+//!
+//! `update` 不直接拿 `World` 和 `Mobs`，而是两个闭包：`is_solid` 说某一格是不是实心的，
+//! `hit_mob` 说这一段上射中了哪个怪物。这样测试里不用生成世界、摆怪物，
+//! 用 `|pos| pos.z == -6`（一堵墙）这样的闭包就能把各种情况试一遍；
+//! 游戏里传进来的就是 `World::is_solid` 和 `Mobs::arrow_hit`。
+//!
+//! ## 消失
+//!
+//! - 飞了 10 秒还没碰到东西（比如射向天空），或者掉到 y < 0：消失；
+//! - 插在方块上 5 秒后消失；那个方块被挖掉、炸掉（不再是实心的）时马上消失，
+//!   不会悬在空中。方块所在的区块被卸载了也读成空气，箭一样消失。
+//!
+//! ## 画在哪
+//!
+//! 和怪物一样，箭画在上一步和这一步之间按 `alpha` 插值的位置，画面才平滑；
+//! 插在方块上的箭两个位置一样，就不动了。
+//!
+//! 刚射出去的箭还贴着眼睛：摄像机在箭杆里面，箭杆的面都是背面、被剔掉了，
+//! 只剩箭头朝着我们的那一面，会在准星上画成一大块灰方块。
+//! 所以飞着的箭要等箭尖离射出的地方 1.5 格（箭尾也离开了 1 格）以后才画。
+//! 插住的箭不管多近都画：射到面前的墙上，箭就在那儿。
+
+use glam::{IVec3, Vec3};
+
+use crate::mobs::model::{self, EntityVertex};
+use crate::projectile::{Projectile, sweep};
+
+/// 拉满时箭射出去的速度（格/秒）。
+const SPEED: f32 = 40.0;
+/// 箭的重力加速度（格/秒²）：比玩家的 32 小，箭飞得平一些。
+const GRAVITY: f32 = 16.0;
+/// 飞着的箭离射出的地方不到这么远（格）不画，见模块注释"画在哪"。
+const SHOW_AFTER: f32 = 1.5;
+/// 飞了这么久（秒）还没碰到东西就消失。
+const FLIGHT_TIME: f32 = 10.0;
+/// 插在方块上这么久（秒）以后消失。
+const STUCK_TIME: f32 = 5.0;
+
+/// 一支箭。`flight.pos` 是箭尖；`flight.vel` 是飞行的速度，插住以后不再变，当朝向用。
+struct Arrow {
+    flight: Projectile,
+    /// 上一步结束时箭尖在哪（画的时候插值用）。
+    prev: Vec3,
+    /// 拉弓的程度，射中怪物时按它算伤害和击退。
+    draw: f32,
+    /// 从哪儿射出来的（眼睛）。
+    origin: Vec3,
+    /// 插在哪个方块上；还在飞时是 `None`。
+    stuck_in: Option<IVec3>,
+    /// 还剩多久消失（秒）：射出去时从 10 秒倒数，插住时重新从 5 秒倒数。
+    life: f32,
+}
+
+/// 所有的箭。
+#[derive(Default)]
+pub struct Arrows {
+    list: Vec<Arrow>,
+}
+
+impl Arrows {
+    /// 从眼睛 `eye` 沿视线 `look` 射一支力度 `draw` 的箭：速度 40 × d 格/秒。
+    pub fn shoot(&mut self, eye: Vec3, look: Vec3, draw: f32) {
+        self.list.push(Arrow {
+            flight: Projectile {
+                pos: eye,
+                vel: look.normalize() * SPEED * draw,
+            },
+            prev: eye,
+            draw,
+            origin: eye,
+            stuck_in: None,
+            life: FLIGHT_TIME,
+        });
+    }
+
+    /// 走一个物理步（见模块注释"每一步"）。`hit_mob(起点, 单位方向, 最远多远, 力度)`
+    /// 返回射中的怪物还剩多少血，没射中是 `None`（游戏里就是 `Mobs::arrow_hit`）。
+    /// 返回这一步每个被射中的怪物还剩多少血（大多数时候是空的）。
+    pub fn update(
+        &mut self,
+        is_solid: impl Fn(IVec3) -> bool,
+        mut hit_mob: impl FnMut(Vec3, Vec3, f32, f32) -> Option<u32>,
+        dt: f32,
+    ) -> Vec<u32> {
+        let mut hits = Vec::new();
+        self.list.retain_mut(|arrow| {
+            arrow.prev = arrow.flight.pos;
+            arrow.life -= dt;
+            if arrow.life <= 0.0 {
+                return false;
+            }
+            if let Some(block) = arrow.stuck_in {
+                // 插着的方块被挖掉、炸掉（不再是实心的）时马上消失。
+                return is_solid(block);
+            }
+            arrow.flight.step(GRAVITY, dt);
+            let (from, to) = (arrow.prev, arrow.flight.pos);
+            let path = to - from;
+            let dir = path.normalize_or_zero();
+            let block = sweep(from, to, &is_solid);
+            // 怪物只看到方块为止：不能隔着方块射中怪物。
+            let reach = block.map_or(path.length(), |hit| hit.distance);
+            // 长度为 0 的一段（直直往上射，正好停在最高点的那一步）没有方向，不找怪物。
+            if reach > 0.0
+                && let Some(health) = hit_mob(from, dir, reach, arrow.draw)
+            {
+                hits.push(health);
+                return false;
+            }
+            if let Some(hit) = block {
+                arrow.flight.pos = from + dir * hit.distance;
+                arrow.stuck_in = Some(hit.block);
+                arrow.life = STUCK_TIME;
+                return true;
+            }
+            arrow.flight.pos.y >= 0.0
+        });
+        hits
+    }
+
+    /// 所有箭的顶点（世界坐标）加到 `out` 后面，位置在上一步和这一步之间按 `alpha` 插值。
+    pub fn vertices(&self, alpha: f32, out: &mut Vec<EntityVertex>) {
+        out.reserve(self.list.len() * model::ARROW_VERTICES);
+        for arrow in &self.list {
+            let tip = arrow.prev.lerp(arrow.flight.pos, alpha);
+            if arrow.stuck_in.is_none() && tip.distance(arrow.origin) < SHOW_AFTER {
+                continue;
+            }
+            model::arrow_vertices(tip, arrow.flight.vel, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f32 = crate::timestep::PHYSICS_DT;
+
+    fn nothing(_: IVec3) -> bool {
+        false
+    }
+
+    fn no_mobs(_: Vec3, _: Vec3, _: f32, _: f32) -> Option<u32> {
+        None
+    }
+
+    /// 只有一支箭时它的箭尖。
+    fn tip(arrows: &Arrows) -> Vec3 {
+        assert_eq!(arrows.list.len(), 1);
+        arrows.list[0].flight.pos
+    }
+
+    fn is_stuck(arrows: &Arrows) -> bool {
+        arrows.list[0].stuck_in.is_some()
+    }
+
+    /// 现在画出来的箭有多少个顶点（`alpha` = 1：画在这一步的位置）。
+    fn drawn(arrows: &Arrows) -> usize {
+        let mut out = Vec::new();
+        arrows.vertices(1.0, &mut out);
+        out.len()
+    }
+
+    #[test]
+    fn a_flying_arrow_is_not_drawn_until_its_tip_is_1_5_from_where_it_was_shot() {
+        let mut arrows = Arrows::default();
+        // 拉满：一步飞 0.67 格。
+        arrows.shoot(Vec3::new(0.5, 10.0, 0.5), Vec3::NEG_Z, 1.0);
+        assert_eq!(drawn(&arrows), 0, "just shot, the tip is at the eye");
+        for _ in 0..2 {
+            arrows.update(nothing, no_mobs, DT);
+        }
+        assert_eq!(drawn(&arrows), 0, "1.33 from the eye");
+        arrows.update(nothing, no_mobs, DT);
+        assert_eq!(drawn(&arrows), model::ARROW_VERTICES, "2.0 from the eye");
+    }
+
+    #[test]
+    fn a_stuck_arrow_is_drawn_even_right_in_front_of_the_eye() {
+        let mut arrows = Arrows::default();
+        // 墙是 z = -2 那一层，表面在 z = -1；眼睛离表面 0.3（贴着墙站）。
+        arrows.shoot(Vec3::new(0.5, 10.5, -0.7), Vec3::NEG_Z, 1.0);
+        arrows.update(|pos| pos.z == -2, no_mobs, DT);
+        assert!(is_stuck(&arrows));
+        assert_eq!(drawn(&arrows), model::ARROW_VERTICES);
+    }
+
+    /// 只有 z == −6 那一层是实心的：一堵墙，正面在 z = −5。
+    fn wall(pos: IVec3) -> bool {
+        pos.z == -6
+    }
+
+    fn steps(arrows: &mut Arrows, n: usize, is_solid: impl Fn(IVec3) -> bool + Copy) -> Vec<u32> {
+        (0..n)
+            .flat_map(|_| arrows.update(is_solid, no_mobs, DT))
+            .collect()
+    }
+
+    fn shot(eye: Vec3, look: Vec3, draw: f32) -> Arrows {
+        let mut arrows = Arrows::default();
+        arrows.shoot(eye, look, draw);
+        arrows
+    }
+
+    #[test]
+    fn a_full_draw_arrow_flies_40_blocks_per_second_along_the_look() {
+        let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 1, nothing);
+        let tip = tip(&arrows);
+        assert!((tip.z + 40.0 / 60.0).abs() < 1e-4, "{tip}");
+        assert!((tip.y - (100.0 - 16.0 / 3600.0)).abs() < 1e-4, "{tip}");
+    }
+
+    #[test]
+    fn a_half_draw_arrow_flies_half_as_fast() {
+        let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 0.5);
+        steps(&mut arrows, 1, nothing);
+        assert!((tip(&arrows).z + 20.0 / 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_arrow_arcs_down_at_16_per_second_squared() {
+        let mut arrows = shot(Vec3::new(0.0, 100.0, 0.0), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 60, nothing);
+        let vel = arrows.list[0].flight.vel;
+        assert!((vel.y + 16.0).abs() < 1e-3, "{vel}");
+    }
+
+    /// 从地面（y < 64 是实心的）上方 1.6 格往前上方 45° 射，箭落在离起点水平多远的地方。
+    fn range(draw: f32) -> f32 {
+        let start = Vec3::new(0.5, 65.6, 0.5);
+        let mut arrows = shot(start, Vec3::new(0.0, 1.0, -1.0), draw);
+        let ground = |pos: IVec3| pos.y < 64;
+        for _ in 0..600 {
+            steps(&mut arrows, 1, ground);
+            if is_stuck(&arrows) {
+                let tip = tip(&arrows);
+                assert!((tip.y - 64.0).abs() < 1e-4, "{tip}");
+                return (tip - start).with_y(0.0).length();
+            }
+        }
+        panic!("the arrow never landed");
+    }
+
+    #[test]
+    fn a_fuller_draw_lands_farther() {
+        // 不算起点比地面高的那 1.6 格，射程是 v² / g：拉满 40² / 16 = 100，拉一半 20² / 16 = 25。
+        let full = range(1.0);
+        assert!((95.0..110.0).contains(&full), "{full}");
+        let half = range(0.5);
+        assert!((20.0..32.0).contains(&half), "{half}");
+    }
+
+    #[test]
+    fn an_arrow_sticks_with_its_tip_on_the_face_it_hit() {
+        let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 10, wall);
+        assert!(is_stuck(&arrows));
+        let stuck_at = tip(&arrows);
+        assert!((stuck_at.z + 5.0).abs() < 1e-4, "{stuck_at}");
+        assert!(arrows.list[0].stuck_in.is_some_and(|block| block.z == -6));
+        steps(&mut arrows, 10, wall);
+        assert_eq!(tip(&arrows), stuck_at);
+    }
+
+    #[test]
+    fn an_arrow_shot_point_blank_at_a_wall_sticks_in_it() {
+        let mut arrows = shot(Vec3::new(0.5, 100.5, -4.9), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 1, wall);
+        assert!(is_stuck(&arrows));
+        assert!((tip(&arrows).z + 5.0).abs() < 1e-4, "{}", tip(&arrows));
+    }
+
+    #[test]
+    fn a_mob_is_only_looked_for_before_the_block() {
+        // 墙的正面在 z = −1；从 z = 0.5 射，每步走 2/3 格，第 3 步碰到墙时只走了 1/6 格。
+        let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
+        let mut reaches = Vec::new();
+        for _ in 0..3 {
+            arrows.update(
+                |pos| pos.z == -2,
+                |_, _, reach, _| {
+                    reaches.push(reach);
+                    None
+                },
+                DT,
+            );
+        }
+        assert!((reaches[0] - 2.0 / 3.0).abs() < 1e-4, "{reaches:?}");
+        assert!((reaches[1] - 2.0 / 3.0).abs() < 1e-4, "{reaches:?}");
+        assert!((reaches[2] - 1.0 / 6.0).abs() < 1e-4, "{reaches:?}");
+        assert!(is_stuck(&arrows));
+    }
+
+    #[test]
+    fn an_arrow_that_hits_a_mob_vanishes_and_reports_its_health() {
+        let eye = Vec3::new(0.5, 100.5, 0.5);
+        let mut arrows = shot(eye, Vec3::NEG_Z, 1.0);
+        let mut seen = None;
+        let hits = arrows.update(
+            nothing,
+            |from, dir, _, draw| {
+                seen = Some((from, dir, draw));
+                Some(14)
+            },
+            DT,
+        );
+        assert_eq!(hits, [14]);
+        assert_eq!(arrows.list.len(), 0);
+        let (from, dir, draw) = seen.unwrap();
+        assert_eq!(from, eye);
+        assert!(dir.abs_diff_eq(Vec3::NEG_Z, 0.01), "{dir}");
+        assert!((dir.length() - 1.0).abs() < 1e-5, "{dir}");
+        assert_eq!(draw, 1.0);
+    }
+
+    /// 射进墙里，返回插着以后的箭。
+    fn stuck_in_wall() -> Arrows {
+        let mut arrows = shot(Vec3::new(0.5, 100.5, -4.9), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 1, wall);
+        assert!(is_stuck(&arrows));
+        arrows
+    }
+
+    #[test]
+    fn a_stuck_arrow_disappears_after_5_seconds() {
+        let mut arrows = stuck_in_wall();
+        steps(&mut arrows, 294, wall); // 4.9 秒
+        assert_eq!(arrows.list.len(), 1);
+        steps(&mut arrows, 9, wall); // 5.05 秒
+        assert_eq!(arrows.list.len(), 0);
+    }
+
+    #[test]
+    fn a_stuck_arrow_disappears_as_soon_as_its_block_is_gone() {
+        let mut arrows = stuck_in_wall();
+        steps(&mut arrows, 1, nothing);
+        assert_eq!(arrows.list.len(), 0);
+    }
+
+    #[test]
+    fn an_arrow_that_hits_nothing_disappears_after_10_seconds() {
+        let mut arrows = shot(Vec3::new(0.5, 2000.0, 0.5), Vec3::NEG_Z, 1.0);
+        steps(&mut arrows, 594, nothing); // 9.9 秒
+        assert_eq!(arrows.list.len(), 1);
+        steps(&mut arrows, 9, nothing); // 10.05 秒
+        assert_eq!(arrows.list.len(), 0);
+    }
+
+    #[test]
+    fn an_arrow_below_y_0_disappears() {
+        let mut arrows = shot(Vec3::new(0.5, 1.0, 0.5), Vec3::NEG_Y, 1.0);
+        steps(&mut arrows, 5, nothing);
+        assert_eq!(arrows.list.len(), 0);
+    }
+
+    /// 画出来的箭最靠前（z 最小）的那一点。
+    fn front(arrows: &Arrows, alpha: f32) -> f32 {
+        let mut out = Vec::new();
+        arrows.vertices(alpha, &mut out);
+        out.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn the_drawn_arrow_is_interpolated_between_its_last_two_steps() {
+        let mut arrows = shot(Vec3::new(0.5, 100.5, 0.5), Vec3::NEG_Z, 1.0);
+        // 先飞 3 步（2 格），离眼睛够远了才画出来；再看第 3 步和第 4 步之间。
+        steps(&mut arrows, 4, nothing);
+        let step = 40.0 / 60.0;
+        assert!((front(&arrows, 0.0) - (0.5 - 3.0 * step)).abs() < 1e-3);
+        assert!((front(&arrows, 0.5) - (0.5 - 3.5 * step)).abs() < 1e-3);
+        assert!((front(&arrows, 1.0) - (0.5 - 4.0 * step)).abs() < 1e-3);
+    }
+}

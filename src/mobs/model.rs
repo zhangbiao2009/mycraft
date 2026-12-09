@@ -1,4 +1,4 @@
-//! 怪物和剑的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
+//! 怪物、剑、弓和箭的长方体模型 → 顶点。纯函数，不碰 GPU（GPU 那边见 renderer/entity.rs）。
 //!
 //! ## 层级变换
 //!
@@ -35,6 +35,35 @@
 //! 挥砍时绕握柄往前下方劈，最后搬到右下角。最后乘上 `Camera::to_world()` 换到世界坐标，
 //! 就能和怪物用同一条管线、同一个相机矩阵画（view 矩阵正好把它变回相机坐标）。
 //!
+//! ## 弓
+//!
+//! 拿着弓时，弓在右下角，也在相机坐标里摆好（和剑一样）。弓自己的坐标：握把中心是原点，
+//! 弓竖着（+Y 朝上），射箭的方向是 −Z。所有部件都只绕 X 轴转，所以还是 `Part` 那一套：
+//!
+//! ```text
+//!   侧面看（右边是 +Z，朝着玩家）        拉满时
+//!
+//!        ╲ 上弓臂（往后弯）               ╲
+//!         ╲·                              ╲·
+//!          │·  弓弦                         │ ·
+//!   握把 ─ │ ·                       握把 ─ │   · ← 弦的中间往后拉 0.25，
+//!          │·                               │ ·      箭尾搭在这里
+//!         ╱·                              ╱·
+//!        ╱ 下弓臂                         ╱
+//! ```
+//!
+//! 弓弦是两段：从弦的中间（搭箭的地方）分别连到上下两个弓梢。没拉的时候两段正好接成一条直线；
+//! 拉弓时中间往后（+Z）退，两段各自绕中间那一点转一个角度，还是从中间连到弓梢。
+//! 弓梢和中间都在 x = 0 的平面里，所以这个角度也只是绕 X 轴转。
+//!
+//! ## 箭
+//!
+//! 箭在自己的坐标里搭好：箭尖是原点，朝 −Z，箭身往 +Z 那边伸 0.5 格。
+//! 飞着的箭要朝着飞行的方向，这个方向可以是任何方向，不能只绕一个轴转了：
+//! `Quat::from_rotation_arc(−Z, 方向)` 给出"把 −Z 转到这个方向"的最短的那个旋转
+//! （转轴垂直于两个方向，转的角度是两个方向的夹角）。
+//! 两个方向正好相反（往 +Z 飞）时这样的转轴有无数个，它会自己挑一个，转 180°。
+//!
 //! ## 绕序和背面剔除
 //!
 //! 每个面的 4 个角和方块用同一张表（`mesher::face_corners`），也一样拆成 0-1-2、0-2-3
@@ -45,7 +74,7 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use glam::{Affine3A, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 
 use super::MobKind;
 use crate::world::block::Face;
@@ -87,6 +116,36 @@ const TILT: f32 = -0.9;
 const LEAN: f32 = 0.35;
 /// 挥砍时最多往前下方劈多少（弧度）。
 const CHOP: f32 = 1.0;
+
+/// 弓的颜色（线性值）：弓身棕色 sRGB (140, 90, 45)，弓弦浅灰 (220, 220, 220)。
+const BOW_WOOD: [f32; 3] = [0.262, 0.102, 0.026];
+const STRING: [f32; 3] = [0.716, 0.716, 0.716];
+/// 握把中心在相机坐标里的位置：右下角，眼睛前方 0.9 格。
+const BOW_GRIP: Vec3 = Vec3::new(0.38, -0.25, -0.9);
+/// 弓往屏幕中间斜多少（弧度，绕 Z 轴；正的让上弓梢往左）。
+const BOW_LEAN: f32 = 0.3;
+/// 弓绕竖直方向转多少（弧度，绕 Y 轴；正的让箭头朝屏幕中间）。不转的话正好从弓的背后看过去，
+/// 弓弦和弓身叠成一条线；转一点才看得出弓臂的弧度和弦。
+const BOW_TURN: f32 = 0.2;
+/// 弓臂往后弯多少（弧度，绕 X 轴）。
+const LIMB_BEND: f32 = 0.35;
+/// 上弓臂的转轴（握把上端）和末端的中心；下弓臂上下对称。
+const LIMB_ROOT: Vec3 = Vec3::new(0.0, 0.07, 0.0);
+const LIMB_END: Vec3 = Vec3::new(0.0, 0.32, 0.0);
+/// 弓弦的粗细的一半。
+const STRING_HALF: f32 = 0.006;
+/// 拉满时弦的中间往后拉多少（格）。
+const MAX_PULL: f32 = 0.25;
+/// 搭在弦上的箭在握把左边多远（弓自己的坐标，−X 是屏幕中间那边）。
+const NOCK_SIDE: f32 = -0.035;
+
+/// 箭的颜色：箭头深灰、箭杆棕色（和剑的护手、剑柄一样），羽毛白色 sRGB (240, 240, 240)。
+const FEATHER: [f32; 3] = [0.871, 0.871, 0.871];
+/// 箭长多少（格）。
+const ARROW_LENGTH: f32 = 0.5;
+/// 一支箭有几个长方体、几个顶点。
+const ARROW_BOXES: usize = 4;
+pub const ARROW_VERTICES: usize = ARROW_BOXES * BOX_VERTICES;
 
 /// 爆炸处的立方体：橙黄色 sRGB (255, 190, 40)，不变暗；0.25 秒内边长从 1 格涨到 4 格，然后消失。
 const BLAST_ORANGE: [f32; 3] = [1.0, 0.515, 0.021];
@@ -227,6 +286,92 @@ fn sword_parts() -> [Part; 3] {
     ]
 }
 
+/// 弓弦一半的长方体：从弦的中间 `nock` 连到弓梢 `tip`（两个点都在 x = 0 的平面里，见模块注释"弓"）。
+/// 先在 `nock` 处竖着搭一根 0.012 粗的长条（往上或往下，看弓梢在哪边），再绕 `nock` 转到弓梢的方向。
+fn string_half(nock: Vec3, tip: Vec3) -> Part {
+    let to_tip = tip - nock;
+    // 长条竖着搭的那一头：往上的一半在 +length，往下的一半在 −length。
+    let end = to_tip.length().copysign(to_tip.y);
+    // (0, end, 0) 绕 X 转 φ 得到 end · (0, cos φ, sin φ)，要等于 to_tip：tan φ = z / y，
+    // 上下两半是同一个式子（往下那一半 y、z 的符号都跟着 end 一起反过来）。
+    let angle = (to_tip.z / to_tip.y).atan();
+    Part::swinging(
+        (nock + Vec3::new(-STRING_HALF, end.min(0.0), -STRING_HALF)).to_array(),
+        (nock + Vec3::new(STRING_HALF, end.max(0.0), STRING_HALF)).to_array(),
+        nock,
+        angle,
+        STRING,
+    )
+}
+
+/// 上弓梢（弓自己的坐标）：上弓臂末端的中心转过 `LIMB_BEND` 以后在哪。下弓梢上下对称。
+fn upper_tip() -> Vec3 {
+    about(LIMB_ROOT, Affine3A::from_rotation_x(LIMB_BEND)).transform_point3(LIMB_END)
+}
+
+/// 弦的中间（搭箭的地方）：没拉时在两个弓梢的连线上，拉弓时往后 `pull` 格。
+fn nock(pull: f32) -> Vec3 {
+    Vec3::new(0.0, 0.0, upper_tip().z + pull)
+}
+
+/// 弓的 5 个部件（弓自己的坐标），弦的中间（搭箭的地方）在 `nock`。
+fn bow_parts(nock: Vec3) -> [Part; 5] {
+    let tip = upper_tip();
+    let lower_tip = tip * Vec3::new(1.0, -1.0, 1.0);
+    [
+        Part::fixed([-0.025, -0.07, -0.025], [0.025, 0.07, 0.025], BOW_WOOD),
+        Part::swinging(
+            [-0.02, LIMB_ROOT.y, -0.015],
+            [0.02, LIMB_END.y, 0.015],
+            LIMB_ROOT,
+            LIMB_BEND,
+            BOW_WOOD,
+        ),
+        Part::swinging(
+            [-0.02, -LIMB_END.y, -0.015],
+            [0.02, -LIMB_ROOT.y, 0.015],
+            -LIMB_ROOT,
+            -LIMB_BEND,
+            BOW_WOOD,
+        ),
+        string_half(nock, tip),
+        string_half(nock, lower_tip),
+    ]
+}
+
+/// 箭的 4 个部件，箭自己的坐标：箭尖是原点，朝 −Z。两片羽毛交叉成十字。
+fn arrow_parts() -> [Part; ARROW_BOXES] {
+    [
+        Part::fixed([-0.025, -0.025, 0.0], [0.025, 0.025, 0.08], GUARD),
+        Part::fixed(
+            [-0.0125, -0.0125, 0.08],
+            [0.0125, 0.0125, ARROW_LENGTH],
+            HANDLE,
+        ),
+        Part::fixed([-0.04, -0.004, 0.38], [0.04, 0.004, 0.49], FEATHER),
+        Part::fixed([-0.004, -0.04, 0.38], [0.004, 0.04, 0.49], FEATHER),
+    ]
+}
+
+/// 把部件（各自绕自己的转轴转好）经过 `transform` 加到 `out` 后面。
+fn parts_vertices(
+    parts: impl IntoIterator<Item = Part>,
+    transform: Affine3A,
+    out: &mut Vec<EntityVertex>,
+) {
+    for part in parts {
+        let limb = about(part.pivot, Affine3A::from_rotation_x(part.angle));
+        box_vertices(
+            part.min,
+            part.max,
+            transform * limb,
+            part.color,
+            part.shaded,
+            out,
+        );
+    }
+}
+
 /// 两种颜色各取一半。
 fn mix(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
@@ -250,10 +395,44 @@ pub fn sword_vertices(to_world: Affine3A, progress: Option<f32>) -> Vec<EntityVe
         * Affine3A::from_rotation_x(TILT);
     let parts = sword_parts();
     let mut out = Vec::with_capacity(parts.len() * BOX_VERTICES);
-    for part in parts {
-        box_vertices(part.min, part.max, hand, part.color, part.shaded, &mut out);
+    parts_vertices(parts, hand, &mut out);
+    out
+}
+
+/// 右手里的弓的顶点（世界坐标）。`to_world` 是 `Camera::to_world()`；
+/// `draw` 是拉弓的程度（0..=1），没在拉时是 `None`。拉弓时弦的中间往后拉 0.25 × d，
+/// 一支箭搭在弦上（箭尾在弦的中间），跟着往后退。
+pub fn bow_vertices(to_world: Affine3A, draw: Option<f32>) -> Vec<EntityVertex> {
+    let nock = nock(draw.unwrap_or(0.0) * MAX_PULL);
+    // 从右往左：先转一点露出弓弦，再往中间斜，再搬到右下角、换到世界坐标。
+    let hand = to_world
+        * Affine3A::from_translation(BOW_GRIP)
+        * Affine3A::from_rotation_z(BOW_LEAN)
+        * Affine3A::from_rotation_y(BOW_TURN);
+    let parts = bow_parts(nock);
+    let mut out = Vec::with_capacity(parts.len() * BOX_VERTICES + ARROW_VERTICES);
+    parts_vertices(parts, hand, &mut out);
+    if draw.is_some() {
+        // 箭尖在箭尾前面 0.5 格，箭尾搭在弦的中间。
+        let tip = nock + Vec3::new(NOCK_SIDE, 0.0, -ARROW_LENGTH);
+        parts_vertices(
+            arrow_parts(),
+            hand * Affine3A::from_translation(tip),
+            &mut out,
+        );
     }
     out
+}
+
+/// 一支箭的顶点（世界坐标）加到 `out` 后面：箭尖在 `tip`，朝着 `dir`（不用是单位向量）。
+/// `dir` 是 0（直直往上射，正好在最高点停住的那一刻）时箭头朝下。
+pub fn arrow_vertices(tip: Vec3, dir: Vec3, out: &mut Vec<EntityVertex>) {
+    let turn = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or(Vec3::NEG_Y));
+    parts_vertices(
+        arrow_parts(),
+        Affine3A::from_rotation_translation(turn, tip),
+        out,
+    );
 }
 
 /// 把一个怪物的所有长方体加到 `out` 后面（世界坐标）。
@@ -267,18 +446,21 @@ pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
         * Affine3A::from_rotation_y(-pose.yaw)
         * about(FALL_PIVOT, Affine3A::from_rotation_z(pose.fall * FRAC_PI_2))
         * Affine3A::from_scale(Vec3::splat(pose.scale));
-    for part in parts {
-        let limb = about(part.pivot, Affine3A::from_rotation_x(part.angle));
-        // 刚挨了一剑的红比闪白要紧：两个都有时显示红。
-        let color = if pose.red {
-            mix(part.color, HURT_RED)
+    // 刚挨了一剑的红比闪白要紧：两个都有时显示红。
+    let tint = |color| {
+        if pose.red {
+            mix(color, HURT_RED)
         } else if pose.white {
-            mix(part.color, FLASH_WHITE)
+            mix(color, FLASH_WHITE)
         } else {
-            part.color
-        };
-        box_vertices(part.min, part.max, body * limb, color, part.shaded, out);
-    }
+            color
+        }
+    };
+    let parts = parts.map(|part| Part {
+        color: tint(part.color),
+        ..part
+    });
+    parts_vertices(parts, body, out);
 }
 
 /// 爆炸过了 `age` 秒时，`center` 处那个橙黄色立方体的 36 个顶点。
@@ -662,9 +844,9 @@ mod tests {
         sword_vertices(Affine3A::IDENTITY, progress)
     }
 
-    /// 这个顶点是剑的哪个部件：颜色是 BLADE、GUARD、HANDLE 之一乘上某个面的亮度。
-    fn part_color(v: &EntityVertex) -> [f32; 3] {
-        *[BLADE, GUARD, HANDLE]
+    /// 这个顶点是哪个部件的：颜色是 `bases` 之一乘上某个面的亮度，返回那个基础颜色。
+    fn base_of(v: &EntityVertex, bases: &[[f32; 3]]) -> [f32; 3] {
+        *bases
             .iter()
             .find(|base| {
                 Face::ALL.iter().any(|&face| {
@@ -672,7 +854,27 @@ mod tests {
                     (0..3).all(|i| (v.color[i] - base[i] * shade).abs() < 1e-6)
                 })
             })
-            .unwrap_or_else(|| panic!("not a sword colour: {:?}", v.color))
+            .unwrap_or_else(|| panic!("not one of {bases:?}: {:?}", v.color))
+    }
+
+    /// 这个顶点是剑的哪个部件：剑刃、护手、剑柄。
+    fn part_color(v: &EntityVertex) -> [f32; 3] {
+        base_of(v, &[BLADE, GUARD, HANDLE])
+    }
+
+    /// 相机坐标里的顶点经过 `to_world` 以后。
+    fn moved(vertices: Vec<EntityVertex>, to_world: Affine3A) -> Vec<EntityVertex> {
+        vertices
+            .into_iter()
+            .map(|v| EntityVertex {
+                position: to_world.transform_point3(position(&v)).to_array(),
+                ..v
+            })
+            .collect()
+    }
+
+    fn some_camera() -> Affine3A {
+        crate::camera::Camera::new(Vec3::new(3.0, 70.0, -2.0), 1.0, -0.3).to_world()
     }
 
     /// 剑尖（相机坐标里的剑）：离握柄超过 0.5 的顶点只有剑刃最远那一端的角
@@ -733,17 +935,177 @@ mod tests {
 
     #[test]
     fn the_sword_follows_the_camera() {
-        let to_world = crate::camera::Camera::new(Vec3::new(3.0, 70.0, -2.0), 1.0, -0.3).to_world();
-        let moved: Vec<EntityVertex> = sword(None)
-            .into_iter()
-            .map(|v| EntityVertex {
-                position: to_world.transform_point3(position(&v)).to_array(),
-                ..v
-            })
-            .collect();
+        let to_world = some_camera();
         assert!(same_positions(
             &sword_vertices(to_world, None),
-            &moved,
+            &moved(sword(None), to_world),
+            1e-4
+        ));
+    }
+
+    // ---- 箭 ----
+
+    fn arrow(tip: Vec3, dir: Vec3) -> Vec<EntityVertex> {
+        let mut out = Vec::new();
+        arrow_vertices(tip, dir, &mut out);
+        out
+    }
+
+    /// 顶点沿箭的方向（单位向量 `dir`）在箭尖前面多远：箭身上都是负的。
+    fn along(v: &EntityVertex, tip: Vec3, dir: Vec3) -> f32 {
+        (position(v) - tip).dot(dir)
+    }
+
+    #[test]
+    fn an_arrow_is_0_5_long_and_points_along_its_direction() {
+        let tip = Vec3::new(3.0, 4.0, 5.0);
+        // +Z 正好和模型本来的朝向（−Z）相反，转法不唯一，也要转对。
+        for dir in [
+            Vec3::NEG_Z,
+            Vec3::Z,
+            Vec3::NEG_Y,
+            Vec3::new(1.0, -1.0, 2.0).normalize(),
+        ] {
+            // 方向不用是单位向量（飞着的箭直接传速度）。
+            let vertices = arrow(tip, dir * 40.0);
+            assert_eq!(vertices.len(), ARROW_BOXES * BOX_VERTICES);
+            for v in &vertices {
+                let offset = position(v) - tip;
+                let s = offset.dot(dir);
+                assert!((-0.5 - 1e-4..=1e-4).contains(&s), "{dir}: {s}");
+                assert!((offset - s * dir).length() < 0.06, "{dir}: {offset}");
+            }
+            assert!(vertices.iter().any(|v| along(v, tip, dir) > -0.01), "{dir}");
+            assert!(vertices.iter().any(|v| along(v, tip, dir) < -0.49), "{dir}");
+        }
+    }
+
+    #[test]
+    fn an_arrow_has_a_dark_head_a_brown_shaft_and_white_feathers() {
+        let (tip, dir) = (Vec3::ZERO, Vec3::new(1.0, -1.0, 2.0).normalize());
+        let vertices = arrow(tip, dir);
+        let of = |base: [f32; 3]| {
+            vertices
+                .iter()
+                .filter(move |v| base_of(v, &[GUARD, HANDLE, FEATHER]) == base)
+        };
+        assert_eq!(of(GUARD).count(), BOX_VERTICES);
+        assert_eq!(of(HANDLE).count(), BOX_VERTICES);
+        assert_eq!(of(FEATHER).count(), 2 * BOX_VERTICES);
+        assert!(of(GUARD).all(|v| along(v, tip, dir) > -0.1));
+        assert!(of(FEATHER).all(|v| along(v, tip, dir) < -0.35));
+        assert_srgb(FEATHER, [240, 240, 240]);
+    }
+
+    // ---- 弓 ----
+
+    /// 相机坐标里的弓（相机在原点，看向 −Z）。
+    fn bow(draw: Option<f32>) -> Vec<EntityVertex> {
+        bow_vertices(Affine3A::IDENTITY, draw)
+    }
+
+    /// `base` 颜色的那些部件的顶点位置。
+    fn colored(vertices: &[EntityVertex], base: [f32; 3]) -> Vec<Vec3> {
+        let bases = [BOW_WOOD, STRING, GUARD, HANDLE, FEATHER];
+        vertices
+            .iter()
+            .filter(|v| base_of(v, &bases) == base)
+            .map(position)
+            .collect()
+    }
+
+    /// 搭在弦上的箭：箭头、箭杆、羽毛三种颜色的顶点。
+    fn nocked_arrow(vertices: &[EntityVertex]) -> Vec<Vec3> {
+        [GUARD, HANDLE, FEATHER]
+            .into_iter()
+            .flat_map(|base| colored(vertices, base))
+            .collect()
+    }
+
+    /// 最靠后（离相机最近、z 最大）的那个点的 z。
+    fn rearmost(points: &[Vec3]) -> f32 {
+        points.iter().map(|p| p.z).fold(f32::MIN, f32::max)
+    }
+
+    #[test]
+    fn the_bow_is_brown_wood_with_a_light_grey_string() {
+        let vertices = bow(None);
+        assert_eq!(vertices.len(), 5 * BOX_VERTICES);
+        assert_eq!(colored(&vertices, BOW_WOOD).len(), 3 * BOX_VERTICES);
+        assert_eq!(colored(&vertices, STRING).len(), 2 * BOX_VERTICES);
+        assert_srgb(BOW_WOOD, [140, 90, 45]);
+        assert_srgb(STRING, [220, 220, 220]);
+    }
+
+    #[test]
+    fn the_bow_is_held_on_the_right_in_front_of_the_near_plane() {
+        for draw in [None, Some(0.0), Some(1.0)] {
+            for v in bow(draw) {
+                let p = position(&v);
+                // 近裁剪面在 0.1：比它近的部分会被裁掉。
+                assert!(p.x > 0.1 && p.z < -0.1, "{draw:?}: {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_drawn_string_and_arrow_stay_on_screen_at_4_3() {
+        // 垂直视角 70°：上下看得到 y / −z < tan 35°；4:3 的窗口左右再乘 4/3。
+        let half = 35f32.to_radians().tan();
+        let vertices = bow(Some(1.0));
+        let string = colored(&vertices, STRING);
+        for p in string.into_iter().chain(nocked_arrow(&vertices)) {
+            assert!(p.x / -p.z < half * 4.0 / 3.0, "{p}");
+            assert!((p.y / -p.z).abs() < half, "{p}");
+        }
+    }
+
+    #[test]
+    fn drawing_pulls_the_string_back_up_to_0_25() {
+        let rest = rearmost(&colored(&bow(None), STRING));
+        for (draw, back) in [(0.5, 0.125), (1.0, 0.25)] {
+            let pulled = rearmost(&colored(&bow(Some(draw)), STRING));
+            assert!(
+                (pulled - rest - back).abs() < 0.01,
+                "{draw}: {}",
+                pulled - rest
+            );
+        }
+    }
+
+    #[test]
+    fn each_string_half_runs_from_the_nock_to_its_bow_tip() {
+        let upper = upper_tip();
+        let lower = upper * Vec3::new(1.0, -1.0, 1.0);
+        for pull in [0.0, 0.1, MAX_PULL] {
+            let nock = nock(pull);
+            for tip in [upper, lower] {
+                let part = string_half(nock, tip);
+                // 长条远离弦中间的那一头的中心，转过去以后应该正好落在弓梢上。
+                let far_y = if tip.y > 0.0 { part.max.y } else { part.min.y };
+                let far_end = (part.min + part.max).with_y(0.0) / 2.0 + Vec3::Y * far_y;
+                let end = about(part.pivot, Affine3A::from_rotation_x(part.angle))
+                    .transform_point3(far_end);
+                assert!(end.abs_diff_eq(tip, 1e-5), "{pull}: {end} vs {tip}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_arrow_is_nocked_only_while_drawing() {
+        assert!(nocked_arrow(&bow(None)).is_empty());
+        let start = bow(Some(0.0));
+        assert_eq!(start.len(), (5 + ARROW_BOXES) * BOX_VERTICES);
+        let back = rearmost(&nocked_arrow(&bow(Some(1.0)))) - rearmost(&nocked_arrow(&start));
+        assert!((back - 0.25).abs() < 0.01, "{back}");
+    }
+
+    #[test]
+    fn the_bow_follows_the_camera() {
+        let to_world = some_camera();
+        assert!(same_positions(
+            &bow_vertices(to_world, Some(0.5)),
+            &moved(bow(Some(0.5)), to_world),
             1e-4
         ));
     }

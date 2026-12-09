@@ -40,6 +40,17 @@ pub fn raycast(
     max_distance: f32,
     is_solid: impl Fn(IVec3) -> bool,
 ) -> Option<RayHit> {
+    raycast_with_distance(origin, direction, max_distance, is_solid).map(|(hit, _)| hit)
+}
+
+/// 和 `raycast` 一样，再加上射线进入碰到的那一格时走了多远（格）。
+/// 这个距离 DDA 本来就知道：跨过的那条格线的 `t_max`（见下面的图）。
+pub fn raycast_with_distance(
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    is_solid: impl Fn(IVec3) -> bool,
+) -> Option<(RayHit, f32)> {
     // 归一化以后，"沿射线走了 t"就是走了 t 格的距离，可以直接和 max_distance 比。
     let dir = direction.try_normalize()?;
     let mut cell = origin.floor().as_ivec3();
@@ -88,10 +99,13 @@ pub fn raycast(
             // 沿 +X 走跨过格线，是从新格子的 -X 面进去的：法线和前进方向相反。
             let mut normal = IVec3::ZERO;
             normal[axis] = -step[axis];
-            return Some(RayHit {
-                block: cell,
-                normal,
-            });
+            return Some((
+                RayHit {
+                    block: cell,
+                    normal,
+                },
+                t_max[axis],
+            ));
         }
         t_max[axis] += t_delta[axis];
     }

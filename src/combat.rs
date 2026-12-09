@@ -1,4 +1,4 @@
-//! 战斗用的纯函数：射线打盒子、剑能砍多远、剑的计时。
+//! 战斗用的纯函数：射线打盒子、剑能砍多远、剑的计时、拉弓的计时和箭的伤害。
 //!
 //! ## 射线和盒子求交：slab 方法
 //!
@@ -41,6 +41,21 @@
 //! 而不是被直直地按进地里。正好在中心正上方、或者就在中心时没有水平方向，只往上抛，不会算出 NaN。
 //!
 //! 闪白（`Flash`）也按距离：就在眼前时不透明度 0.8，16 格以外不闪，0.4 秒内淡完。
+//!
+//! ## 拉弓
+//!
+//! 弓只有两个状态：没在拉（`held` 是 `None`）、正在拉（记着拉了多久）。
+//!
+//! ```text
+//!             按下左键 start()
+//!   没在拉 ───────────────────→ 正在拉（held 从 0 往上涨）
+//!     ↑                            │
+//!     └── 松开 release() ──────────┤  拉了 ≥ 0.1 秒：射出一支箭，力度 d = min(held / 1 秒, 1)
+//!     └── 死了 / Esc / 失焦 / Q ───┘  cancel()：直接松掉，不射
+//! ```
+//!
+//! 箭的伤害和击退都按 d 算：伤害 round(6 × d)，击退水平 5 × d、向上 3 × d。
+//! d ≥ 0.1 时伤害至少是 round(0.6) = 1，射中了总会扣血。
 
 use glam::{IVec3, Vec3};
 
@@ -68,6 +83,12 @@ const FLASH_PEAK: f32 = 0.8;
 const FLASH_RANGE: f32 = 16.0;
 /// 闪白多久淡完（秒）。
 const FLASH_TIME: f32 = 0.4;
+/// 拉满弓要多久（秒）。
+const FULL_DRAW: f32 = 1.0;
+/// 拉弓程度不到它就不射（只是点了一下左键）。
+const MIN_DRAW: f32 = 0.1;
+/// 拉满时一箭的伤害。
+const ARROW_DAMAGE: f32 = 6.0;
 
 /// 射线 `origin + t · dir` 进入 `aabb` 时的 t（`dir` 是单位向量时就是距离）。
 /// 起点在盒子里面（含边界）时是 0；盒子在身后、或者碰不到时是 `None`。
@@ -148,6 +169,75 @@ impl Sword {
         self.swing_left = (self.swing_left - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
     }
+}
+
+/// 右手拿的武器，按 Q 切换。开局拿剑。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Weapon {
+    #[default]
+    Sword,
+    Bow,
+}
+
+impl Weapon {
+    /// 剑 ↔ 弓。
+    pub fn toggle(self) -> Weapon {
+        match self {
+            Weapon::Sword => Weapon::Bow,
+            Weapon::Bow => Weapon::Sword,
+        }
+    }
+
+    /// 日志里用的名字。
+    pub fn name(self) -> &'static str {
+        match self {
+            Weapon::Sword => "sword",
+            Weapon::Bow => "bow",
+        }
+    }
+}
+
+/// 弓：拉了多久（见模块注释"拉弓"）。
+#[derive(Default)]
+pub struct Bow {
+    /// 正在拉时是拉了多久（秒）；没在拉时是 `None`。
+    held: Option<f32>,
+}
+
+impl Bow {
+    /// 按下左键：从头开始拉。
+    pub fn start(&mut self) {
+        self.held = Some(0.0);
+    }
+
+    /// 过了 `dt` 秒：正在拉的话，接着往后拉。
+    pub fn update(&mut self, dt: f32) {
+        if let Some(held) = &mut self.held {
+            *held += dt;
+        }
+    }
+
+    /// 拉弓的程度 d（0..=1，1 秒拉满）；没在拉时是 `None`。
+    pub fn draw(&self) -> Option<f32> {
+        self.held.map(|held| (held / FULL_DRAW).min(1.0))
+    }
+
+    /// 松开左键：不再拉。拉得够（d ≥ 0.1）就返回这一箭的 d，只点了一下返回 `None`。
+    pub fn release(&mut self) -> Option<f32> {
+        let draw = self.draw();
+        self.held = None;
+        draw.filter(|&d| d >= MIN_DRAW)
+    }
+
+    /// 直接松掉，不射箭。
+    pub fn cancel(&mut self) {
+        self.held = None;
+    }
+}
+
+/// 力度 d 的一箭扣多少血：round(6 × d)。
+pub fn arrow_damage(draw: f32) -> u32 {
+    (ARROW_DAMAGE * draw).round() as u32
 }
 
 /// 一次爆炸对被炸的一方的效果：扣多少血，水平往哪推多快（格/秒），往上抛多快（格/秒）。
@@ -401,5 +491,66 @@ mod tests {
         flash.update(0.3);
         flash.start(8.0);
         assert!((flash.opacity() - 0.4).abs() < 1e-6);
+    }
+
+    // ---- 弓 ----
+
+    #[test]
+    fn the_game_starts_with_the_sword_and_q_alternates_with_the_bow() {
+        assert_eq!(Weapon::default(), Weapon::Sword);
+        assert_eq!(Weapon::Sword.toggle(), Weapon::Bow);
+        assert_eq!(Weapon::Sword.toggle().toggle(), Weapon::Sword);
+        assert_eq!(Weapon::Sword.name(), "sword");
+        assert_eq!(Weapon::Bow.name(), "bow");
+    }
+
+    fn drawn_for(seconds: f32) -> Bow {
+        let mut bow = Bow::default();
+        bow.start();
+        bow.update(seconds);
+        bow
+    }
+
+    #[test]
+    fn a_bow_draws_fully_in_one_second() {
+        let mut bow = Bow::default();
+        assert_eq!(bow.draw(), None);
+        // 没在拉的时候，时间过去也不会自己拉起来。
+        bow.update(1.0);
+        assert_eq!(bow.draw(), None);
+        bow.start();
+        assert_eq!(bow.draw(), Some(0.0));
+        bow.update(0.5);
+        assert_eq!(bow.draw(), Some(0.5));
+        bow.update(0.7);
+        assert_eq!(bow.draw(), Some(1.0));
+    }
+
+    #[test]
+    fn releasing_shoots_at_the_current_draw_and_stops_drawing() {
+        let mut bow = drawn_for(0.6);
+        assert!(close(bow.release(), 0.6, 1e-6));
+        assert_eq!(bow.draw(), None);
+        assert_eq!(bow.release(), None);
+    }
+
+    #[test]
+    fn a_tap_under_a_tenth_of_a_second_shoots_nothing() {
+        assert_eq!(drawn_for(0.09).release(), None);
+        assert!(close(drawn_for(0.1).release(), 0.1, 1e-6));
+    }
+
+    #[test]
+    fn cancelling_drops_the_draw_without_a_shot() {
+        let mut bow = drawn_for(0.8);
+        bow.cancel();
+        assert_eq!(bow.draw(), None);
+        assert_eq!(bow.release(), None);
+    }
+
+    #[test]
+    fn a_full_draw_arrow_does_6_and_weaker_draws_round() {
+        let damage = [1.0, 0.75, 0.5, 0.25, 0.1].map(arrow_damage);
+        assert_eq!(damage, [6, 5, 3, 2, 1]);
     }
 }

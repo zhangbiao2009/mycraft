@@ -15,8 +15,9 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::arrows::Arrows;
 use crate::camera::Camera;
-use crate::combat::{self, Flash, Sword};
+use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
@@ -70,6 +71,12 @@ pub struct App {
     mobs: Mobs,
     /// 右手里的剑：挥砍动画和攻击冷却的计时（见 combat.rs）。每帧更新一次。
     sword: Sword,
+    /// 右手拿的是剑还是弓，Q 切换。
+    weapon: Weapon,
+    /// 弓：拉了多久（见 combat.rs"拉弓"）。每帧更新一次。
+    bow: Bow,
+    /// 所有射出去的箭（见 arrows.rs）。和玩家、怪物一起按固定步长更新。
+    arrows: Arrows,
     /// 爆炸时屏幕闪白（见 combat.rs）。每帧更新一次。
     flash: Flash,
     /// 固定时间步长：这一帧要跑几步物理、渲染时插值到哪里（见 timestep.rs）。
@@ -117,6 +124,9 @@ impl App {
             // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
             mobs: Mobs::new(WORLD_SEED as u64),
             sword: Sword::default(),
+            weapon: Weapon::default(),
+            bow: Bow::default(),
+            arrows: Arrows::default(),
             flash: Flash::default(),
             timestep: FixedTimestep::default(),
             selected: Block::HOTBAR[0],
@@ -187,8 +197,9 @@ impl ApplicationHandler for App {
                     self.cursor_grabbed
                 });
             }
-            // 锁定以后，左键挥剑：对着近处的怪物就砍它，否则挖掉准星对着的方块；
-            // 右键在准星对着的方块被瞄准的那个面外面放一个方块。
+            // 锁定以后，拿着剑时左键挥剑：对着近处的怪物就砍它，否则挖掉准星对着的方块；
+            // 拿着弓时左键按下开始拉弓（松开才射，见下面的 `Released`），不挖、不砍。
+            // 右键（拿什么都一样）在准星对着的方块被瞄准的那个面外面放一个方块。
             // 死了的时候不能砍、不能挖也不能放：死亡画面上点左键是复活（死了 1 秒以后才算）。
             // 没锁定时的第一下点击走上面那个分支，只锁定鼠标，不会顺便复活。
             WindowEvent::MouseInput {
@@ -205,6 +216,7 @@ impl ApplicationHandler for App {
                 let (eye, look) = (self.camera.position(), self.camera.forward());
                 let hit = player::target(&self.world, eye, look);
                 match button {
+                    MouseButton::Left if self.weapon == Weapon::Bow => self.bow.start(),
                     MouseButton::Left => {
                         // 每次按下都挥一下剑；砍不砍得到怪物，看下面。
                         self.sword.swing();
@@ -228,10 +240,7 @@ impl ApplicationHandler for App {
                             Swing::Cooldown | Swing::Falling => {}
                             // 砍中了（剑的冷却已经在 `Mobs::swing` 里开始了）。
                             Swing::Hit { health } => {
-                                log::info!("Hit a mob, {health} health left");
-                                if health == 0 {
-                                    log::info!("Killed a mob ({} kills)", self.mobs.kills());
-                                }
+                                log_mob_hit("Hit a mob", health, self.mobs.kills())
                             }
                         }
                     }
@@ -257,6 +266,20 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
+            // 松开左键：弓拉得够（≥ 0.1 秒）就沿视线射出一支箭；只点了一下（`release` 返回 `None`）不射。
+            // 拉到一半时死了、按了 Esc、窗口失去焦点、按 Q 换了武器，就不能再拉弓了（`can_draw`）：
+            // 这一下松开不射，弓在下一帧松掉。
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if can_draw(self.weapon, self.cursor_grabbed, self.player.health()) => {
+                if let Some(draw) = self.bow.release() {
+                    self.arrows
+                        .shoot(self.camera.position(), self.camera.forward(), draw);
+                    log::info!("Shot an arrow (draw {draw:.2})");
+                }
+            }
             // 按住一个键时系统会不停地发"自动重复"事件。移动只关心按下和松开，
             // 调试开关按一次只切换一次，所以都忽略重复事件。
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
@@ -274,6 +297,11 @@ impl ApplicationHandler for App {
                             input::release_cursor(renderer.window(), &mut self.cursor_grabbed)
                         });
                         self.heartbeat.set_grabbed(self.cursor_grabbed);
+                    }
+                    // 换武器（拉到一半的弓在下一帧松掉，见 `can_draw`）。
+                    KeyCode::KeyQ => {
+                        self.weapon = self.weapon.toggle();
+                        log::info!("Weapon: {}", self.weapon.name());
                     }
                     KeyCode::F1 if renderer.supports_wireframe() => {
                         toggle(&mut self.debug.wireframe, "Wireframe");
@@ -367,6 +395,20 @@ impl ApplicationHandler for App {
                     );
                     // 怪物在玩家之后走：追的是玩家这一步走到的位置。
                     blasts.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
+                    // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
+                    // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
+                    let hits = self.arrows.update(
+                        |pos| self.world.is_solid(pos),
+                        |from, dir, reach, draw| self.mobs.arrow_hit(from, dir, reach, draw),
+                        PHYSICS_DT,
+                    );
+                    for health in hits {
+                        log_mob_hit("Arrow hit a mob", health, self.mobs.kills());
+                    }
+                }
+                // 不能再拉弓了（死了、鼠标没锁、换成了剑）：拉到一半的弓直接松掉，不射。
+                if !can_draw(self.weapon, self.cursor_grabbed, self.player.health()) {
+                    self.bow.cancel();
                 }
                 log_health_change(&before, self.player.health());
                 renderer.set_health(self.player.health());
@@ -380,6 +422,7 @@ impl ApplicationHandler for App {
                 renderer.set_flash(self.flash.opacity());
                 // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
                 self.sword.update(frame_time);
+                self.bow.update(frame_time);
 
                 // 跟着玩家加载、卸载区块（物理跑完以后，用玩家这一帧的新位置）。
                 load_chunks(
@@ -394,12 +437,16 @@ impl ApplicationHandler for App {
                 let alpha = self.timestep.alpha();
                 self.camera
                     .set_position(self.player.interpolated_eye(alpha));
-                renderer.set_mobs(&self.mobs.vertices(alpha));
-                // 剑跟着这一帧的相机（插值以后的位置）走。
-                renderer.set_sword(&model::sword_vertices(
-                    self.camera.to_world(),
-                    self.sword.progress(),
-                ));
+                // 箭和怪物拼进同一个顶点数组，一次画完。
+                let mut entities = self.mobs.vertices(alpha);
+                self.arrows.vertices(alpha, &mut entities);
+                renderer.set_mobs(&entities);
+                // 右手里的剑或弓跟着这一帧的相机（插值以后的位置）走。
+                let to_world = self.camera.to_world();
+                renderer.set_hand(&match self.weapon {
+                    Weapon::Sword => model::sword_vertices(to_world, self.sword.progress()),
+                    Weapon::Bow => model::bow_vertices(to_world, self.bow.draw()),
+                });
                 // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
                 let hit =
                     player::target(&self.world, self.camera.position(), self.camera.forward());
@@ -582,6 +629,20 @@ fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, ce
         center.z,
         dirty.len()
     );
+}
+
+/// 现在能不能拉弓：拿着弓、鼠标锁着、活着。不能的时候，拉到一半的弓松掉、松开左键也不射
+/// （死了、按 Esc、窗口失去焦点、按 Q 换武器都归这一条管）。
+fn can_draw(weapon: Weapon, cursor_grabbed: bool, health: &Health) -> bool {
+    weapon == Weapon::Bow && cursor_grabbed && !health.is_dead()
+}
+
+/// 剑砍中、箭射中怪物的日志：`what` 加上还剩多少血，打死了再记一行击杀数。
+fn log_mob_hit(what: &str, health: u32, kills: u32) {
+    log::info!("{what}, {health} health left");
+    if health == 0 {
+        log::info!("Killed a mob ({kills} kills)");
+    }
 }
 
 /// 这一帧的物理跑完后，生命值和之前比有什么变化，写进日志：掉血、死了。
