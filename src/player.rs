@@ -268,7 +268,7 @@ fn free_height_above(body: &Body, is_solid: impl Fn(IVec3) -> bool) -> f32 {
 }
 
 /// 脚踩在 `feet` 时，眼睛（相机）的位置。
-fn eye_above_feet(feet: Vec3) -> Vec3 {
+pub(crate) fn eye_above_feet(feet: Vec3) -> Vec3 {
     feet + Vec3::new(0.0, EYE_HEIGHT, 0.0)
 }
 

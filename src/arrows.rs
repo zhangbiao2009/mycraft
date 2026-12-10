@@ -73,9 +73,9 @@ struct Arrow {
 /// 一支箭这一步碰到了什么（`Arrows::update` 返回）。调用方拿它记日志、放声音（M10）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArrowEvent {
-    /// 射中了一个怪物，它还剩 `health` 点血（0 就是射死了）。`at` 是这一步箭尖出发的地方，
+    /// 射中了一个怪物（还剩多少血见 `mobs::Event::Struck`）。`at` 是这一步箭尖出发的地方，
     /// 离怪物不到一步（1 格）。
-    HitMob { at: Vec3, health: u32 },
+    HitMob { at: Vec3 },
     /// 插在了方块上，`at` 是箭尖（方块的表面上）。每支箭只报一次：插住的那一步。
     Stuck { at: Vec3 },
 }
@@ -103,12 +103,12 @@ impl Arrows {
     }
 
     /// 走一个物理步（见模块注释"每一步"）。`hit_mob(起点, 单位方向, 最远多远, 力度)`
-    /// 返回射中的怪物还剩多少血，没射中是 `None`（游戏里就是 `Mobs::arrow_hit`）。
+    /// 说射没射中怪物（游戏里是 `Mobs::arrow_hit`，加入的一方是 `Session::shoot`）。
     /// 返回这一步射中了哪些怪物、插住了哪些箭（大多数时候是空的）。
     pub fn update(
         &mut self,
         is_solid: impl Fn(IVec3) -> bool,
-        mut hit_mob: impl FnMut(Vec3, Vec3, f32, f32) -> Option<u32>,
+        mut hit_mob: impl FnMut(Vec3, Vec3, f32, f32) -> bool,
         dt: f32,
     ) -> Vec<ArrowEvent> {
         let mut events = Vec::new();
@@ -129,10 +129,8 @@ impl Arrows {
                 block,
             } = arrow.flight.fly(GRAVITY, dt, &is_solid);
             // `reach` 只到方块为止，不能隔着方块射中怪物；这一步没动时是 0，不找怪物。
-            if reach > 0.0
-                && let Some(health) = hit_mob(from, dir, reach, arrow.draw)
-            {
-                events.push(ArrowEvent::HitMob { at: from, health });
+            if reach > 0.0 && hit_mob(from, dir, reach, arrow.draw) {
+                events.push(ArrowEvent::HitMob { at: from });
                 return false;
             }
             // `fly` 已经让箭停在了方块的表面上。
@@ -174,8 +172,8 @@ mod tests {
         false
     }
 
-    fn no_mobs(_: Vec3, _: Vec3, _: f32, _: f32) -> Option<u32> {
-        None
+    fn no_mobs(_: Vec3, _: Vec3, _: f32, _: f32) -> bool {
+        false
     }
 
     /// 只有一支箭时它的箭尖。
@@ -297,7 +295,7 @@ mod tests {
         (0..steps).any(|_| {
             let hits = arrows.update(
                 nothing,
-                |from, dir, reach, _| ray_aabb(from, dir, &mob).filter(|&d| d <= reach).map(|_| 1),
+                |from, dir, reach, _| ray_aabb(from, dir, &mob).is_some_and(|d| d <= reach),
                 DT,
             );
             hits.iter()
@@ -359,7 +357,7 @@ mod tests {
                 |pos| pos.z == -2,
                 |_, _, reach, _| {
                     reaches.push(reach);
-                    None
+                    false
                 },
                 DT,
             );
@@ -370,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn an_arrow_that_hits_a_mob_vanishes_and_reports_its_health() {
+    fn an_arrow_that_hits_a_mob_vanishes_and_reports_where() {
         let eye = Vec3::new(0.5, 100.5, 0.5);
         let mut arrows = shot(eye, Vec3::NEG_Z, 1.0);
         let mut seen = None;
@@ -378,17 +376,11 @@ mod tests {
             nothing,
             |from, dir, _, draw| {
                 seen = Some((from, dir, draw));
-                Some(14)
+                true
             },
             DT,
         );
-        assert_eq!(
-            hits,
-            [ArrowEvent::HitMob {
-                at: eye,
-                health: 14
-            }]
-        );
+        assert_eq!(hits, [ArrowEvent::HitMob { at: eye }]);
         assert_eq!(arrows.list.len(), 0);
         let (from, dir, draw) = seen.unwrap();
         assert_eq!(from, eye);

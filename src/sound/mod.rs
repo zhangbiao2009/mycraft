@@ -196,12 +196,15 @@ pub fn edit_sound(old: Option<Block>, new: Block) -> Option<Sound> {
     })
 }
 
-/// 剑或箭打中一个怪物、它还剩 `health` 点血时放的声音："啪"，打死了再加一声惨叫"啊——"（M10c）。
-pub fn hit_sounds(health: u32) -> &'static [Sound] {
-    if health == 0 {
-        &[Sound::Hit, Sound::MobDeath]
-    } else {
-        &[Sound::Hit]
+/// 有人打中一个怪物、它还剩 `health` 点血（`Event::Struck`）时放的声音：
+/// "啪"，打死了再加一声惨叫"啊——"（M10c）。`mine`（我打的）时"啪"在打中的那一刻已经放过了
+/// （M11d：加入的一方要等主机说还剩多少血，"啪"不能等），这里只剩惨叫。
+pub fn struck_sounds(mine: bool, health: u32) -> &'static [Sound] {
+    match (mine, health == 0) {
+        (false, false) => &[Sound::Hit],
+        (false, true) => &[Sound::Hit, Sound::MobDeath],
+        (true, false) => &[],
+        (true, true) => &[Sound::MobDeath],
     }
 }
 
@@ -331,9 +334,15 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_and_a_death_when_the_mob_has_no_health_left() {
-        assert_eq!(hit_sounds(5), [Sound::Hit]);
-        assert_eq!(hit_sounds(0), [Sound::Hit, Sound::MobDeath]);
+    fn someone_else_s_hit_is_a_hit_and_a_death_when_the_mob_has_no_health_left() {
+        assert_eq!(struck_sounds(false, 5), [Sound::Hit]);
+        assert_eq!(struck_sounds(false, 0), [Sound::Hit, Sound::MobDeath]);
+    }
+
+    #[test]
+    fn my_own_hit_was_heard_when_i_hit_so_only_the_death_is_left() {
+        assert_eq!(struck_sounds(true, 5), []);
+        assert_eq!(struck_sounds(true, 0), [Sound::MobDeath]);
     }
 
     #[test]

@@ -18,7 +18,7 @@ It is a learning project. It was built in small milestones, each with its own sh
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
 - **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions, a scream when a monster dies, and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
-- **Play together on a LAN** (in progress). One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Everyone digs and builds in the same world and sees the same monsters, which live on the host. Fighting them together comes next.
+- **Play together on a LAN** (in progress). One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Everyone digs and builds in the same world and fights the same monsters, which live on the host.
 
 There is no text rendering. Live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -67,7 +67,7 @@ cargo run --release -- --join
 - Jackets: the host wears mustard, players 1–3 wear blue, red and green.
 - Everyone digs and builds in the same world: the host decides every block change and tells the others, so a guest's dig shows up after a round trip to the host (a few milliseconds on a home network). Someone who joins later sees everything dug and built before. You can't place a block where you see another player standing.
 - Monsters live on the host. It spawns them around every player, keeps the ground under everyone loaded, and each monster chases whoever is nearest. The others draw the monsters the host sends, 0.1 s late like the other players, and hear their fuses, spits and explosions. Only the host's F5 switches monsters on and off.
-- For now, only the host can hit monsters and only the host gets hurt by them; a guest walks through their attacks unharmed, and a guest's sword swing at a monster just swings (it doesn't dig the block behind it either). Fighting together comes in the next version.
+- Everyone fights the same monsters. You hit what you see on your own screen: a guest hears the hit at once and tells the host, which checks it (the monster is still there and not falling over; for the sword, that you stood within reach) and applies it, so a guest's hit shows on the monster about a tenth of a second later. Everyone hears every hit and every death scream. Monsters hurt guests too (fists, spores, explosions); a guest can die and respawn like the host. The kill count in the title is your own kills.
 - If someone leaves, the others stop seeing them. If the host quits, the others keep playing alone.
 
 ## Controls

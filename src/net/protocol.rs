@@ -45,14 +45,15 @@ use glam::Vec3;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::mobs::MobsFrame;
 use crate::mobs::model::Held;
+use crate::mobs::{MobsFrame, Strike};
 use crate::world::BlockChange;
 
 /// 联机版本号：消息或者联机的规则改了就加 1。握手时两边不一样，主机就拒绝。
 /// 2：M11b 加了方块改动（`Blocks`）。
 /// 3：M11c 加了怪物（`ToGuest::Mobs`），人的样子里加了活着没有、能不能挨打。
-pub const NET_VERSION: u32 = 3;
+/// 4：M11d 加了"我打中了几号"（`ToHost::Strike`），发生的事里加了谁打中了怪物（`Event::Struck`）。
+pub const NET_VERSION: u32 = 4;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -113,6 +114,8 @@ pub enum ToHost {
     State(PlayerState),
     /// 我想这样改方块（挖、放、我这边的火药桶炸了）：主机照着改，再告诉所有人。
     Blocks(Edits),
+    /// 我用剑砍中、用箭射中了你的一个怪物（M11d）：主机检查过再算数（`Mobs::struck_by`）。
+    Strike(Strike),
 }
 
 /// 主机发给加入的一方的消息（变体的顺序同样不能改）。
@@ -205,7 +208,7 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::{Event, MobKind, MobState, MobsFrame};
+    use crate::mobs::{Event, Hit, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;
     use glam::IVec3;
 
@@ -271,6 +274,16 @@ mod tests {
             ToHost::Hello { version: 1 },
             ToHost::State(s),
             ToHost::Blocks(Edits::one(place)),
+            ToHost::Strike(Strike {
+                id: 7,
+                hit: Hit::Sword,
+                dir: Vec3::new(0.6, -0.8, 0.0),
+            }),
+            ToHost::Strike(Strike {
+                id: 4_000_000_000,
+                hit: Hit::Arrow { draw: 0.25 },
+                dir: Vec3::NEG_Z,
+            }),
         ] {
             assert_eq!(round_trip(&msg), msg);
         }
@@ -304,6 +317,11 @@ mod tests {
                         amount: 9,
                         push: Vec3::new(-3.0, 0.0, 4.0),
                         up: 5.0,
+                    },
+                    Event::Struck {
+                        by: 3,
+                        at: Vec3::new(1.0, 64.8, -2.0),
+                        health: 0,
                     },
                 ],
             }),

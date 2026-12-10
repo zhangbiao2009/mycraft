@@ -27,8 +27,7 @@ use glam::{FloatExt, Vec3};
 #[cfg(test)]
 use super::model::MAX_VERTICES_PER_MOB;
 use super::model::{self, BLAST_TIME, EntityVertex};
-use super::{Event, MobState, MobsFrame, pose_of};
-use crate::combat::ray_aabb;
+use super::{Aim, Event, MobState, MobsFrame, aim_at, pose_of};
 use crate::net::track::{Shown, passed, shown, turn};
 
 /// 最多留几条"怪物的样子"：主机每秒发 20 条，40 条是 2 秒。
@@ -94,14 +93,13 @@ impl Remote {
         events
     }
 
-    /// 从眼睛 `eye` 沿视线 `look`（单位向量）、`reach` 格以内最先碰到的、这一刻画着的怪物的编号。
-    /// 加入的一方挥剑时用：对着主机的怪物就不挖它身后的方块（M11c 还砍不着它，M11d 说"我打了几号"）。
-    pub fn aimed(&self, now: Instant, eye: Vec3, look: Vec3, reach: f32) -> Option<u32> {
-        self.mobs_at(now)
-            .filter_map(|(mob, _)| Some((mob.id, ray_aabb(eye, look, &mob.aabb())?)))
-            .filter(|&(_, distance)| distance <= reach)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+    /// 从眼睛 `eye` 沿视线 `look`（单位向量）看，`reach` 格以内对着这一刻画着的哪个怪物
+    /// （加入的一方挥剑、箭飞的时候用，M11d）：和一个人玩时找的一样（见 `aim_at`）。
+    pub fn aim(&self, now: Instant, eye: Vec3, look: Vec3, reach: f32) -> Option<Aim> {
+        let mobs = self
+            .mobs_at(now)
+            .map(|(mob, _)| (mob.id, mob.aabb(), mob.dying.is_none()));
+        aim_at(mobs, eye, look, reach)
     }
 
     /// 这一刻画着的每个怪物：(样子, 前后两条之间走过的距离)。在前后两条之间的，同一个编号插值；
@@ -334,19 +332,52 @@ mod tests {
         assert!(remote.take_events(t0 + ms(1100) + DELAY).is_empty());
     }
 
-    /// 加入的一方挥剑（M11c 审查）：对着这一刻画着的怪物，`reach` 以内最先碰到的那个。
+    /// 挥剑的眼睛：比怪物的脚高 1.6 格，平视 +X 正对着它们的身体。
+    const EYE: Vec3 = Vec3::new(0.5, 65.6, 0.5);
+
+    /// 倒下了 0.1 秒的泥巴人。
+    fn falling(id: u32, x: f32) -> MobState {
+        MobState {
+            dying: Some(0.1),
+            ..mudling(id, x)
+        }
+    }
+
+    /// 加入的一方挥剑（M11c 审查、M11d）：对着这一刻画着的、没在倒下的怪物，`reach` 以内最先碰到的那个。
     #[test]
-    fn a_swing_finds_the_first_drawn_mob_within_reach() {
+    fn a_swing_finds_the_first_standing_mob_within_reach() {
         let mut remote = Remote::default();
         let t0 = Instant::now();
         remote.push(t0, frame(vec![mudling(7, 9.5), mudling(4, 3.5)]));
         let now = t0 + DELAY;
-        let eye = Vec3::new(0.5, 65.6, 0.5);
-        assert_eq!(remote.aimed(now, eye, Vec3::X, 3.5), Some(4));
-        assert_eq!(remote.aimed(now, eye, Vec3::X, 2.0), None);
-        assert_eq!(remote.aimed(now, eye, Vec3::Z, 3.5), None);
-        assert_eq!(remote.aimed(now, eye, Vec3::X, 20.0), Some(4));
-        assert_eq!(Remote::default().aimed(now, eye, Vec3::X, 3.5), None);
+        assert_eq!(remote.aim(now, EYE, Vec3::X, 3.5), Some(Aim::Standing(4)));
+        assert_eq!(remote.aim(now, EYE, Vec3::X, 2.0), None);
+        assert_eq!(remote.aim(now, EYE, Vec3::Z, 3.5), None);
+        assert_eq!(remote.aim(now, EYE, Vec3::X, 20.0), Some(Aim::Standing(4)));
+        assert_eq!(Remote::default().aim(now, EYE, Vec3::X, 3.5), None);
+    }
+
+    /// 只对着正在倒下的怪物：砍不着它，但也不挖它身后的方块（和一个人玩时的 `Swing::Falling` 一样）。
+    #[test]
+    fn a_falling_mob_alone_on_the_ray_is_falling() {
+        let mut remote = Remote::default();
+        let t0 = Instant::now();
+        remote.push(t0, frame(vec![falling(4, 3.5)]));
+        let now = t0 + DELAY;
+        assert_eq!(remote.aim(now, EYE, Vec3::X, 3.5), Some(Aim::Falling));
+        assert_eq!(remote.aim(now, EYE, Vec3::Z, 3.5), None);
+    }
+
+    /// 倒下的怪物不挡住它后面的活怪物。
+    #[test]
+    fn a_standing_mob_behind_a_falling_one_is_aimed_at() {
+        let mut remote = Remote::default();
+        let t0 = Instant::now();
+        remote.push(t0, frame(vec![falling(4, 2.5), mudling(7, 3.5)]));
+        assert_eq!(
+            remote.aim(t0 + DELAY, EYE, Vec3::X, 3.5),
+            Some(Aim::Standing(7))
+        );
     }
 
     #[test]
