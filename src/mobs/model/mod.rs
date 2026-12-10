@@ -82,7 +82,7 @@ use crate::world::block::Face;
 use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
 
 mod figure;
-pub use figure::{Figure, Held, figure_vertices, hand_vertices};
+pub use figure::{Figure, Held, JACKETS, figure_vertices, hand_vertices};
 
 /// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
 pub(super) const BOX_VERTICES: usize = 36;

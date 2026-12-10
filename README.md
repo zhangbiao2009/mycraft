@@ -18,6 +18,7 @@ It is a learning project. It was built in small milestones, each with its own sh
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
 - **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions, a scream when a monster dies, and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
+- **Play together on a LAN** (in progress). One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Digging and monsters are still separate on each computer for now; sharing them comes next.
 
 There is no text rendering. Live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -31,7 +32,7 @@ There is no text rendering. Live statistics (FPS, position, chunks, triangles, h
 
   Windows may work but is not tested.
 
-The game uses only eight crates: `winit`, `wgpu`, `glam`, `bytemuck`, `pollster`, `log`, `env_logger` and `cpal` (audio output).
+The game uses only ten crates: `winit`, `wgpu`, `glam`, `bytemuck`, `pollster`, `log`, `env_logger`, `cpal` (audio output), and `serde` with `postcard` (network messages).
 
 ## Build and run
 
@@ -44,6 +45,27 @@ cargo run --release
 `cargo run` (debug) is also playable: dependencies are optimized even in debug builds.
 
 Click the window to capture the mouse, then look around with the mouse.
+
+## Playing together on a LAN
+
+All computers need the same version of the game. On one computer:
+
+```sh
+cargo run --release -- --host
+```
+
+On each of the others (up to three):
+
+```sh
+cargo run --release -- --join
+```
+
+`--join` looks for the host on the local network for up to 10 seconds. If it can't find it (some routers block broadcasts), give the host's address: `--join 192.168.1.5`. With no arguments the game is single-player and opens no network port.
+
+- The game uses port **41730**, TCP and UDP. A firewall on the host must let it in (for example `sudo ufw allow 41730` on Ubuntu, if `ufw` is on).
+- On macOS, the first run may ask whether the terminal may find devices on the local network, or accept incoming connections. Allow it.
+- Jackets: the host wears mustard, players 1–3 wear blue, red and green.
+- If someone leaves, the others stop seeing them. If the host quits, the others keep playing alone.
 
 ## Controls
 
@@ -82,6 +104,7 @@ The high points; the learning notes go into each one:
 - **Voxel ray casting** (Amanatides & Woo DDA) picks the block you are looking at.
 - **Per-axis collision** with sub-steps, so fast falls can't tunnel through the ground.
 - **Sound** is synthesized at startup from noise, sine sweeps and filters, including a sweeping band-pass (a state-variable filter) for the arrow's whoosh. The monsters' death scream is a small source–filter voice: a band-limited harmonic "throat" on a rough, wobbling, falling pitch, shaped into "ah" by three formant band-passes. Footsteps and screams come in four takes and never repeat the same one twice in a row. The main thread sends "play this, this loud on each side" over a bounded channel; `cpal`'s audio thread mixes the playing sounds without allocating or locking.
+- **LAN play** uses plain `std::net`. Finding the host is a UDP broadcast ("is there a host?" / "here, on this port"). The game itself runs over TCP: each message is a 4-byte length followed by a `postcard`-encoded `serde` enum. Every connection has a reader and a writer thread, so the game loop never waits on the network; an empty message every second keeps quiet connections alive, and five silent seconds mean the other side is gone. Other players are drawn 0.1 s in the past, interpolated between the two updates around that moment, so they move smoothly although updates arrive only 20 times a second.
 - **A watchdog thread** ends the process if the main thread hangs while the mouse is captured. On X11, a hung game holding the mouse grab would otherwise lock the whole desktop.
 
 Logs go to the terminal and to `mycraft.log` in the working directory. The previous run's log is kept as `mycraft.prev.log`. For more detail, run with `RUST_LOG=info`.
@@ -102,6 +125,7 @@ src/
   world/               blocks, chunks, terrain, mesher, chunk loader
   renderer/            wgpu setup, pipelines, textures, HUD, shaders
   sound/               sound synthesis, mixing, audio output
+  net/                 LAN play: messages, connections, finding the host, drawing others
 docs/
   notes/               learning notes, one per milestone (Chinese)
   superpowers/plans/   implementation plans, one per milestone

@@ -11,7 +11,7 @@ use glam::{IVec2, IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -22,6 +22,8 @@ use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::mobs::{Event, Mobs, Swing, model};
+use crate::net::Session;
+use crate::net::protocol::PlayerState;
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::sound::{self, Audio, Sound, Stride};
@@ -38,8 +40,6 @@ const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
-/// 世界种子：同一个种子永远生成同一个世界。
-const WORLD_SEED: u32 = 2026;
 /// 相机的起始朝向：看向 -Z、略微低头，能看到前方几格的地面。
 const START_YAW: f32 = 0.0;
 const START_PITCH: f32 = -20f32.to_radians();
@@ -99,15 +99,19 @@ pub struct App {
     heartbeat: Arc<Heartbeat>,
     /// 声音（M10）：发生了什么就叫它放一个；M 静音。没有声卡时什么也不放。
     audio: Audio,
+    /// 联机（M11）：一个人玩、当主机或者加入。每个物理步把自己的样子交给它，每帧从它那儿收别人的样子。
+    session: Session,
 }
 
 impl App {
     /// 开局先把以原点为中心的区块在主线程上一次加载齐（见 `World::generate`），再算出生点。
     /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载，
     /// 慢的活交给工作线程（见 `load_chunks`）。
-    pub fn new(heartbeat: Arc<Heartbeat>) -> App {
+    ///
+    /// 世界种子来自 `session`：一个人玩和当主机用自己的，加入的一方用主机给的，地形才一样。
+    pub fn new(heartbeat: Arc<Heartbeat>, session: Session) -> App {
         let start = Instant::now();
-        let world = World::generate(WORLD_SEED, IVec2::ZERO, RENDER_DISTANCE);
+        let world = World::generate(session.seed(), IVec2::ZERO, RENDER_DISTANCE);
         log::info!(
             "World: generated {} chunks in {} ms",
             world.chunk_count(),
@@ -129,7 +133,7 @@ impl App {
             workers,
             player,
             // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
-            mobs: Mobs::new(WORLD_SEED as u64),
+            mobs: Mobs::new(session.seed() as u64),
             sword: Sword::default(),
             weapon: Weapon::default(),
             bow: Bow::default(),
@@ -145,6 +149,7 @@ impl App {
             last_frame: Instant::now(),
             heartbeat,
             audio,
+            session,
         }
     }
 }
@@ -430,6 +435,14 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
+                    // 联机：我这一步走完的样子（每 3 步发一次，见 net/mod.rs）。
+                    self.session.step(PlayerState {
+                        feet: self.player.feet(),
+                        yaw: self.camera.yaw(),
+                        pitch: self.camera.pitch(),
+                        walked: self.player.body().walked(),
+                        held: held(self.weapon, &self.sword, &self.bow),
+                    });
                     // 脚步：只在行走模式、活着时响（飞的时候走过的距离也在增加）。
                     // 这和"能被打"是同一条规则，用 `vulnerable`，不另写一遍。
                     if self.player.vulnerable()
@@ -512,14 +525,20 @@ impl ApplicationHandler for App {
                 // 箭和怪物拼进同一个顶点数组，一次画完。
                 let mut entities = self.mobs.vertices(alpha);
                 self.arrows.vertices(alpha, &mut entities);
-                let held = match self.weapon {
-                    Weapon::Sword => model::Held::Sword(self.sword.progress()),
-                    Weapon::Bow => model::Held::Bow(self.bow.draw()),
-                };
+                // 联机：收别人发来的样子（不等网络），把别人也画进同一个顶点数组。
+                self.session.poll();
+                self.session.figures(now, &mut entities);
+                let held = held(self.weapon, &self.sword, &self.bow);
+                // 自己的外套：按自己的编号（一个人玩时是 0 号的芥末黄）。
+                let jacket = self.session.jacket();
                 match self.view {
                     // 第一人称：右下角拿着武器的手，跟着这一帧的相机（插值以后的位置）走。
                     View::First => {
-                        renderer.set_hand(&model::hand_vertices(self.camera.to_world(), held));
+                        renderer.set_hand(&model::hand_vertices(
+                            self.camera.to_world(),
+                            held,
+                            jacket,
+                        ));
                     }
                     // 第三人称：整个人和怪物一起画在世界里，右下角什么也不画。
                     View::Third => {
@@ -533,6 +552,7 @@ impl ApplicationHandler for App {
                             },
                             held,
                             camera_back: self.camera.back(),
+                            jacket,
                         };
                         model::figure_vertices(&figure, &mut entities);
                         renderer.set_hand(&[]);
@@ -561,6 +581,19 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+
+    /// 一批事件处理完、要睡觉之前。渲染在跑时什么都不用做：每帧都会 `poll`、`step`。
+    /// 窗口看不见、渲染停了的时候，联机还得接着收发（见 `Session::idle`）：定个闹钟，
+    /// 到时候醒来再收发一次。一个人玩就一直睡到有事件来。
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let paused = self.renderer.is_some() && !self.heartbeat.snapshot().rendering;
+        let wake = if paused {
+            self.session.idle(Instant::now())
+        } else {
+            None
+        };
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     /// 设备事件：直接来自鼠标、键盘等硬件，不经过窗口。
@@ -723,6 +756,14 @@ fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, ce
         center.z,
         dirty.len()
     );
+}
+
+/// 手里拿着什么、挥到哪儿或者拉了多少：画自己的手、自己的人形，和报给别人都用它。
+fn held(weapon: Weapon, sword: &Sword, bow: &Bow) -> model::Held {
+    match weapon {
+        Weapon::Sword => model::Held::Sword(sword.progress()),
+        Weapon::Bow => model::Held::Bow(bow.draw()),
+    }
 }
 
 /// 方块 `pos` 的中心（挖、放方块的声音从这里发出来）。

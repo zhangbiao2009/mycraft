@@ -31,6 +31,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Affine3A, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ARROW_VERTICES, BOW_BOXES, BOX_VERTICES, EntityVertex, HANDLE_LENGTH, Part, about, bow_hand,
@@ -39,9 +40,18 @@ use super::{
 };
 
 /// 人形的颜色（线性值，和怪物一样，见 model/mod.rs）。配色是这个项目自己的：
-/// 芥末黄的外套 sRGB (219, 163, 43)，深蓝灰的裤子 (56, 66, 92)，深棕色的靴子 (77, 48, 28)，
+/// 外套见 `JACKETS`，深蓝灰的裤子 sRGB (56, 66, 92)，深棕色的靴子 (77, 48, 28)，
 /// 肤色 (237, 191, 153)，深棕色的头发 (43, 28, 18)，深色的眼睛。
-const JACKET: [f32; 3] = [0.71, 0.367, 0.025];
+///
+/// 外套有四种颜色，联机时每人一件，按编号（M11，见 spec「几个人，谁穿什么」）：
+/// 0 号（主机，一个人玩时也是 0 号）芥末黄 sRGB (219, 163, 43)，1 号蓝 (52, 120, 220)，
+/// 2 号红 (200, 50, 50)，3 号绿 (60, 160, 70)。裤子、靴子、头发都一样，只看外套就分得出谁是谁。
+pub const JACKETS: [[f32; 3]; 4] = [
+    [0.71, 0.367, 0.025],
+    [0.034, 0.188, 0.716],
+    [0.578, 0.032, 0.032],
+    [0.045, 0.352, 0.061],
+];
 const TROUSERS: [f32; 3] = [0.040, 0.055, 0.107];
 const BOOTS: [f32; 3] = [0.073, 0.030, 0.012];
 const SKIN: [f32; 3] = [0.848, 0.522, 0.319];
@@ -90,15 +100,18 @@ const HANDLE_MIDDLE: Vec3 = Vec3::new(0.0, -HANDLE_LENGTH / 2.0, 0.0);
 
 /// 手里拿着什么，拿着的东西在干什么：剑的挥砍进度（0..1，没在挥时是 `None`），
 /// 或者弓拉了多少（0..=1，没在拉时是 `None`）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// 联机时它也在消息里（`net::protocol::PlayerState`），所以能序列化。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Held {
     Sword(Option<f32>),
     Bow(Option<f32>),
 }
 
 /// 第一人称右下角的武器和握着它的手（世界坐标）。`to_world` 是 `Camera::to_world()`。
-/// 先是武器（和 `sword_vertices` / `bow_vertices` 一样），后面接着拳头和袖子。
-pub fn hand_vertices(to_world: Affine3A, held: Held) -> Vec<EntityVertex> {
+/// 先是武器（和 `sword_vertices` / `bow_vertices` 一样），后面接着拳头和袖子；
+/// 袖子是自己那件外套（`jacket`）的颜色。
+pub fn hand_vertices(to_world: Affine3A, held: Held, jacket: [f32; 3]) -> Vec<EntityVertex> {
     // 弓的长方体比剑多，按弓（加上搭着的箭）留够地方，一帧只分配一次。
     let mut out = Vec::with_capacity((BOW_BOXES + FOREARM_BOXES) * BOX_VERTICES + ARROW_VERTICES);
     // 拳头的中心：剑是剑柄的中间（跟着剑一起前倾、斜过来），弓是握把的中间（手的原点）。
@@ -113,7 +126,7 @@ pub fn hand_vertices(to_world: Affine3A, held: Held) -> Vec<EntityVertex> {
             bow_hand(to_world)
         }
     };
-    parts_vertices(forearm_parts(), forearm(fist), &mut out);
+    parts_vertices(forearm_parts(jacket), forearm(fist), &mut out);
     out
 }
 
@@ -124,7 +137,7 @@ fn forearm(fist: Affine3A) -> Affine3A {
 }
 
 /// 第三人称里一个人的姿势：脚底在哪（已经插值）、面朝哪（yaw）、头抬多高（pitch）、
-/// 走路时手脚摆多少（`limb_swing`）、手里拿着什么，还有相机在眼睛后面多远。
+/// 走路时手脚摆多少（`limb_swing`）、手里拿着什么、穿哪件外套，还有相机在眼睛后面多远。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Figure {
     pub feet: Vec3,
@@ -132,6 +145,8 @@ pub struct Figure {
     pub pitch: f32,
     pub swing: f32,
     pub held: Held,
+    /// 外套的颜色（`JACKETS` 里的一种，按这个人的编号）。
+    pub jacket: [f32; 3],
     /// 相机在眼睛后面多远（格，`Camera::back`）。不到 1 格时不画头：
     /// 相机就在头里面或者紧贴着后脑勺，画出来只有挡住大半个屏幕的后脑勺，
     /// 或者从头里面看到的头发底面、眼睛背面（几块黑方块）。
@@ -145,7 +160,7 @@ pub fn figure_vertices(figure: &Figure, out: &mut Vec<EntityVertex>) {
     let body = Affine3A::from_translation(figure.feet) * Affine3A::from_rotation_y(-figure.yaw);
     out.reserve((FIGURE_BOXES + BOW_BOXES) * BOX_VERTICES + ARROW_VERTICES);
     // 相机离眼睛太近时不画头（见 `Figure::camera_back`）：头的 5 个部件排在最后，少拿几个就行。
-    let parts = body_parts(figure.swing, figure.pitch);
+    let parts = body_parts(figure.swing, figure.pitch, figure.jacket);
     let shown = if figure.camera_back < HEAD_HIDDEN_WITHIN {
         BELOW_HEAD
     } else {
@@ -154,7 +169,7 @@ pub fn figure_vertices(figure: &Figure, out: &mut Vec<EntityVertex>) {
     parts_vertices(parts.into_iter().take(shown), body, out);
     // 右臂拿着武器，不跟着走路摆：右袖、右手和武器都挂在右臂的坐标系上。
     let arm = body * right_arm(figure.held);
-    parts_vertices(right_arm_parts(), arm, out);
+    parts_vertices(right_arm_parts(figure.jacket), arm, out);
     match figure.held {
         // 剑从竖着（+Y）往前、往外倒，护手在拳头顶上。
         Held::Sword(_) => parts_vertices(
@@ -187,17 +202,18 @@ fn right_arm(held: Held) -> Affine3A {
     about(RIGHT_SHOULDER, rotation)
 }
 
-/// 右袖和右手（本地坐标，手臂垂着时），由 `right_arm` 摆到位置上。
-fn right_arm_parts() -> [Part; 2] {
+/// 右袖和右手（本地坐标，手臂垂着时），由 `right_arm` 摆到位置上。袖子是 `jacket` 的颜色。
+fn right_arm_parts(jacket: [f32; 3]) -> [Part; 2] {
     [
-        Part::fixed([0.25, 0.87, -0.1], [0.41, 1.35, 0.1], JACKET),
+        Part::fixed([0.25, 0.87, -0.1], [0.41, 1.35, 0.1], jacket),
         Part::fixed([0.26, 0.75, -0.09], [0.4, 0.87, 0.09], SKIN),
     ]
 }
 
 /// 人形身体除了右臂以外的 12 个长方体（本地坐标）。左边是 −X。`swing` 是走路时四肢摆的角度，
 /// `pitch` 是头上下转的角度。正角度让下端往前（−Z），所以头转 `pitch` 时正值抬头。
-fn body_parts(swing: f32, pitch: f32) -> [Part; 12] {
+/// 身体和左袖是 `jacket` 的颜色。
+fn body_parts(swing: f32, pitch: f32, jacket: [f32; 3]) -> [Part; 12] {
     [
         // 左腿、左靴，右腿、右靴（靴尖往前多出一点）。
         Part::swinging(
@@ -216,14 +232,14 @@ fn body_parts(swing: f32, pitch: f32) -> [Part; 12] {
             TROUSERS,
         ),
         Part::swinging([0.01, 0.0, -0.15], [0.24, 0.15, 0.12], HIP, -swing, BOOTS),
-        Part::fixed([-0.25, 0.75, -0.14], [0.25, 1.35, 0.14], JACKET),
+        Part::fixed([-0.25, 0.75, -0.14], [0.25, 1.35, 0.14], jacket),
         // 左袖、左手（和右腿一起往前）。
         Part::swinging(
             [-0.41, 0.87, -0.1],
             [-0.25, 1.35, 0.1],
             SHOULDER,
             -swing,
-            JACKET,
+            jacket,
         ),
         Part::swinging(
             [-0.4, 0.75, -0.09],
@@ -247,15 +263,15 @@ fn body_parts(swing: f32, pitch: f32) -> [Part; 12] {
     ]
 }
 
-/// 拳头（中心在原点）和袖子（从拳头沿 +Z 一直伸到手肘），手臂自己的坐标。
-fn forearm_parts() -> [Part; FOREARM_BOXES] {
+/// 拳头（中心在原点）和袖子（从拳头沿 +Z 一直伸到手肘），手臂自己的坐标。袖子是 `jacket` 的颜色。
+fn forearm_parts(jacket: [f32; 3]) -> [Part; FOREARM_BOXES] {
     let (fist, sleeve) = (FIST_HALF, SLEEVE_HALF);
     [
         Part::fixed([-fist, -fist, -fist], [fist, fist, fist], SKIN),
         Part::fixed(
             [-sleeve, -sleeve, fist],
             [sleeve, sleeve, FOREARM.length()],
-            JACKET,
+            jacket,
         ),
     ]
 }
@@ -274,7 +290,7 @@ mod tests {
 
     /// 第一人称（相机在原点）拿着 `held` 时，拳头的中心和袖子的顶点。
     fn fist_and_sleeve(held: Held) -> (Vec3, Vec<EntityVertex>) {
-        let hand = hand_vertices(Affine3A::IDENTITY, held);
+        let hand = hand_vertices(Affine3A::IDENTITY, held, JACKETS[0]);
         let arm = &hand[hand.len() - FOREARM_BOXES * BOX_VERTICES..];
         (centre(&arm[..BOX_VERTICES]), arm[BOX_VERTICES..].to_vec())
     }
@@ -313,6 +329,7 @@ mod tests {
             swing: 0.0,
             held: Held::Sword(None),
             camera_back: 4.0,
+            jacket: JACKETS[0],
         }
     }
 
@@ -445,7 +462,7 @@ mod tests {
                 Held::Sword(progress) => sword(progress),
                 Held::Bow(draw) => bow(draw),
             };
-            let hand = hand_vertices(Affine3A::IDENTITY, held);
+            let hand = hand_vertices(Affine3A::IDENTITY, held, JACKETS[0]);
             assert_eq!(hand.len(), weapon.len() + FOREARM_BOXES * BOX_VERTICES);
             assert_eq!(hand[..weapon.len()], weapon[..]);
         }
@@ -480,7 +497,7 @@ mod tests {
         let half_width = half_height * 4.0 / 3.0;
         // 拳头和袖子：画的就是这两个盒子（手臂自己的坐标），从眼睛看过去会不会挡住。
         let to_arm = forearm(bow_hand(Affine3A::IDENTITY)).inverse();
-        let boxes = forearm_parts().map(|part| Aabb {
+        let boxes = forearm_parts(JACKETS[0]).map(|part| Aabb {
             min: part.min,
             max: part.max,
         });
@@ -523,5 +540,33 @@ mod tests {
                 "{held:?}: {far}"
             );
         }
+    }
+
+    #[test]
+    fn the_four_jackets_differ_and_the_first_is_the_old_one() {
+        assert_eq!(JACKETS[0], [0.71, 0.367, 0.025]);
+        for (i, a) in JACKETS.iter().enumerate() {
+            for b in &JACKETS[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn the_figure_wears_its_jacket() {
+        // 顶面的亮度是 1：外套顶面的顶点颜色就是外套的颜色。
+        let vertices = posed(Figure {
+            jacket: JACKETS[2],
+            ..figure_pose()
+        });
+        assert!(vertices.iter().any(|v| v.color == JACKETS[2]));
+        assert!(!vertices.iter().any(|v| v.color == JACKETS[0]));
+    }
+
+    #[test]
+    fn the_first_person_sleeve_wears_the_jacket() {
+        let hand = hand_vertices(Affine3A::IDENTITY, Held::Sword(None), JACKETS[3]);
+        assert!(hand.iter().any(|v| v.color == JACKETS[3]));
+        assert!(!hand.iter().any(|v| v.color == JACKETS[0]));
     }
 }

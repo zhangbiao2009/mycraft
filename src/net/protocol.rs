@@ -1,0 +1,268 @@
+//! 联机的消息格式（M11，见 spec「局域网联机（M11）」的"连接"和"握手"）。
+//!
+//! ## TCP 送来的是一串字节，不是一条一条的消息
+//!
+//! TCP 保证字节按顺序、不丢地送到，但它像一根水管：这边连着写两条 26 字节的消息，
+//! 那边可能先读到 10 个字节，再读到 42 个。它不知道"一条消息"在哪儿结束，这得我们自己标出来。
+//! 办法是每条消息前面先写它有多长，像包裹上贴的标签：
+//!
+//! ```text
+//! | 长度：4 字节，小端序 | 内容：postcard 编码，正好"长度"那么多字节 |
+//!
+//! 例子：加入的一方说"你好，我的版本是 1"（ToHost::Hello { version: 1 }）
+//! | 02 00 00 00 | 00 01 |
+//!   长度 = 2      变体编号 0（Hello）、版本号 1
+//! ```
+//!
+//! 读的一方先读 4 个字节，知道后面还有几个；再等这么多字节都到齐（`read_exact`），才去解。
+//! 长度是 0 的"空消息"是报平安用的（见 link.rs），读出来是 `None`。
+//! 我们的消息都是枚举，编码出来至少有 1 个字节（变体编号），不会和空消息混淆。
+//!
+//! **为什么固定小端序**：一个 u32 在内存里是 4 个字节，有的 CPU 把低位字节放前面（小端），
+//! 有的放后面（大端）。消息要在不同的电脑之间传，所以规定好用哪一种（`to_le_bytes` /
+//! `from_le_bytes`），不看本机是哪种。x86 和 Apple 的 M 系列芯片碰巧都是小端，但规定好就不用碰运气。
+//!
+//! **长度有上限（16 MiB）**：读到的长度是坏的（比如对方发错了东西），按它去分配内存可能一下要 4 GB。
+//! 超过上限就当作坏数据，断开连接；不去读、也不分配它的内容。
+//!
+//! ## 内容：serde + postcard
+//!
+//! serde 管"一个类型有哪些字段"：`#[derive(Serialize, Deserialize)]` 在编译时生成代码，
+//! 把字段一个一个交给编码格式。postcard 管"每个字段写成什么字节"：
+//! 整数用变长编码（varint：小的数只占 1 个字节），`f32` 固定 4 字节小端，
+//! 枚举先写变体编号，`Vec` 先写个数，`Option` 先写一个 0 / 1。
+//!
+//! postcard 不在字节里写字段名（JSON 会写 `"feet":`），所以又小又快，但收发两边必须用
+//! 同一份类型定义：消息改了，旧版本的游戏就解不对。所以握手时先比联机版本号（`NET_VERSION`）。
+//!
+//! 网络上来的东西什么样都可能有：解不出来就返回 `InvalidData` 错误，由调用方断开连接，
+//! 绝不 panic。
+
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+
+use glam::Vec3;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::mobs::model::Held;
+
+/// 联机版本号：消息或者联机的规则改了就加 1。握手时两边不一样，主机就拒绝。
+pub const NET_VERSION: u32 = 1;
+/// 一条消息的内容最多多少字节。
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// 一个人此刻的样子：每个人每秒报 20 次（见 spec「报状态」）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayerState {
+    /// 脚底的中心（世界坐标）。
+    pub feet: Vec3,
+    /// 朝向和抬头低头（弧度，和 `Camera` 一样）。
+    pub yaw: f32,
+    pub pitch: f32,
+    /// 一共走过的水平距离（格）：别的电脑用它算手脚摆到哪儿（`limb_swing`）。
+    pub walked: f32,
+    /// 手里拿着什么、挥到哪儿或者拉了多少。
+    pub held: Held,
+}
+
+/// 加入的一方发给主机的消息。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToHost {
+    /// 连上以后的第一条：我的联机版本号。
+    Hello { version: u32 },
+    /// 我现在的样子（每 3 个物理步一次）。
+    State(PlayerState),
+}
+
+/// 主机发给加入的一方的消息。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum ToGuest {
+    /// 握手成功：你是几号，世界种子是多少（加入的一方用它生成同样的地形）。
+    Welcome { id: u8, seed: u32 },
+    /// 握手失败，连接随后断开。
+    Refused(Refusal),
+    /// 大家的样子：除了收的这个人以外，每个报过状态的人（编号，最新的状态）。
+    Players(Vec<(u8, PlayerState)>),
+}
+
+/// 主机为什么不让进。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// 版本不一样：带上主机的版本号，日志里写清楚是谁该更新。
+    WrongVersion { host: u32 },
+    /// 人满了。
+    Full,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Refusal::WrongVersion { host } => write!(
+                f,
+                "the host runs net version {host} and this game runs {NET_VERSION}; \
+                 update both to the same version"
+            ),
+            Refusal::Full => write!(f, "the game is full"),
+        }
+    }
+}
+
+/// 写一条消息：4 字节长度，再是 postcard 编码的内容。拼成一整块再一次写出去：
+/// 连接开了 `nodelay`，分两次写可能就分成两个网络包。
+pub fn write_frame<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
+    // 先空出 4 个字节放长度，内容直接接在后面编码，不用再复制一遍。
+    // 一开始就留够 64 字节（一个人的样子三十来个字节），编码时不用一次次地扩大。
+    let mut frame = Vec::with_capacity(64);
+    frame.extend_from_slice(&[0; 4]);
+    let mut frame = postcard::to_extend(msg, frame).map_err(bad_data)?;
+    let len = frame.len() - 4;
+    check_len(len)?;
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    out.write_all(&frame)
+}
+
+/// 写一条报平安的空消息：长度 0，没有内容。
+pub fn write_keepalive(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(&0u32.to_le_bytes())
+}
+
+/// 读一条消息：一直等到整条都到齐。空消息（报平安）是 `Ok(None)`。
+/// 长度超过上限、内容解不出来是 `InvalidData`；读到一半连接关了是 `UnexpectedEof`。
+pub fn read_frame<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<Option<T>> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    check_len(len)?;
+    let mut body = vec![0; len];
+    input.read_exact(&mut body)?;
+    postcard::from_bytes(&body).map(Some).map_err(bad_data)
+}
+
+/// 一条消息的内容不能超过 `MAX_FRAME`：写的时候不发，读的时候不收。
+fn check_len(len: usize) -> io::Result<()> {
+    if len > MAX_FRAME {
+        return Err(bad_data(format!(
+            "a message of {len} bytes is over the limit of {MAX_FRAME}"
+        )));
+    }
+    Ok(())
+}
+
+/// 坏数据：解不出来，或者长度不对。
+fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(held: Held) -> PlayerState {
+        PlayerState {
+            feet: Vec3::new(12.5, 70.0, -3.25),
+            yaw: 1.57,
+            pitch: -0.2,
+            walked: 31.5,
+            held,
+        }
+    }
+
+    /// 写一条消息、再读回来。
+    fn round_trip<T>(msg: &T) -> T
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, msg).unwrap();
+        read_frame(&mut buf.as_slice()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn hello_is_a_length_then_postcard() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &ToHost::Hello { version: 1 }).unwrap();
+        // 长度 2（小端，4 字节），然后是 postcard：变体编号 0、版本号 1。
+        assert_eq!(buf, [2, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn every_message_comes_back_the_same() {
+        let s = state(Held::Bow(Some(0.5)));
+        let s2 = state(Held::Sword(None));
+        for msg in [ToHost::Hello { version: 1 }, ToHost::State(s)] {
+            assert_eq!(round_trip(&msg), msg);
+        }
+        for msg in [
+            ToGuest::Welcome { id: 2, seed: 2026 },
+            ToGuest::Refused(Refusal::WrongVersion { host: 7 }),
+            ToGuest::Refused(Refusal::Full),
+            ToGuest::Players(vec![(0, s), (3, s2)]),
+        ] {
+            assert_eq!(round_trip(&msg), msg);
+        }
+    }
+
+    #[test]
+    fn a_keepalive_reads_as_none() {
+        let mut buf = Vec::new();
+        write_keepalive(&mut buf).unwrap();
+        write_frame(&mut buf, &ToHost::Hello { version: 3 }).unwrap();
+        let mut input = buf.as_slice();
+        assert_eq!(read_frame::<ToHost>(&mut input).unwrap(), None);
+        assert_eq!(
+            read_frame::<ToHost>(&mut input).unwrap(),
+            Some(ToHost::Hello { version: 3 })
+        );
+    }
+
+    /// 每次只给一个字节：TCP 送来的字节可能被拆成任意小的几段。
+    struct OneByteAtATime<'a>(&'a [u8]);
+
+    impl Read for OneByteAtATime<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match (self.0.split_first(), buf.first_mut()) {
+                (Some((&byte, rest)), Some(slot)) => {
+                    *slot = byte;
+                    self.0 = rest;
+                    Ok(1)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_arrives_one_byte_at_a_time_is_whole() {
+        let msg = ToGuest::Players(vec![(1, state(Held::Sword(Some(0.3))))]);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).unwrap();
+        let read = read_frame::<ToGuest>(&mut OneByteAtATime(&buf)).unwrap();
+        assert_eq!(read, Some(msg));
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_limit_is_bad_data() {
+        // 只有长度，没有内容：超长的消息不应该去读（更不应该先分配）它的内容。
+        let header = (MAX_FRAME as u32 + 1).to_le_bytes();
+        let err = read_frame::<ToGuest>(&mut header.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn garbage_is_bad_data_not_a_panic() {
+        let bytes = [3, 0, 0, 0, 0xff, 0xff, 0xff];
+        let err = read_frame::<ToGuest>(&mut bytes.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_connection_closed_mid_frame_is_an_error() {
+        let bytes = [5, 0, 0, 0, 0];
+        let err = read_frame::<ToGuest>(&mut bytes.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+}
