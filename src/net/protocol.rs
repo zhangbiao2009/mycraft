@@ -45,12 +45,14 @@ use glam::Vec3;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::mobs::MobsFrame;
 use crate::mobs::model::Held;
 use crate::world::BlockChange;
 
 /// 联机版本号：消息或者联机的规则改了就加 1。握手时两边不一样，主机就拒绝。
 /// 2：M11b 加了方块改动（`Blocks`）。
-pub const NET_VERSION: u32 = 2;
+/// 3：M11c 加了怪物（`ToGuest::Mobs`），人的样子里加了活着没有、能不能挨打。
+pub const NET_VERSION: u32 = 3;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -66,6 +68,11 @@ pub struct PlayerState {
     pub walked: f32,
     /// 手里拿着什么、挥到哪儿或者拉了多少。
     pub held: Held,
+    /// 还活着没有（M11c）：主机看他是不是刚复活（上一步还死着、这一步活了），
+    /// 是就清掉他复活点附近的怪物。
+    pub alive: bool,
+    /// 能不能挨打（M11c，见 `Player::vulnerable`）：活着、并且在行走。死了、在飞的人怪物不追、不打。
+    pub vulnerable: bool,
 }
 
 /// 一批方块改动（见 spec「方块（M11b）」）。两个方向都用它：加入的一方说"我想这样改"，
@@ -120,6 +127,8 @@ pub enum ToGuest {
     Players(Vec<(u8, PlayerState)>),
     /// 主机改了这些方块（谁挖的、放的、炸的都一样）；刚加入时补发的以前的改动也是它。
     Blocks(Edits),
+    /// 怪物此刻的样子，和上一次以来发生的事（M11c，每 3 个物理步一次，跟着 `Players` 发）。
+    Mobs(MobsFrame),
 }
 
 /// 主机为什么不让进。
@@ -196,6 +205,7 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::{Event, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;
     use glam::IVec3;
 
@@ -206,6 +216,8 @@ mod tests {
             pitch: -0.2,
             walked: 31.5,
             held,
+            alive: true,
+            vulnerable: true,
         }
     }
 
@@ -272,6 +284,37 @@ mod tests {
             ToGuest::Refused(Refusal::Full),
             ToGuest::Players(vec![(0, s), (3, s2)]),
             ToGuest::Blocks(Edits::quiet(vec![dig, place])),
+            ToGuest::Mobs(MobsFrame {
+                mobs: vec![MobState {
+                    id: 41,
+                    kind: MobKind::Keg,
+                    feet: Vec3::new(3.5, 64.0, -7.5),
+                    yaw: -2.0,
+                    walked: 12.25,
+                    red: true,
+                    dying: None,
+                    fuse: Some(0.75),
+                }],
+                spores: vec![(42, Vec3::new(1.0, 66.5, 0.25))],
+                blasts: vec![(Vec3::new(9.0, 64.6, 2.0), 0.1)],
+                events: vec![
+                    Event::Exploded(Vec3::new(9.0, 64.6, 2.0)),
+                    Event::Hurt {
+                        id: 2,
+                        amount: 9,
+                        push: Vec3::new(-3.0, 0.0, 4.0),
+                        up: 5.0,
+                    },
+                ],
+            }),
+            ToGuest::Players(vec![(
+                1,
+                PlayerState {
+                    alive: false,
+                    vulnerable: false,
+                    ..s
+                },
+            )]),
         ] {
             assert_eq!(round_trip(&msg), msg);
         }

@@ -103,29 +103,69 @@ impl Track {
     /// `now − DELAY` 那一刻的样子，和前后两个状态之间走过的距离
     /// （没在两个状态之间、停在最早或者最新的上面时是 0）。还没收到过状态时是 `None`。
     fn shown(&self, now: Instant) -> Option<(PlayerState, f32)> {
-        let shown = now.checked_sub(DELAY).unwrap_or(now);
-        // 不晚于 `shown` 的状态有几个：前一个是 `after − 1`，后一个是 `after`。
-        let after = self.samples.partition_point(|&(at, _)| at <= shown);
-        // `step`：前后两个状态之间走过的距离，没在两个状态之间（停在最早、最新的上面）时是 0。
-        if after == 0 {
-            Some((self.samples.front()?.1, 0.0))
-        } else if after == self.samples.len() {
-            Some((self.samples.back()?.1, 0.0))
-        } else {
-            let (a_at, a) = self.samples[after - 1];
-            let (b_at, b) = self.samples[after];
-            // a 是最后一个不晚于 `shown` 的，b 在它后面、晚于 `shown`：b_at > shown ≥ a_at，不会除以 0。
-            let u = (shown - a_at).as_secs_f32() / (b_at - a_at).as_secs_f32();
-            Some((between(&a, &b, u), b.walked - a.walked))
-        }
+        let Shown { a, b, u, .. } = shown(&self.samples, now)?;
+        let (_, a) = self.samples[a];
+        Some(match b {
+            Some(b) => {
+                let (_, b) = self.samples[b];
+                (between(&a, &b, u), b.walked - a.walked)
+            }
+            None => (a, 0.0),
+        })
     }
+}
+
+/// 显示的时刻（`now − DELAY`）落在哪儿。画别人（`Track`）和画怪物（mobs/remote.rs 的 `Remote`）
+/// 共用这一套，两边永远是同一个时刻：前一个的下标 `a`，后一个的下标 `b`（显示的时刻比最早的还早、
+/// 比最新的还晚时没有，停在 `a` 上），两个之间的比例 `u`（0..1），离 `a` 过了多少秒 `since`
+/// （比最早的还早时是 0）。
+pub(crate) struct Shown {
+    pub a: usize,
+    pub b: Option<usize>,
+    pub u: f32,
+    pub since: f32,
+}
+
+/// 显示的时刻：`now − DELAY`。程序刚启动不到 0.1 秒时 `Instant` 减不了，就用 `now`。
+fn shown_time(now: Instant) -> Instant {
+    now.checked_sub(DELAY).unwrap_or(now)
+}
+
+/// `samples`（按收到的时刻排好）里收到的时刻不晚于显示的时刻的有几个：它们排在最前面。
+pub(crate) fn passed<T>(samples: &VecDeque<(Instant, T)>, now: Instant) -> usize {
+    let shown = shown_time(now);
+    samples.partition_point(|&(at, _)| at <= shown)
+}
+
+/// 显示的时刻落在 `samples` 的哪两个之间（见 `Shown`）。一个也没有时是 `None`。
+pub(crate) fn shown<T>(samples: &VecDeque<(Instant, T)>, now: Instant) -> Option<Shown> {
+    // 前一个是 `after − 1`，后一个是 `after`；`after` 是 0（比最早的还早）时停在最早的上面。
+    let after = passed(samples, now);
+    let a = after.saturating_sub(1);
+    let &(a_at, _) = samples.get(a)?;
+    let since = shown_time(now)
+        .saturating_duration_since(a_at)
+        .as_secs_f32();
+    let b_at = samples.get(after).filter(|_| after > 0).map(|&(at, _)| at);
+    Some(Shown {
+        a,
+        b: b_at.map(|_| after),
+        // a_at ≤ 显示的时刻 < b_at：不会除以 0。
+        u: b_at.map_or(0.0, |b_at| since / (b_at - a_at).as_secs_f32()),
+        since,
+    })
+}
+
+/// 朝向从 `a` 转到 `b`，转到比例 `u`（0..1）处：从近的那边转（见 `short_way`）。
+pub(crate) fn turn(a: f32, b: f32, u: f32) -> f32 {
+    a + short_way(b - a) * u
 }
 
 /// `a` 和 `b` 之间、比例 `u`（0..1）处的样子。
 fn between(a: &PlayerState, b: &PlayerState, u: f32) -> PlayerState {
     PlayerState {
         feet: a.feet.lerp(b.feet, u),
-        yaw: a.yaw + short_way(b.yaw - a.yaw) * u,
+        yaw: turn(a.yaw, b.yaw, u),
         pitch: a.pitch.lerp(b.pitch, u),
         walked: a.walked.lerp(b.walked, u),
         // 挥剑、拉弓的进度：两边都在挥（拉）、拿的又是同一样东西才插，否则用前一个。
@@ -134,6 +174,9 @@ fn between(a: &PlayerState, b: &PlayerState, u: f32) -> PlayerState {
             (Held::Bow(Some(p)), Held::Bow(Some(q))) => Held::Bow(Some(p.lerp(q, u))),
             _ => a.held,
         },
+        // 活着没有、能不能挨打：插不了，用前一个。
+        alive: a.alive,
+        vulnerable: a.vulnerable,
     }
 }
 
@@ -159,6 +202,8 @@ mod tests {
             pitch: 0.0,
             walked: 0.0,
             held: Held::Sword(None),
+            alive: true,
+            vulnerable: true,
         }
     }
 

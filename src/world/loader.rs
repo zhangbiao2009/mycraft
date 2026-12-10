@@ -22,6 +22,10 @@
 //! **数据为什么到 R + 3 以外才删**：有网格的区块最远在 R + 2，它的 3×3 邻居最远在 R + 3。
 //! 先卸载网格、再删数据，"有网格的区块 3×3 数据都在"这条规矩（见 `World`）就不会被破坏。
 //!
+//! **几个中心（M11c）**：联机时主机替每个人加载（怪物在加入的人身边也要能走路、站在地上），
+//! 每个人脚下都是一个中心。上面三个圈按离得**最近**的那个中心量：几个正方形合起来，
+//! 离谁近都留着，离每个人都远了才卸载。一个人玩、加入的一方只有自己一个中心，和以前一样。
+//!
 //! **发请求、收结果**：生成方块数据、建网格比较慢，交给后台的工作线程做（见 `workers.rs`）。
 //! `Loader` 只管两件事：每帧发哪些请求（`requests`），送回来的结果收不收（`receive`）。
 //! 真正干活的是纯函数 `run_job`，在哪个线程上跑结果都一样，所以测试可以直接在当前线程上跑，
@@ -49,7 +53,7 @@ use glam::IVec2;
 use crate::world::chunk::Chunk;
 use crate::world::mesher::Vertex;
 use crate::world::terrain::generate_chunk;
-use crate::world::{Snapshot, World, chunks_in_radius};
+use crate::world::{Snapshot, World, chunk_distance, chunks_in_radius};
 
 /// 主线程每帧最多上传几个网格。上传一个不算慢，但一帧里收到很多时也要分几帧做，免得卡一下。
 pub const MESHES_PER_FRAME: usize = 4;
@@ -144,8 +148,8 @@ impl Loader {
         self.generating.len() + self.meshing.len()
     }
 
-    /// 网格离中心超过它就卸载：R + 2。
-    fn mesh_limit(&self) -> i32 {
+    /// 网格离中心超过它就卸载：R + 2。主机只画自己周围这么远的区块（M11c，见 `Renderer::set_draw_area`）。
+    pub fn mesh_limit(&self) -> i32 {
         self.render_distance + UNLOAD_MARGIN
     }
 
@@ -154,24 +158,31 @@ impl Loader {
         self.mesh_limit() + 1
     }
 
-    /// 卸载：离 `center` 超过 R + 2 的网格去掉，超过 R + 3 的方块数据删掉。返回刚卸载网格的区块，
+    /// 卸载：离每个中心都超过 R + 2 的网格去掉，超过 R + 3 的方块数据删掉。返回刚卸载网格的区块，
     /// 调用方删掉它们的 GPU 缓冲。
-    pub fn unload(&self, world: &mut World, center: IVec2) -> Vec<IVec2> {
+    ///
+    /// `centers`：一个人玩、加入的一方只有自己脚下的区块；主机还有每个加入的人脚下的（M11c，
+    /// 怪物在他们身边也要能走路）。离得最近的那个中心说了算。
+    pub fn unload(&self, world: &mut World, centers: &[IVec2]) -> Vec<IVec2> {
         // 先卸载网格、再删数据，顺序不能反（见模块文档）。
-        let unloaded = far_from(world.meshed_chunks(), center, self.mesh_limit());
+        let unloaded = far_from(world.meshed_chunks(), centers, self.mesh_limit());
         for &pos in &unloaded {
             world.unmark_meshed(pos);
         }
-        for pos in far_from(world.data_chunks(), center, self.data_limit()) {
+        for pos in far_from(world.data_chunks(), centers, self.data_limit()) {
             world.remove_chunk(pos);
         }
         unloaded
     }
 
-    /// 这一次要发的请求：从近到远，在途的总数不超过上限（规则见模块文档）。
-    pub fn requests(&mut self, world: &World, center: IVec2) -> Vec<Job> {
+    /// 这一次要发的请求：从近到远（离得最近的那个中心），在途的总数不超过上限（规则见模块文档）。
+    pub fn requests(&mut self, world: &World, centers: &[IVec2]) -> Vec<Job> {
         let mut jobs = Vec::new();
-        for pos in chunks_to_mesh(world, center, self.render_distance) {
+        // 在途的已经满了（加载时大多数帧是这样）：不用再去找要建网格的区块。
+        if self.in_flight() >= self.max_in_flight {
+            return jobs;
+        }
+        for pos in chunks_to_mesh(world, centers, self.render_distance) {
             if self.in_flight() >= self.max_in_flight {
                 break;
             }
@@ -201,11 +212,11 @@ impl Loader {
     }
 
     /// 收下一个送回来的结果（规则见模块文档）。不管收不收，它都不再算在途。
-    pub fn receive(&mut self, world: &mut World, center: IVec2, result: JobResult) -> Received {
+    pub fn receive(&mut self, world: &mut World, centers: &[IVec2], result: JobResult) -> Received {
         match result {
             JobResult::Generated { pos, chunk } => {
                 self.generating.remove(&pos);
-                if chunk_distance(pos, center) > self.data_limit() {
+                if nearest(pos, centers) > self.data_limit() {
                     return Received::Stale(pos);
                 }
                 world.insert_chunk(pos, chunk);
@@ -218,9 +229,7 @@ impl Loader {
                 indices,
             } => {
                 self.meshing.remove(&pos);
-                if chunk_distance(pos, center) > self.mesh_limit()
-                    || !world.is_current(pos, &versions)
-                {
+                if nearest(pos, centers) > self.mesh_limit() || !world.is_current(pos, &versions) {
                     return Received::Stale(pos);
                 }
                 world.mark_meshed(pos);
@@ -237,44 +246,70 @@ impl Loader {
 /// 测试用：在当前线程上把请求一批批做完，直到没有新的请求（先卸载）。
 #[cfg(test)]
 pub fn load_now(world: &mut World, center: IVec2, render_distance: i32) {
+    load_around(world, &[center], render_distance);
+}
+
+/// 测试用：同上，围着好几个中心（主机替每个人加载，M11c）。
+#[cfg(test)]
+pub fn load_around(world: &mut World, centers: &[IVec2], render_distance: i32) {
     let mut loader = Loader::new(render_distance, usize::MAX);
-    loader.unload(world, center);
+    loader.unload(world, centers);
     loop {
-        let jobs = loader.requests(world, center);
+        let jobs = loader.requests(world, centers);
         if jobs.is_empty() {
             break;
         }
-        deliver(&mut loader, world, center, jobs);
+        deliver(&mut loader, world, centers, jobs);
     }
 }
 
 /// 测试用：把这一批活在当前线程上做完，按顺序送回，返回每个结果收下以后怎么样了。
 #[cfg(test)]
-fn deliver(loader: &mut Loader, world: &mut World, center: IVec2, jobs: Vec<Job>) -> Vec<Received> {
+fn deliver(
+    loader: &mut Loader,
+    world: &mut World,
+    centers: &[IVec2],
+    jobs: Vec<Job>,
+) -> Vec<Received> {
     jobs.into_iter()
-        .map(|job| loader.receive(world, center, run_job(job)))
+        .map(|job| loader.receive(world, centers, run_job(job)))
         .collect()
 }
 
-/// 两个区块之间的距离，按正方形算：x、z 方向上差得多的那一个。
-/// "距离不超过 r" 的区块正好是边长 2r + 1 的正方形，和 `chunks_in_radius` 一致。
-fn chunk_distance(a: IVec2, b: IVec2) -> i32 {
-    (a - b).abs().max_element()
+/// 区块 `pos` 离最近的那个中心多远（按正方形算，见 `chunk_distance`）。没有中心时算无穷远。
+fn nearest(pos: IVec2, centers: &[IVec2]) -> i32 {
+    centers
+        .iter()
+        .map(|&center| chunk_distance(pos, center))
+        .min()
+        .unwrap_or(i32::MAX)
 }
 
-/// `chunks` 里离 `center` 超过 `limit` 的区块。
-fn far_from(chunks: impl Iterator<Item = IVec2>, center: IVec2, limit: i32) -> Vec<IVec2> {
+/// `chunks` 里离每个中心都超过 `limit` 的区块。
+fn far_from(chunks: impl Iterator<Item = IVec2>, centers: &[IVec2], limit: i32) -> Vec<IVec2> {
     chunks
-        .filter(|&pos| chunk_distance(pos, center) > limit)
+        .filter(|&pos| nearest(pos, centers) > limit)
         .collect()
 }
 
-/// 半径 `radius` 以内还没有网格的区块，从近到远排好（排序规则见模块文档）。
-fn chunks_to_mesh(world: &World, center: IVec2, radius: i32) -> Vec<IVec2> {
-    let mut chunks: Vec<IVec2> = chunks_in_radius(center, radius)
+/// 离哪个中心都在半径 `radius` 以内、还没有网格的区块（几个正方形合起来，重叠的只算一次），
+/// 从近到远排好：按离最近的那个中心的直线距离，一样近的再按 (z, x)（见模块文档）。
+fn chunks_to_mesh(world: &World, centers: &[IVec2], radius: i32) -> Vec<IVec2> {
+    let mut chunks: Vec<IVec2> = centers
+        .iter()
+        .flat_map(|&center| chunks_in_radius(center, radius))
         .filter(|&pos| !world.is_meshed(pos))
         .collect();
-    chunks.sort_by_key(|&pos| ((pos - center).length_squared(), pos.y, pos.x));
+    // 排序的键里有区块自己的坐标，每个区块的键都不一样：不稳定排序也是同一个顺序，
+    // 两个正方形重叠处的同一个区块排在一起，`dedup` 去掉重复的。
+    chunks.sort_unstable_by_key(|&pos| {
+        let squared = centers
+            .iter()
+            .map(|&center| (pos - center).length_squared())
+            .min();
+        (squared, pos.y, pos.x)
+    });
+    chunks.dedup();
     chunks
 }
 
@@ -302,9 +337,14 @@ mod tests {
 
     /// 游戏里的一帧：先卸载，再发请求，这一批都做完送回。
     fn round(loader: &mut Loader, world: &mut World, center: IVec2) {
-        loader.unload(world, center);
-        let jobs = loader.requests(world, center);
-        deliver(loader, world, center, jobs);
+        round_around(loader, world, &[center]);
+    }
+
+    /// 同上，围着好几个中心（主机给每个人加载，M11c）。
+    fn round_around(loader: &mut Loader, world: &mut World, centers: &[IVec2]) {
+        loader.unload(world, centers);
+        let jobs = loader.requests(world, centers);
+        deliver(loader, world, centers, jobs);
     }
 
     /// 网格 x = -1..=1、数据 x = -2..=2 的世界，中心挪到 (1, 0)，它要的数据（x = 3 那一列）已经送到：
@@ -313,8 +353,8 @@ mod tests {
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
         let mut loader = Loader::new(1, usize::MAX);
         let center = IVec2::new(1, 0);
-        let data = loader.requests(&world, center);
-        deliver(&mut loader, &mut world, center, data);
+        let data = loader.requests(&world, &[center]);
+        deliver(&mut loader, &mut world, &[center], data);
         (world, loader)
     }
 
@@ -336,7 +376,7 @@ mod tests {
     fn data_and_meshes_are_requested_nearest_first() {
         let mut world = World::new(SEED);
         let mut loader = Loader::new(2, usize::MAX);
-        let jobs = loader.requests(&world, IVec2::ZERO);
+        let jobs = loader.requests(&world, &[IVec2::ZERO]);
         assert!(jobs.iter().all(|job| matches!(job, Job::Generate { .. })));
         let data: Vec<IVec2> = jobs.iter().map(job_pos).collect();
         assert_eq!(data.len(), 49); // 5 × 5 个区块要的 3 × 3 数据：7 × 7，每个只请求一次
@@ -345,10 +385,10 @@ mod tests {
             sorted(data[..9].to_vec()),
             sorted(chunks_in_radius(IVec2::ZERO, 1).collect())
         );
-        deliver(&mut loader, &mut world, IVec2::ZERO, jobs);
+        deliver(&mut loader, &mut world, &[IVec2::ZERO], jobs);
 
         let meshes: Vec<IVec2> = loader
-            .requests(&world, IVec2::ZERO)
+            .requests(&world, &[IVec2::ZERO])
             .iter()
             .map(job_pos)
             .collect();
@@ -363,17 +403,71 @@ mod tests {
         assert_eq!(sorted(meshes[1..5].to_vec()), sides);
     }
 
+    /// 主机给两个离得很远的人加载（M11c）：两个人周围都有网格，中间的不加载。
+    #[test]
+    fn two_centers_load_both_squares() {
+        let mut world = World::new(SEED);
+        let mut loader = Loader::new(2, usize::MAX);
+        let centers = [IVec2::ZERO, IVec2::new(40, 0)];
+        for _ in 0..4 {
+            round_around(&mut loader, &mut world, &centers);
+        }
+        for center in centers {
+            assert!(chunks_in_radius(center, 2).all(|pos| world.is_meshed(pos)));
+        }
+        assert_eq!((world.meshed_count(), world.chunk_count()), (50, 98));
+        assert!(!world.has_data(IVec2::new(20, 0)));
+        assert!(loader.requests(&world, &centers).is_empty());
+    }
+
+    /// 离哪个中心近都算：离第一个人远、离第二个人近的区块不卸载。
+    #[test]
+    fn a_chunk_is_kept_while_any_center_is_near() {
+        let mut world = World::new(SEED);
+        let mut loader = Loader::new(2, usize::MAX);
+        let both = [IVec2::ZERO, IVec2::new(6, 0)];
+        for _ in 0..4 {
+            round_around(&mut loader, &mut world, &both);
+        }
+        // 离第一个人 5 > R + 2，可离第二个人只有 1：留着。
+        assert!(loader.unload(&mut world, &both).is_empty());
+        assert!(world.is_meshed(IVec2::new(5, 0)));
+        // 第二个人走了：离第一个人 5 格的卸载，正好 R + 2 = 4 格的留着。
+        loader.unload(&mut world, &[IVec2::ZERO]);
+        assert!(!world.is_meshed(IVec2::new(5, 0)));
+        assert!(world.is_meshed(IVec2::new(4, 0)));
+    }
+
+    /// 两个人脚下的数据最先要：从近到远按离得最近的那个人算。
+    #[test]
+    fn chunks_near_either_center_come_first() {
+        let world = World::new(SEED);
+        let mut loader = Loader::new(2, usize::MAX);
+        let centers = [IVec2::ZERO, IVec2::new(40, 0)];
+        let first: Vec<IVec2> = loader
+            .requests(&world, &centers)
+            .iter()
+            .take(18)
+            .map(job_pos)
+            .collect();
+        let expected: Vec<IVec2> = centers
+            .iter()
+            .flat_map(|&center| chunks_in_radius(center, 1))
+            .collect();
+        assert_eq!(sorted(first), sorted(expected));
+    }
+
     #[test]
     fn never_more_than_max_in_flight_requests() {
         let mut world = World::new(SEED);
         let mut loader = Loader::new(2, 6);
-        let mut jobs = loader.requests(&world, IVec2::ZERO);
+        let mut jobs = loader.requests(&world, &[IVec2::ZERO]);
         assert_eq!((jobs.len(), loader.in_flight()), (6, 6));
-        assert!(loader.requests(&world, IVec2::ZERO).is_empty());
+        assert!(loader.requests(&world, &[IVec2::ZERO]).is_empty());
         let first_two: Vec<Job> = jobs.drain(..2).collect();
-        deliver(&mut loader, &mut world, IVec2::ZERO, first_two);
+        deliver(&mut loader, &mut world, &[IVec2::ZERO], first_two);
         assert_eq!(loader.in_flight(), 4);
-        assert_eq!(loader.requests(&world, IVec2::ZERO).len(), 2);
+        assert_eq!(loader.requests(&world, &[IVec2::ZERO]).len(), 2);
     }
 
     #[test]
@@ -385,7 +479,7 @@ mod tests {
         }
         assert_eq!((world.meshed_count(), world.chunk_count()), (25, 49));
         assert_eq!(loader.in_flight(), 0);
-        assert!(loader.requests(&world, IVec2::ZERO).is_empty());
+        assert!(loader.requests(&world, &[IVec2::ZERO]).is_empty());
     }
 
     #[test]
@@ -396,8 +490,8 @@ mod tests {
         let mut loader = Loader::new(2, usize::MAX);
         for i in 0..10 {
             let center = IVec2::new(i % 2, 0);
-            assert!(loader.unload(&mut world, center).is_empty());
-            assert_eq!(loader.requests(&world, center).len(), 0);
+            assert!(loader.unload(&mut world, &[center]).is_empty());
+            assert_eq!(loader.requests(&world, &[center]).len(), 0);
         }
         assert_eq!((world.meshed_count(), world.chunk_count()), counts);
     }
@@ -409,9 +503,9 @@ mod tests {
         let r = 3;
         let mut world = World::generate(SEED, IVec2::ZERO, r); // 网格 x = -3..=3，数据 x = -4..=4
         let loader = Loader::new(r, usize::MAX);
-        assert!(loader.unload(&mut world, IVec2::new(2, 0)).is_empty()); // x = -3 离 2 正好 5 = R + 2
+        assert!(loader.unload(&mut world, &[IVec2::new(2, 0)]).is_empty()); // x = -3 离 2 正好 5 = R + 2
         assert!(world.has_data(IVec2::new(-4, 0))); // 离 2 正好 6 = R + 3
-        let unloaded = loader.unload(&mut world, IVec2::new(3, 0));
+        let unloaded = loader.unload(&mut world, &[IVec2::new(3, 0)]);
         let west_column: Vec<IVec2> = (-3..=3).map(|z| IVec2::new(-3, z)).collect();
         assert_eq!(sorted(unloaded), west_column); // 离 3 是 6 > R + 2
         assert!(!world.has_data(IVec2::new(-4, 0))); // 离 3 是 7 > R + 3
@@ -444,10 +538,10 @@ mod tests {
         let mut world = World::generate(SEED, IVec2::ZERO, 2);
         let mut loader = Loader::new(2, usize::MAX);
         let far = IVec2::new(50, -30);
-        assert_eq!(loader.unload(&mut world, far).len(), 25);
+        assert_eq!(loader.unload(&mut world, &[far]).len(), 25);
         assert_eq!((world.meshed_count(), world.chunk_count()), (0, 0));
         let first: Vec<IVec2> = loader
-            .requests(&world, far)
+            .requests(&world, &[far])
             .iter()
             .take(9)
             .map(job_pos)
@@ -459,7 +553,7 @@ mod tests {
     fn a_mesh_built_before_a_neighbor_was_edited_is_dropped_and_requested_again() {
         let (mut world, mut loader) = east_column_data_ready();
         let center = IVec2::new(1, 0);
-        let jobs = loader.requests(&world, center);
+        let jobs = loader.requests(&world, &[center]);
         let column = vec![IVec2::new(2, -1), IVec2::new(2, 0), IVec2::new(2, 1)];
         assert_eq!(sorted(jobs.iter().map(job_pos).collect()), column);
         let results: Vec<JobResult> = jobs.into_iter().map(run_job).collect(); // 做完了，还没送回
@@ -469,14 +563,14 @@ mod tests {
         for result in results {
             // 三个区块的 3 × 3 都包括 (1, 0)：都过期了
             assert!(matches!(
-                loader.receive(&mut world, center, result),
+                loader.receive(&mut world, &[center], result),
                 Received::Stale(_)
             ));
         }
         assert_eq!((loader.in_flight(), world.meshed_count()), (0, 9));
-        let again = loader.requests(&world, center);
+        let again = loader.requests(&world, &[center]);
         assert_eq!(sorted(again.iter().map(job_pos).collect()), column);
-        let received = deliver(&mut loader, &mut world, center, again);
+        let received = deliver(&mut loader, &mut world, &[center], again);
         let untouched = World::generate(SEED, center, 1);
         let east = IVec2::new(2, 0);
         // 洞的东侧壁是区块 (2, 0) 的一个面：送回来的网格比没挖过时正好多 1 个
@@ -492,17 +586,17 @@ mod tests {
     #[test]
     fn results_for_chunks_now_out_of_range_are_dropped() {
         let (mut world, mut loader) = east_column_data_ready();
-        let jobs = loader.requests(&world, IVec2::new(2, 0));
+        let jobs = loader.requests(&world, &[IVec2::new(2, 0)]);
         assert!(jobs.iter().any(|job| matches!(job, Job::Mesh(_))));
         assert!(jobs.iter().any(|job| matches!(job, Job::Generate { .. })));
         let counts = (world.meshed_count(), world.chunk_count());
         let far = IVec2::new(50, 0);
-        for received in deliver(&mut loader, &mut world, far, jobs) {
+        for received in deliver(&mut loader, &mut world, &[far], jobs) {
             assert!(matches!(received, Received::Stale(_)));
         }
         assert_eq!((world.meshed_count(), world.chunk_count()), counts);
         assert_eq!(loader.in_flight(), 0);
-        assert!(!loader.requests(&world, far).is_empty()); // 名额还回来了
+        assert!(!loader.requests(&world, &[far]).is_empty()); // 名额还回来了
     }
 
     /// 结果送回来时正好踩在门槛上：数据离中心正好 R + 3、网格正好 R + 2，都还要收下（和 `unload` 留下的一样）。
@@ -512,13 +606,13 @@ mod tests {
         let mut loader = Loader::new(1, usize::MAX);
         let asked_from = IVec2::new(1, 0);
         let back = IVec2::new(-1, 0); // 送回来时玩家已经往回走了两个区块
-        let data = loader.requests(&world, asked_from);
+        let data = loader.requests(&world, &[asked_from]);
         assert!(data.iter().all(|job| job_pos(job).x == 3)); // 离 `back` 正好 4 = R + 3
-        let received = deliver(&mut loader, &mut world, back, data);
+        let received = deliver(&mut loader, &mut world, &[back], data);
         assert!(received.iter().all(|r| matches!(r, Received::Data)));
-        let meshes = loader.requests(&world, asked_from);
+        let meshes = loader.requests(&world, &[asked_from]);
         assert!(meshes.iter().all(|job| job_pos(job).x == 2)); // 离 `back` 正好 3 = R + 2
-        let received = deliver(&mut loader, &mut world, back, meshes);
+        let received = deliver(&mut loader, &mut world, &[back], meshes);
         assert_eq!(received.len(), 3);
         assert!(received.iter().all(|r| matches!(r, Received::Mesh { .. })));
         assert!((-1..=1).all(|z| world.is_meshed(IVec2::new(2, z))));
@@ -530,14 +624,14 @@ mod tests {
         let (mut world, mut loader) = east_column_data_ready();
         let center = IVec2::new(1, 0);
         let results: Vec<JobResult> = loader
-            .requests(&world, center)
+            .requests(&world, &[center])
             .into_iter()
             .map(run_job)
             .collect();
-        loader.unload(&mut world, IVec2::new(50, 0));
+        loader.unload(&mut world, &[IVec2::new(50, 0)]);
         for result in results {
             assert!(matches!(
-                loader.receive(&mut world, center, result),
+                loader.receive(&mut world, &[center], result),
                 Received::Stale(_)
             ));
         }

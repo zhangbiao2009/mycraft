@@ -21,7 +21,7 @@ use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
-use crate::mobs::{Event, Mobs, Swing, model};
+use crate::mobs::{self, Event, Mobs, Swing, Target, model};
 use crate::net::Session;
 use crate::net::protocol::{Edits, PlayerState};
 use crate::player::{self, Player};
@@ -31,6 +31,7 @@ use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
 use crate::workers::{Workers, worker_count};
 use crate::world::block::Block;
+use crate::world::chunk::chunk_containing;
 use crate::world::loader::{
     IN_FLIGHT_PER_WORKER, Job, JobResult, Loader, MESHES_PER_FRAME, Received, run_job,
 };
@@ -249,7 +250,18 @@ impl ApplicationHandler for App {
                         self.audio.play(Sound::Swing);
                         // 怪物要在 3.5 格以内，并且比准星对着的方块近（不能隔着方块砍）。
                         let reach = combat::sword_reach(eye, look, hit.map(|hit| hit.block));
-                        match self.mobs.swing(eye, look, reach, &mut self.sword) {
+                        // 加入的一方对着主机的怪物（M11c 还砍不着，M11d 再做）：和对着冷却中的怪物一样，
+                        // 只挥剑，不扣血，也不挖它身后的方块。
+                        let swing = if self
+                            .session
+                            .aimed_mob(Instant::now(), eye, look, reach)
+                            .is_some()
+                        {
+                            Swing::Cooldown
+                        } else {
+                            self.mobs.swing(eye, look, reach, &mut self.sword)
+                        };
+                        match swing {
                             // 没对着怪物：和原来一样挖方块（联机时由主机说了算，见 `change_blocks`）。
                             Swing::Miss => {
                                 if let Some(hit) = hit {
@@ -264,7 +276,7 @@ impl ApplicationHandler for App {
                                     );
                                 }
                             }
-                            // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
+                            // 对着怪物但还在冷却，或者只对着正在倒下的怪物（加入的一方对着主机的怪物也是）：
                             // 只挥剑，不扣血，也不挖它身后的方块。
                             Swing::Cooldown | Swing::Falling => {}
                             // 砍中了（剑的冷却已经在 `Mobs::swing` 里开始了）。
@@ -289,7 +301,7 @@ impl ApplicationHandler for App {
                             self.session
                                 .others_feet(Instant::now())
                                 .into_iter()
-                                .map(|feet| self.player.body().aabb_at(feet)),
+                                .map(player::aabb_at),
                         );
                         match player::place_target(&self.world, hit, &bodies) {
                             Ok(pos) => change_blocks(
@@ -368,6 +380,10 @@ impl ApplicationHandler for App {
                     KeyCode::F2 => toggle(&mut self.debug.cull_back_faces, "Back-face culling"),
                     KeyCode::F3 => toggle(&mut self.debug.freeze_frustum, "Frozen frustum"),
                     KeyCode::F4 => toggle(&mut self.debug.vsync, "VSync"),
+                    // 怪物在主机上算（M11c）：加入的人按 F5 不起作用。
+                    KeyCode::F5 if !self.session.runs_mobs() => {
+                        log::info!("Monsters are switched on and off by the host");
+                    }
                     KeyCode::F5 => {
                         self.mobs.toggle();
                         let state = if self.mobs.enabled() { "on" } else { "off" };
@@ -423,7 +439,12 @@ impl ApplicationHandler for App {
                         &report,
                         player,
                         MobStatus {
-                            count: self.mobs.enabled().then_some(self.mobs.count()),
+                            // 加入的一方数主机发来、这一刻画着的怪物（开没开由主机管，这边不知道）。
+                            count: if self.session.runs_mobs() {
+                                self.mobs.enabled().then_some(self.mobs.count())
+                            } else {
+                                Some(self.session.mob_count(now))
+                            },
                             kills: self.mobs.kills(),
                         },
                         self.selected,
@@ -438,6 +459,9 @@ impl ApplicationHandler for App {
 
                 // 联机：收别人发来的消息（不等网络）。要改的方块马上改进世界，物理这一帧就按新的方块算。
                 receive(&mut self.session, &mut self.world, &mut self.audio);
+                // 别人最新报来的样子（只有主机有）：这一帧怪物追他们、在他们身边加载区块（M11c）。
+                // 收消息只在上面这一处，这一帧里它不会再变，取一次就够了。
+                let others = self.session.remote_players();
 
                 // 物理用固定步长：这一帧的时间攒够几步就跑几步（最多 5 步），每步 1/60 秒。
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
@@ -453,14 +477,6 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
-                    // 联机：我这一步走完的样子（每 3 步发一次，见 net/mod.rs）。
-                    self.session.step(PlayerState {
-                        feet: self.player.feet(),
-                        yaw: self.camera.yaw(),
-                        pitch: self.camera.pitch(),
-                        walked: self.player.body().walked(),
-                        held: held(self.weapon, &self.sword, &self.bow),
-                    });
                     // 脚步：只在行走模式、活着时响（飞的时候走过的距离也在增加）。
                     // 这和"能被打"是同一条规则，用 `vulnerable`，不另写一遍。
                     if self.player.vulnerable()
@@ -468,8 +484,18 @@ impl ApplicationHandler for App {
                     {
                         self.audio.play(Sound::Step);
                     }
-                    // 怪物在玩家之后走：追的是玩家这一步走到的位置。
-                    mob_events.extend(self.mobs.update(&self.world, &mut self.player, PHYSICS_DT));
+                    // 怪物在玩家之后走：追的是玩家这一步走到的位置。打在我身上的马上打。
+                    // 联机时只有主机算怪物（M11c）：追的人里还有别人最新报来的样子；
+                    // 加入的一方不算，怪物从主机发来（见下面画的地方）。
+                    let events = if self.session.runs_mobs() {
+                        let me = self.session.me();
+                        let targets = targets(Target::of(me, &self.player), &others);
+                        let events = self.mobs.update(&self.world, &targets, PHYSICS_DT);
+                        mobs::apply_hurts(&events, me, &mut self.player);
+                        events
+                    } else {
+                        Vec::new()
+                    };
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
                     let hits = self.arrows.update(
@@ -488,6 +514,22 @@ impl ApplicationHandler for App {
                             ArrowEvent::Stuck { at } => self.audio.play_at(Sound::ArrowStick, at),
                         }
                     }
+                    // 联机：我这一步走完的样子，和怪物这一步走完的样子、发生的事
+                    // （每 3 步发一次，见 net/mod.rs）。
+                    self.session.step(
+                        PlayerState {
+                            feet: self.player.feet(),
+                            yaw: self.camera.yaw(),
+                            pitch: self.camera.pitch(),
+                            walked: self.player.body().walked(),
+                            held: held(self.weapon, &self.sword, &self.bow),
+                            alive: !self.player.health().is_dead(),
+                            vulnerable: self.player.vulnerable(),
+                        },
+                        &self.mobs,
+                        &events,
+                    );
+                    mob_events.extend(events);
                 }
                 // 不能再拉弓了（死了、鼠标没锁、换成了剑）：拉到一半的弓直接松掉，不射。
                 if !can_draw(self.weapon, self.cursor_grabbed, self.player.health()) {
@@ -501,15 +543,26 @@ impl ApplicationHandler for App {
                 renderer.set_health(self.player.health());
                 // 闪白先按这一帧的时间淡一点，再换上这一帧的爆炸：刚炸的那一帧是最亮的。
                 self.flash.update(frame_time);
+                // 我这里算的怪物炸了（一个人玩、主机）：炸掉的方块和挖的一样由主机说了算（见 `change_blocks`）。
+                // 主机发来的爆炸不在这里面：坑由主机炸好了再发过来（M11c），这边不再炸一遍。
+                for &event in &mob_events {
+                    if let Event::Exploded(center) = event {
+                        let blast = blast_edits(&self.world, center);
+                        change_blocks(&self.session, &mut self.world, &mut self.audio, blast);
+                    }
+                }
+                // 加入的一方：主机那边发生的事（晚 0.1 秒，和画的怪物同一个时刻），和自己算的一样放声音、闪白。
+                mob_events.extend(self.session.mob_events(now));
                 for &event in &mob_events {
                     match event {
                         Event::Lit(at) => self.audio.play_at(Sound::Fuse, at),
                         Event::Spat(at) => self.audio.play_at(Sound::Spit, at),
                         Event::KilledByBlast(at) => self.audio.play_at(Sound::MobDeath, at),
-                        // 炸掉的方块和挖的一样由主机说了算；闪白、"轰"只在这台电脑上。
+                        // 打在我身上的，物理步里已经打了（"哎"一声按这一帧掉了多少血放，见上面）。
+                        Event::Hurt { .. } => {}
+                        // 闪白、"轰"每台电脑自己来（坑上面已经炸了）。
                         Event::Exploded(center) => {
-                            let blast = blast_edits(&self.world, center);
-                            change_blocks(&self.session, &mut self.world, &mut self.audio, blast);
+                            log::info!("A powder keg exploded at {center:.1}");
                             self.flash
                                 .start(center.distance(self.player.aabb().center()));
                             self.audio.play_at(Sound::Explosion, center);
@@ -530,8 +583,10 @@ impl ApplicationHandler for App {
                     &self.workers,
                     renderer,
                     &self.heartbeat,
-                    self.player.chunk(),
+                    &load_centers(self.player.chunk(), &others),
                 );
+                // 只画自己周围的区块（主机还给别人加载着，那些不画，M11c）。
+                renderer.set_draw_area(self.player.chunk(), self.loader.mesh_limit());
                 // 这一帧改了的方块：每个区块重建一次网格，画之前做完。
                 remesh_dirty(&mut self.world, renderer, &self.heartbeat);
                 // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
@@ -544,8 +599,10 @@ impl ApplicationHandler for App {
                 // 听声音的人在眼睛那里（第三人称也是），朝着视角的方向。
                 self.audio
                     .set_listener(self.camera.position(), self.camera.yaw());
-                // 箭和怪物拼进同一个顶点数组，一次画完。
+                // 箭和怪物拼进同一个顶点数组，一次画完。加入的一方自己的 `Mobs` 不走、是空的，
+                // 画的是主机发来的怪物（M11c，`now − 0.1 秒` 那一刻，和别人同一个时刻）。
                 let mut entities = self.mobs.vertices(alpha);
+                self.session.mob_vertices(now, &mut entities);
                 self.arrows.vertices(alpha, &mut entities);
                 // 联机：把别人也画进同一个顶点数组（他们的样子在这一帧开头收的）。
                 self.session.figures(now, &mut entities);
@@ -648,7 +705,26 @@ fn upload_meshes(world: &World, renderer: &mut Renderer) {
     );
 }
 
-/// 以 `center`（玩家脚下的区块）为中心加载、卸载区块（规则见 `world::loader`）。
+/// 怪物要追的人（M11c）：我自己，和别人最新报来的样子（只有主机有别人，见 `Session::remote_players`）。
+fn targets(me: Target, others: &[(u8, PlayerState)]) -> Vec<Target> {
+    let others = others.iter().map(|&(id, state)| Target {
+        id,
+        feet: state.feet,
+        alive: state.alive,
+        vulnerable: state.vulnerable,
+    });
+    std::iter::once(me).chain(others).collect()
+}
+
+/// 以谁为中心加载区块（M11c）：我脚下的区块，和别人最新报来的脚下的区块（只有主机有别人）。
+/// 怪物在加入的人身边也要能走路、站在地上。
+fn load_centers(mine: IVec2, others: &[(u8, PlayerState)]) -> Vec<IVec2> {
+    let others = others.iter().map(|(_, state)| chunk_containing(state.feet));
+    std::iter::once(mine).chain(others).collect()
+}
+
+/// 以 `centers`（玩家脚下的区块；主机还有每个加入的人脚下的）为中心加载、卸载区块
+/// （规则见 `world::loader`）。
 /// 生成数据、建网格这些慢的活在工作线程上做，主线程每帧只做三件快的事，顺序不能换：
 /// 1. 卸载远处的区块，删掉它们的网格（释放显存）。先做这个，下面收结果时用的就是新的范围。
 /// 2. 收工作线程送回的结果，交给 `loader` 检查：数据放进世界，网格上传。
@@ -663,12 +739,12 @@ fn load_chunks(
     workers: &Workers<Job, JobResult>,
     renderer: &mut Renderer,
     heartbeat: &Heartbeat,
-    center: IVec2,
+    centers: &[IVec2],
 ) {
     heartbeat.enter(Stage::Load);
     let start = Instant::now();
 
-    let unloaded = loader.unload(world, center);
+    let unloaded = loader.unload(world, centers);
     for &pos in &unloaded {
         renderer.remove_chunk_mesh(pos);
     }
@@ -677,7 +753,7 @@ fn load_chunks(
     while uploaded < MESHES_PER_FRAME
         && let Some(result) = workers.try_recv()
     {
-        match loader.receive(world, center, result) {
+        match loader.receive(world, centers, result) {
             Received::Mesh {
                 pos,
                 vertices,
@@ -694,7 +770,7 @@ fn load_chunks(
         }
     }
 
-    for job in loader.requests(world, center) {
+    for job in loader.requests(world, centers) {
         workers.send(job);
     }
 
@@ -861,4 +937,61 @@ fn log_health_change(before: &Health, now: &Health) {
 fn toggle(flag: &mut bool, name: &str) {
     *flag = !*flag;
     log::info!("{name}: {flag}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::model::Held;
+
+    /// 一个别人报来的样子：脚在 `feet`。
+    fn reported(feet: Vec3, alive: bool, vulnerable: bool) -> PlayerState {
+        PlayerState {
+            feet,
+            yaw: 0.0,
+            pitch: 0.0,
+            walked: 0.0,
+            held: Held::Sword(None),
+            alive,
+            vulnerable,
+        }
+    }
+
+    #[test]
+    fn mobs_chase_me_and_everyone_who_reported() {
+        let me = Target {
+            id: 0,
+            feet: Vec3::new(1.0, 70.0, 1.0),
+            alive: true,
+            vulnerable: true,
+        };
+        let others = [
+            (1, reported(Vec3::new(40.0, 65.0, 2.0), true, true)),
+            (3, reported(Vec3::new(-9.0, 80.0, 5.0), false, false)),
+        ];
+        let got = targets(me, &others);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].id, 0);
+        assert_eq!(
+            (got[1].id, got[1].feet, got[1].alive, got[1].vulnerable),
+            (1, Vec3::new(40.0, 65.0, 2.0), true, true)
+        );
+        assert_eq!(
+            (got[2].id, got[2].feet, got[2].alive, got[2].vulnerable),
+            (3, Vec3::new(-9.0, 80.0, 5.0), false, false)
+        );
+    }
+
+    #[test]
+    fn chunks_load_around_me_and_everyone_who_reported() {
+        let others = [
+            (1, reported(Vec3::new(40.0, 65.0, -2.0), true, true)),
+            (2, reported(Vec3::new(-0.5, 65.0, 300.0), false, false)),
+        ];
+        assert_eq!(
+            load_centers(IVec2::new(0, 0), &others),
+            [IVec2::new(0, 0), IVec2::new(2, -1), IVec2::new(-1, 18)]
+        );
+        assert_eq!(load_centers(IVec2::new(5, 6), &[]), [IVec2::new(5, 6)]);
+    }
 }

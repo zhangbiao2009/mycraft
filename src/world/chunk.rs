@@ -3,7 +3,7 @@
 //! 为什么要分块：整个世界的方块数据太大，不能一次全部生成和画出来。分成区块以后，
 //! 只需要生成、画出玩家附近的那些；改了一个方块，也只需要重建它所在区块的网格。
 
-use glam::{IVec2, IVec3};
+use glam::{IVec2, IVec3, Vec3};
 
 use crate::world::block::Block;
 
@@ -85,6 +85,11 @@ pub fn split_block_pos(pos: IVec3) -> (IVec2, IVec3) {
     (chunk, local)
 }
 
+/// 一个位置（比如一个人的脚底）在哪个区块：先取所在的那一格方块，再拆。
+pub fn chunk_containing(pos: Vec3) -> IVec2 {
+    split_block_pos(pos.floor().as_ivec3()).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +131,18 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn chunk_containing_rounds_down_to_the_block_first() {
+        assert_eq!(
+            chunk_containing(Vec3::new(-0.5, 70.0, 16.2)),
+            IVec2::new(-1, 1)
+        );
+        assert_eq!(
+            chunk_containing(Vec3::new(15.99, -3.0, 0.0)),
+            IVec2::new(0, 0)
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ It is a learning project. It was built in small milestones, each with its own sh
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
 - **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions, a scream when a monster dies, and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
-- **Play together on a LAN** (in progress). One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Digging and monsters are still separate on each computer for now; sharing them comes next.
+- **Play together on a LAN** (in progress). One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Everyone digs and builds in the same world and sees the same monsters, which live on the host. Fighting them together comes next.
 
 There is no text rendering. Live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -66,7 +66,8 @@ cargo run --release -- --join
 - On macOS, the first run may ask whether the terminal may find devices on the local network, or accept incoming connections. Allow it.
 - Jackets: the host wears mustard, players 1–3 wear blue, red and green.
 - Everyone digs and builds in the same world: the host decides every block change and tells the others, so a guest's dig shows up after a round trip to the host (a few milliseconds on a home network). Someone who joins later sees everything dug and built before. You can't place a block where you see another player standing.
-- Monsters are still separate on each computer (a later version shares them), but a crater blown by anyone's powder keg is the same for everyone.
+- Monsters live on the host. It spawns them around every player, keeps the ground under everyone loaded, and each monster chases whoever is nearest. The others draw the monsters the host sends, 0.1 s late like the other players, and hear their fuses, spits and explosions. Only the host's F5 switches monsters on and off.
+- For now, only the host can hit monsters and only the host gets hurt by them; a guest walks through their attacks unharmed, and a guest's sword swing at a monster just swings (it doesn't dig the block behind it either). Fighting together comes in the next version.
 - If someone leaves, the others stop seeing them. If the host quits, the others keep playing alone.
 
 ## Controls
@@ -89,7 +90,7 @@ cargo run --release -- --join
 | F2 | Debug: back-face culling on / off |
 | F3 | Debug: freeze the view frustum, then fly out to see which chunks are culled |
 | F4 | VSync on / off |
-| F5 | Monsters on / off (peaceful mode) |
+| F5 | Monsters on / off (peaceful mode; only the host when playing together) |
 
 On a Mac laptop, hold `fn` for F1–F5.
 
@@ -106,7 +107,7 @@ The high points; the learning notes go into each one:
 - **Voxel ray casting** (Amanatides & Woo DDA) picks the block you are looking at.
 - **Per-axis collision** with sub-steps, so fast falls can't tunnel through the ground.
 - **Sound** is synthesized at startup from noise, sine sweeps and filters, including a sweeping band-pass (a state-variable filter) for the arrow's whoosh. The monsters' death scream is a small source–filter voice: a band-limited harmonic "throat" on a rough, wobbling, falling pitch, shaped into "ah" by three formant band-passes. Footsteps and screams come in four takes and never repeat the same one twice in a row. The main thread sends "play this, this loud on each side" over a bounded channel; `cpal`'s audio thread mixes the playing sounds without allocating or locking.
-- **LAN play** uses plain `std::net`. Finding the host is a UDP broadcast ("is there a host?" / "here, on this port"). The game itself runs over TCP: each message is a 4-byte length followed by a `postcard`-encoded `serde` enum. Every connection has a reader and a writer thread, so the game loop never waits on the network; an empty message every second keeps quiet connections alive, and five silent seconds mean the other side is gone. Other players are drawn 0.1 s in the past, interpolated between the two updates around that moment, so they move smoothly although updates arrive only 20 times a second.
+- **LAN play** uses plain `std::net`. Finding the host is a UDP broadcast ("is there a host?" / "here, on this port"). The game itself runs over TCP: each message is a 4-byte length followed by a `postcard`-encoded `serde` enum. Every connection has a reader and a writer thread, so the game loop never waits on the network; an empty message every second keeps quiet connections alive, and five silent seconds mean the other side is gone. Other players are drawn 0.1 s in the past, interpolated between the two updates around that moment, so they move smoothly although updates arrive only 20 times a second. Monsters run only on the host, which loads chunks around every player and sends each guest a snapshot of every monster 20 times a second, together with what happened since the last one; guests interpolate each monster by its id and play those sounds 0.1 s late too.
 - **A watchdog thread** ends the process if the main thread hangs while the mouse is captured. On X11, a hung game holding the mouse grab would otherwise lock the whole desktop.
 
 Logs go to the terminal and to `mycraft.log` in the working directory. The previous run's log is kept as `mycraft.prev.log`. For more detail, run with `RUST_LOG=info`.

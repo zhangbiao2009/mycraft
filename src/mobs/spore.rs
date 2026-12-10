@@ -58,6 +58,8 @@ fn aim(from: Vec3, to: Vec3) -> Vec3 {
 
 /// 一个飞着的孢子球。
 pub(super) struct Spore {
+    /// 编号（M11c，和怪物共用一个计数，见 `Mobs::next_id`）。
+    pub(super) id: u32,
     flight: Projectile,
     /// 上一步结束时在哪（画的时候插值用）。
     prev: Vec3,
@@ -72,14 +74,15 @@ pub(super) enum Fate {
     Flying,
     /// 碰到方块、飞得太久、掉出世界：消失。
     Gone,
-    /// 打中了玩家：`dir` 是这一步飞行的方向（单位向量），击退按它的水平分量。
-    HitPlayer { dir: Vec3 },
+    /// 打中了 `id` 号：`dir` 是这一步飞行的方向（单位向量），击退按它的水平分量。
+    HitPlayer { id: u8, dir: Vec3 },
 }
 
 impl Spore {
-    /// 从 `from`（紫蘑菇的嘴）对准 `at`（玩家身体的中心）吐出去。
-    pub(super) fn launch(from: Vec3, at: Vec3) -> Spore {
+    /// 从 `from`（紫蘑菇的嘴）对准 `at`（玩家身体的中心）吐出去，编号是 `id`。
+    pub(super) fn launch(id: u32, from: Vec3, at: Vec3) -> Spore {
         Spore {
+            id,
             flight: Projectile {
                 pos: from,
                 vel: aim(from, at),
@@ -90,11 +93,11 @@ impl Spore {
     }
 
     /// 飞一个物理步：受重力飞一步，把这一段扫一遍，先看最先碰到的方块，
-    /// 再看玩家是不是比它更近（和箭一样，不会隔着方块打中玩家）。
-    /// `target` 是能被打中的玩家的碰撞盒：玩家飞着、死了时是 `None`，孢子球从他身上穿过去。
+    /// 再看路上有没有人比它更近（和箭一样，不会隔着方块打中人）；好几个人都在路上时打中最先碰到的。
+    /// `targets` 是能被打中的人（编号, 碰撞盒）：飞着、死了的人不在里面，孢子球从他身上穿过去。
     pub(super) fn step(
         &mut self,
-        target: Option<&Aabb>,
+        targets: &[(u8, Aabb)],
         dt: f32,
         is_solid: impl Fn(IVec3) -> bool,
     ) -> Fate {
@@ -109,12 +112,15 @@ impl Spore {
             reach,
             block,
         } = self.flight.fly(GRAVITY, dt, is_solid);
-        // `reach` 只到方块为止，不会隔着方块打中玩家；这一步没动时是 0，不找玩家。
+        // `reach` 只到方块为止，不会隔着方块打中人；这一步没动时是 0，不找人。
         if reach > 0.0
-            && let Some(player) = target
-            && ray_aabb(from, dir, &player.expand(RADIUS)).is_some_and(|d| d <= reach)
+            && let Some((id, _)) = targets
+                .iter()
+                .filter_map(|(id, body)| Some((*id, ray_aabb(from, dir, &body.expand(RADIUS))?)))
+                .filter(|&(_, distance)| distance <= reach)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
         {
-            return Fate::HitPlayer { dir };
+            return Fate::HitPlayer { id, dir };
         }
         if block.is_some() || self.flight.pos.y < 0.0 {
             return Fate::Gone;
@@ -139,12 +145,12 @@ mod tests {
     fn fly_until(
         spore: &mut Spore,
         steps: usize,
-        target: Option<&Aabb>,
+        targets: &[(u8, Aabb)],
         is_solid: impl Fn(IVec3) -> bool + Copy,
     ) -> Fate {
         let mut fate = Fate::Flying;
         for _ in 0..steps {
-            fate = spore.step(target, DT, is_solid);
+            fate = spore.step(targets, DT, is_solid);
             if fate != Fate::Flying {
                 break;
             }
@@ -168,7 +174,7 @@ mod tests {
 
     /// 从 (0.5, 65, 0.5) 对准玩家身体中心吐的孢子球。
     fn shot_at_player() -> Spore {
-        Spore::launch(Vec3::new(0.5, 65.0, 0.5), player().center())
+        Spore::launch(0, Vec3::new(0.5, 65.0, 0.5), player().center())
     }
 
     #[test]
@@ -182,11 +188,11 @@ mod tests {
             // 飞过目标（水平方向）再多飞一步，记下离目标最近的时候有多近。
             // 不比"刚飞过目标那一步"的位置：那一步最多会多飞出去 10 / 60 ≈ 0.17 格。
             let to = from + offset;
-            let mut spore = Spore::launch(from, to);
+            let mut spore = Spore::launch(0, from, to);
             let far = offset.with_y(0.0).length() + 0.2;
             let mut closest = f32::MAX;
             while (spore.position(1.0) - from).with_y(0.0).length() < far {
-                assert_eq!(spore.step(None, DT, nothing), Fate::Flying, "{offset}");
+                assert_eq!(spore.step(&[], DT, nothing), Fate::Flying, "{offset}");
                 closest = closest.min(spore.position(1.0).distance(to));
             }
             assert!(closest < 0.2, "{offset}: {closest}");
@@ -206,11 +212,24 @@ mod tests {
     #[test]
     fn a_spore_hits_the_player_in_its_path() {
         let target = player();
-        let fate = fly_until(&mut shot_at_player(), 120, Some(&target), ground);
-        let Fate::HitPlayer { dir } = fate else {
+        let fate = fly_until(&mut shot_at_player(), 120, &[(0, target)], ground);
+        let Fate::HitPlayer { id: 0, dir } = fate else {
             panic!("{fate:?}");
         };
         assert!(dir.x > 0.9, "{dir}");
+    }
+
+    /// 两个人一前一后站在孢子球的路上（M11c）：打中前面那个。
+    #[test]
+    fn a_spore_hits_the_first_player_on_its_way() {
+        let behind = Player::new(Vec3::new(8.5, 64.0, 0.5)).aabb();
+        let fate = fly_until(
+            &mut shot_at_player(),
+            120,
+            &[(2, behind), (3, player())],
+            ground,
+        );
+        assert!(matches!(fate, Fate::HitPlayer { id: 3, .. }), "{fate:?}");
     }
 
     #[test]
@@ -220,7 +239,7 @@ mod tests {
         let mut spore = shot_at_player();
         // 60 步（1 秒）远没到 4 秒的寿命：在这之前没了，就是撞上了墙；一路上从来没穿到墙里（x 不超过 3）。
         for _ in 0..60 {
-            let fate = spore.step(Some(&target), DT, wall);
+            let fate = spore.step(&[(0, target)], DT, wall);
             assert!(spore.position(1.0).x <= 3.0, "{}", spore.position(1.0));
             match fate {
                 Fate::Flying => {}
@@ -235,33 +254,33 @@ mod tests {
     fn without_a_target_a_spore_flies_through() {
         let mut spore = shot_at_player();
         while spore.position(1.0).x < 7.0 {
-            assert_eq!(spore.step(None, DT, ground), Fate::Flying);
+            assert_eq!(spore.step(&[], DT, ground), Fate::Flying);
         }
     }
 
     #[test]
     fn a_spore_vanishes_after_4_seconds() {
         let from = Vec3::new(0.5, 1000.0, 0.5);
-        let mut spore = Spore::launch(from, from + Vec3::X * 40.0);
+        let mut spore = Spore::launch(0, from, from + Vec3::X * 40.0);
         for _ in 0..234 {
-            assert_eq!(spore.step(None, DT, nothing), Fate::Flying);
+            assert_eq!(spore.step(&[], DT, nothing), Fate::Flying);
         }
-        assert_eq!(fly_until(&mut spore, 12, None, nothing), Fate::Gone);
+        assert_eq!(fly_until(&mut spore, 12, &[], nothing), Fate::Gone);
     }
 
     #[test]
     fn a_spore_below_the_world_is_gone() {
         let from = Vec3::new(0.5, 0.5, 0.5);
-        let mut spore = Spore::launch(from, from + Vec3::new(3.0, -2.0, 0.0));
-        assert_eq!(fly_until(&mut spore, 240, None, nothing), Fate::Gone);
+        let mut spore = Spore::launch(0, from, from + Vec3::new(3.0, -2.0, 0.0));
+        assert_eq!(fly_until(&mut spore, 240, &[], nothing), Fate::Gone);
         assert!(spore.position(1.0).y < 0.0, "{}", spore.position(1.0));
     }
 
     #[test]
     fn position_interpolates_between_steps() {
         let from = Vec3::new(0.5, 70.0, 0.5);
-        let mut spore = Spore::launch(from, from + Vec3::X * 10.0);
-        spore.step(None, DT, nothing);
+        let mut spore = Spore::launch(0, from, from + Vec3::X * 10.0);
+        spore.step(&[], DT, nothing);
         assert_eq!(spore.position(0.0), from);
         let now = spore.position(1.0);
         assert!(now.x > from.x);

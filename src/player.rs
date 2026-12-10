@@ -362,6 +362,12 @@ pub enum PlaceError {
     OverlapsPlayer,
 }
 
+/// 脚在 `feet` 的一个人的身体（碰撞盒）：每个人一样大。联机时别人的身体也按它算
+/// （放方块时挡路、怪物打谁）。
+pub fn aabb_at(feet: Vec3) -> Aabb {
+    Body::new(feet, PLAYER_WIDTH, PLAYER_HEIGHT).aabb()
+}
+
 /// 右键瞄准 `hit` 时，新方块放在哪一格：被瞄准的那个面外面的一格（`hit.block + hit.normal`）。
 /// 那一格必须在世界里、是空气，并且不和 `bodies` 里任何一个人的身体重叠。
 pub fn place_target(world: &World, hit: RayHit, bodies: &[Aabb]) -> Result<IVec3, PlaceError> {

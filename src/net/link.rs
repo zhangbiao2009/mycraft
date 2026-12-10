@@ -237,6 +237,8 @@ mod tests {
             pitch: 0.0,
             walked: 3.0,
             held: Held::Sword(None),
+            alive: true,
+            vulnerable: true,
         }
     }
 

@@ -50,7 +50,7 @@ use glam::{BVec3, IVec2, IVec3, Vec3};
 use crate::collision::{Aabb, move_and_collide};
 use crate::world::World;
 use crate::world::block::Block;
-use crate::world::chunk::{CHUNK_HEIGHT, split_block_pos};
+use crate::world::chunk::{CHUNK_HEIGHT, chunk_containing};
 
 /// 重力加速度，单位：格/秒²。
 pub const GRAVITY: f32 = 32.0;
@@ -102,7 +102,7 @@ impl Body {
 
     /// 脚底所在的区块。区块只按 x、z 分，y 是多少都一样（跳到 128 以上也行）。
     pub fn chunk(&self) -> IVec2 {
-        split_block_pos(self.feet.floor().as_ivec3()).0
+        chunk_containing(self.feet)
     }
 
     /// 现在的碰撞盒。

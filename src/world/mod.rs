@@ -32,6 +32,12 @@ fn chunks_in_radius(center: IVec2, radius: i32) -> impl Iterator<Item = IVec2> {
         .flat_map(move |dz| (-radius..=radius).map(move |dx| center + IVec2::new(dx, dz)))
 }
 
+/// 两个区块之间的距离，按正方形算：x、z 方向上差得多的那一个。
+/// "距离不超过 r" 的区块正好是边长 2r + 1 的正方形，和 `chunks_in_radius` 一致。
+pub fn chunk_distance(a: IVec2, b: IVec2) -> i32 {
+    (a - b).abs().max_element()
+}
+
 /// 一格方块改成什么（挖掉就是改成空气）。联机时原样发给别人（见 net/protocol.rs）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockChange {
@@ -408,6 +414,16 @@ mod tests {
     use std::collections::HashSet;
 
     const SEED: u32 = 2026;
+
+    #[test]
+    fn chunk_distance_is_the_larger_of_the_two_differences() {
+        assert_eq!(chunk_distance(IVec2::new(1, -2), IVec2::new(4, 3)), 5);
+        assert_eq!(chunk_distance(IVec2::new(-3, 0), IVec2::new(-3, 0)), 0);
+        assert!(
+            chunks_in_radius(IVec2::new(2, 7), 3)
+                .all(|pos| chunk_distance(pos, IVec2::new(2, 7)) <= 3)
+        );
+    }
 
     #[test]
     fn chunks_in_radius_covers_a_square_of_side_2r_plus_1() {

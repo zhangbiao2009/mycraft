@@ -10,7 +10,7 @@
 //!  2 号的电脑 ──┘                       └── 主机把"大家的样子"转给每个人（不含收的人自己）
 //! ```
 //!
-//! 主机说了算：方块改动（M11b）、以后的怪物、打没打中都在主机上算（M11c–M11d）。
+//! 主机说了算：方块改动（M11b）、怪物（M11c）、以后的打没打中（M11d）都在主机上算。
 //!
 //! ## 方块（M11b）
 //!
@@ -26,6 +26,21 @@
 //! 游戏这边只有一条路（app.rs）：想改方块先问 `propose`（我说了算就马上改），
 //! 改完 `share`（主机告诉大家）；`poll` 送回来要改的（主机收到的请求、加入的一方收到的决定），
 //! 照样改、再 `share`。
+//!
+//! ## 怪物（M11c）
+//!
+//! 怪物只在一个人玩和主机上算（`runs_mobs`）。主机的怪物追所有人：游戏把我自己和
+//! `remote_players`（每个加入的人最新报来的样子，里面有活着没有、能不能挨打）一起交给 `Mobs::update`，
+//! 再按每个人的位置加载区块（world/loader.rs，好几个中心）。
+//!
+//! ```text
+//!  主机：每一步 Mobs::update ──事件──→ step(me, mobs, events) 攒着
+//!        每 3 步 ──"怪物的样子"（所有怪物、孢子球、爆炸 + 这 3 步的事件）──→ 每个加入的人
+//!  加入的一方：poll 收下放进 Remote（mobs/remote.rs）──→ 晚 0.1 秒画（mob_vertices）、
+//!        到时候交出事件（mob_events）：和自己算的一样放声音、闪白，只是不再炸一遍方块
+//! ```
+//!
+//! 主机的窗口看不见时不走物理步，怪物停住，也不发"怪物的样子"：加入的人看到它们停在原地。
 //!
 //! ## 启动的顺序（main.rs）
 //!
@@ -61,6 +76,8 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
+use crate::mobs::remote::Remote;
+use crate::mobs::{Event, Mobs};
 use crate::world::{BlockChange, World};
 use find::{Answerer, find_host};
 use link::{Link, Received};
@@ -191,6 +208,8 @@ struct Host {
     arrivals: Receiver<Link<ToGuest, ToHost>>,
     /// 第 i 个是 i + 1 号。
     seats: [Option<Seat>; MAX_PLAYERS - 1],
+    /// 上一次发"怪物的样子"以来发生的事（`step` 攒着，每 3 步跟着怪物的样子发出去）。
+    events: Vec<Event>,
 }
 
 /// 主机上一个加入的人。
@@ -212,6 +231,8 @@ struct Guest {
     others: BTreeMap<u8, Track>,
     /// 加入时收齐的以前的改动（见 `connect`），第一次 `poll` 交出去。
     caught_up: Vec<Edits>,
+    /// 主机发来的怪物（M11c）：晚 0.1 秒画出来，发生的事也晚 0.1 秒交出去。
+    mobs: Remote,
 }
 
 impl Session {
@@ -241,6 +262,7 @@ impl Session {
             _answerer: answerer,
             arrivals,
             seats: Default::default(),
+            events: Vec::new(),
         };
         Ok(Session::with_role(0, seed, Role::Host(Box::new(host))))
     }
@@ -286,6 +308,7 @@ impl Session {
                     link,
                     others: BTreeMap::new(),
                     caught_up,
+                    mobs: Remote::default(),
                 };
                 Ok(Session::with_role(id, seed, Role::Guest(guest)))
             }
@@ -305,6 +328,11 @@ impl Session {
         }
     }
 
+    /// 我的编号：一个人玩和主机是 0 号，加入的人 1–3 号。
+    pub fn me(&self) -> u8 {
+        self.me
+    }
+
     /// 我穿哪件外套：按我的编号（一个人玩和主机都是 0 号）。
     pub fn jacket(&self) -> [f32; 3] {
         JACKETS[usize::from(self.me)]
@@ -316,12 +344,71 @@ impl Session {
     }
 
     /// 每个物理步调一次，`me` 是我这一步走完的样子。每 3 步：加入的一方把它报给主机；
-    /// 主机给每个加入的人发"大家的样子"。
-    pub fn step(&mut self, me: PlayerState) {
+    /// 主机给每个加入的人发"大家的样子"，再发"怪物的样子"（M11c）。
+    ///
+    /// `mobs` 是这一步走完的怪物，`events` 是这一步 `Mobs::update` 报的事：
+    /// 主机攒着，跟着下一次"怪物的样子"一起发。一个人玩和加入的一方不用它们。
+    pub fn step(&mut self, me: PlayerState, mobs: &Mobs, events: &[Event]) {
         self.last = Some(me);
         self.steps = self.steps.wrapping_add(1);
-        if self.steps.is_multiple_of(SEND_EVERY) {
+        let due = self.steps.is_multiple_of(SEND_EVERY);
+        if due {
             self.send(me);
+        }
+        if let Role::Host(host) = &mut self.role {
+            host.events.extend_from_slice(events);
+            if due {
+                host.send_mobs(mobs);
+            }
+        }
+    }
+
+    /// 怪物在这台电脑上算不算（M11c）：一个人玩和主机算；加入的一方不算，只画主机发来的
+    /// （和主机断了就变回一个人玩，又自己算了）。
+    pub fn runs_mobs(&self) -> bool {
+        !matches!(self.role, Role::Guest(_))
+    }
+
+    /// 别人最新报来的样子（编号, 样子）：主机上的怪物也追他们、在他们身边刷出来（M11c）。
+    /// 只有主机有；一个人玩和加入的一方是空的。
+    pub fn remote_players(&self) -> Vec<(u8, PlayerState)> {
+        match &self.role {
+            Role::Host(host) => host.reported().collect(),
+            Role::Alone | Role::Guest(_) => Vec::new(),
+        }
+    }
+
+    /// 把主机发来的怪物、孢子球、爆炸（`now − 0.1 秒` 那一刻）加到 `out` 后面。
+    /// 只有加入的一方有；一个人玩和主机画自己的 `Mobs`。
+    pub fn mob_vertices(&self, now: Instant, out: &mut Vec<EntityVertex>) {
+        if let Role::Guest(guest) = &self.role {
+            guest.mobs.vertices(now, out);
+        }
+    }
+
+    /// 主机那边发生的、到 `now − 0.1 秒` 为止该出声出光的事（每件只交出一次）。
+    /// 只有加入的一方有。
+    pub fn mob_events(&mut self, now: Instant) -> Vec<Event> {
+        match &mut self.role {
+            Role::Guest(guest) => guest.mobs.take_events(now),
+            Role::Alone | Role::Host(_) => Vec::new(),
+        }
+    }
+
+    /// 加入的一方从眼睛 `eye` 沿视线 `look`、`reach` 以内最先碰到的、这一刻画着的主机的怪物的编号
+    /// （见 `Remote::aimed`）。一个人玩和主机是 `None`：他们对着自己的 `Mobs` 挥剑。
+    pub fn aimed_mob(&self, now: Instant, eye: Vec3, look: Vec3, reach: f32) -> Option<u32> {
+        match &self.role {
+            Role::Guest(guest) => guest.mobs.aimed(now, eye, look, reach),
+            Role::Alone | Role::Host(_) => None,
+        }
+    }
+
+    /// 加入的一方此刻画着几个怪物（调试信息用）。
+    pub fn mob_count(&self, now: Instant) -> usize {
+        match &self.role {
+            Role::Guest(guest) => guest.mobs.count(now),
+            Role::Alone | Role::Host(_) => 0,
         }
     }
 
@@ -473,6 +560,12 @@ impl Host {
             .filter_map(|(i, seat)| Some((seat_id(i), seat.as_ref()?)))
     }
 
+    /// 报过样子的人：(编号, 最新的样子)。
+    fn reported(&self) -> impl Iterator<Item = (u8, PlayerState)> {
+        self.occupied()
+            .filter_map(|(id, seat)| Some((id, seat.track.latest()?)))
+    }
+
     /// 安排一个握手通过的人。坐下以后先补发以前所有的改动（改动清单里每一格最后是什么），
     /// 之后主机再改的，`share` 会发给他：一格也不会漏，也不会重复。
     fn seat(&mut self, link: Link<ToGuest, ToHost>, seed: u32, world: &World) {
@@ -509,12 +602,22 @@ impl Host {
     /// 给每个加入的人发"大家的样子"：主机自己的，加上别的座位上报过的（不含收的人自己）。
     fn send_players(&self, me: PlayerState) {
         for (id, seat) in self.occupied() {
-            let others = self
-                .occupied()
-                .filter(|&(other, _)| other != id)
-                .filter_map(|(other, seat)| Some((other, seat.track.latest()?)));
+            let others = self.reported().filter(|&(other, _)| other != id);
             let players = std::iter::once((0, me)).chain(others).collect();
             seat.link.send(ToGuest::Players(players));
+        }
+    }
+
+    /// 给每个加入的人发"怪物的样子"和攒着的事。没人加入时攒着的事也扔掉：
+    /// 后来的人不用知道以前哪儿炸过。
+    fn send_mobs(&mut self, mobs: &Mobs) {
+        let events = std::mem::take(&mut self.events);
+        if self.occupied().next().is_none() {
+            return;
+        }
+        let frame = mobs.frame(events);
+        for (_, seat) in self.occupied() {
+            seat.link.send(ToGuest::Mobs(frame.clone()));
         }
     }
 }
@@ -527,6 +630,7 @@ impl Guest {
         self.link.drain(|Received { at, msg }| match msg {
             ToGuest::Players(players) => update_others(&mut self.others, at, players),
             ToGuest::Blocks(told) => edits.push(told),
+            ToGuest::Mobs(frame) => self.mobs.push(at, frame),
             // 握手以后不该再有"欢迎""不行"：不理。
             ToGuest::Welcome { .. } | ToGuest::Refused(_) => {}
         })
@@ -655,10 +759,12 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 mod tests {
     use super::*;
     use crate::mobs::model::Held;
+    use crate::mobs::{Event, MobKind, Mobs};
     use crate::world::block::Block;
     use glam::IVec3;
     use protocol::{read_frame, write_frame};
     use std::collections::HashSet;
+    use track::DELAY;
 
     /// 没有改动的世界：只是给 `poll` 用的（后加入的人补发的改动从这里来）。
     fn no_edits() -> World {
@@ -705,7 +811,7 @@ mod tests {
         let mut alone = Session::alone(5);
         assert_eq!((alone.me, alone.seed()), (0, 5));
         for _ in 0..3 {
-            alone.step(state_at(1.0));
+            alone.step(state_at(1.0), &Mobs::new(1), &[]);
         }
         assert!(alone.poll(&no_edits()).is_empty());
         let mut out = Vec::new();
@@ -725,6 +831,8 @@ mod tests {
             pitch: 0.0,
             walked: 0.0,
             held: Held::Sword(None),
+            alive: true,
+            vulnerable: true,
         }
     }
 
@@ -813,8 +921,83 @@ mod tests {
 
     fn steps(session: &mut Session, state: PlayerState) {
         for _ in 0..SEND_EVERY {
-            session.step(state);
+            session.step(state, &Mobs::new(1), &[]);
         }
+    }
+
+    // ---- 怪物（M11c）----
+
+    #[test]
+    fn the_host_sends_mob_frames_to_guests() {
+        let (mut host, addr) = host_for_test(5);
+        let mut guest = join_test(&mut host, addr).unwrap();
+        let mut mobs = Mobs::new(1);
+        mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
+        let lit = Event::Lit(Vec3::new(1.0, 65.0, 2.0));
+        let hurt = Event::Hurt {
+            id: 1,
+            amount: 2,
+            push: Vec3::X,
+            up: 5.0,
+        };
+        // 3 步里发生的事，第 3 步跟着"怪物的样子"一起发出去。
+        host.step(state_at(0.0), &mobs, &[lit]);
+        host.step(state_at(0.0), &mobs, &[]);
+        host.step(state_at(0.0), &mobs, &[hurt]);
+        let mut got = Vec::new();
+        until(|| {
+            guest.poll(&no_edits());
+            got.extend(guest.mob_events(Instant::now() + DELAY));
+            !got.is_empty()
+        });
+        assert_eq!(got, [lit, hurt]);
+        let now = Instant::now() + DELAY;
+        assert_eq!(guest.mob_count(now), 1);
+        let mut drawn = Vec::new();
+        guest.mob_vertices(now, &mut drawn);
+        assert!(!drawn.is_empty());
+        // 加入的人对着它挥剑：找得到它（0 号），挥剑时就不挖它身后的方块。
+        let eye = Vec3::new(0.0, 71.0, 5.0);
+        assert_eq!(guest.aimed_mob(now, eye, Vec3::X, 3.5), Some(0));
+        assert_eq!(host.aimed_mob(now, eye, Vec3::X, 3.5), None);
+        // 主机画自己的 `Mobs`，不从联机这边画。
+        let mut on_host = Vec::new();
+        host.mob_vertices(now, &mut on_host);
+        assert!(on_host.is_empty());
+        assert!(host.mob_events(now).is_empty());
+    }
+
+    #[test]
+    fn only_the_host_and_alone_run_mobs() {
+        assert!(Session::alone(1).runs_mobs());
+        let (mut host, addr) = host_for_test(5);
+        assert!(host.runs_mobs());
+        let mut guest = join_test(&mut host, addr).unwrap();
+        assert!(!guest.runs_mobs());
+        // 和主机断了：接着一个人玩，自己算怪物。
+        drop(host);
+        until(|| {
+            guest.poll(&no_edits());
+            guest.runs_mobs()
+        });
+    }
+
+    #[test]
+    fn remote_players_are_the_guests_latest_states() {
+        let (mut host, addr) = host_for_test(5);
+        let mut guest = join_test(&mut host, addr).unwrap();
+        let dead = PlayerState {
+            alive: false,
+            vulnerable: false,
+            ..state_at(7.0)
+        };
+        steps(&mut guest, dead);
+        until(|| {
+            host.poll(&no_edits());
+            host.remote_players() == [(1, dead)]
+        });
+        assert!(guest.remote_players().is_empty());
+        assert!(Session::alone(1).remote_players().is_empty());
     }
 
     #[test]

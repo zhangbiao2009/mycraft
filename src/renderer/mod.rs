@@ -36,6 +36,7 @@ use crate::frustum::{Frustum, FrustumFreeze};
 use crate::health::Health;
 use crate::mobs::model::EntityVertex;
 use crate::watchdog::{Heartbeat, Stage};
+use crate::world::chunk_distance;
 use crate::world::mesher::Vertex;
 
 /// 天空的颜色：sRGB 天蓝色 (135, 206, 235) 换算到**线性空间**之后的值。
@@ -80,6 +81,9 @@ pub struct Renderer {
     /// 289 个区块就是 289 次，对现在的显卡来说完全不是问题；到几千、几万次时才会成为瓶颈。
     /// M6c 起只有视锥里的区块才画（见 frustum.rs）。
     meshes: HashMap<IVec2, Mesh>,
+    /// 只画以这个区块为中心、这个半径（按正方形算）以内的区块；还没设时都画。
+    /// 主机给每个加入的人都加载着区块（M11c），可只画自己周围的：不然远处会浮着一块地。
+    draw_area: Option<(IVec2, i32)>,
     /// F3 冻结视锥时记住的视锥。
     frozen_frustum: FrustumFreeze,
     /// 上一次 `render` 实际画了多少，显示在标题栏。
@@ -236,6 +240,7 @@ impl Renderer {
             bind_group,
             camera_buffer,
             meshes: HashMap::new(),
+            draw_area: None,
             frozen_frustum: FrustumFreeze::default(),
             drawn: DrawCounts::default(),
             entities,
@@ -257,6 +262,11 @@ impl Renderer {
     /// 设置选中框画在哪个方块上；`None` 表示什么也没瞄准，不画选中框。
     pub fn set_selection(&mut self, block: Option<IVec3>) {
         self.overlay.set_selection(&self.queue, block);
+    }
+
+    /// 只画 `center` 周围 `radius` 个区块以内（按正方形算，见 `chunk_distance`）的区块。
+    pub fn set_draw_area(&mut self, center: IVec2, radius: i32) {
+        self.draw_area = Some((center, radius));
     }
 
     /// 画不画屏幕中间的准星（第三人称不画）。
@@ -482,8 +492,11 @@ impl Renderer {
             );
             pass.set_bind_group(0, &self.bind_group, &[]);
             let mut drawn = DrawCounts::default();
-            for mesh in self.meshes.values() {
-                if !frustum.intersects(&mesh.bounds) {
+            for (&pos, mesh) in &self.meshes {
+                let outside = self
+                    .draw_area
+                    .is_some_and(|(center, radius)| chunk_distance(pos, center) > radius);
+                if outside || !frustum.intersects(&mesh.bounds) {
                     continue;
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
