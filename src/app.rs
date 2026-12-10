@@ -23,7 +23,7 @@ use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::mobs::{Event, Mobs, Swing, model};
 use crate::net::Session;
-use crate::net::protocol::PlayerState;
+use crate::net::protocol::{Edits, PlayerState};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::sound::{self, Audio, Sound, Stride};
@@ -34,7 +34,7 @@ use crate::world::block::Block;
 use crate::world::loader::{
     IN_FLIGHT_PER_WORKER, Job, JobResult, Loader, MESHES_PER_FRAME, Received, run_job,
 };
-use crate::world::{RENDER_DISTANCE, World};
+use crate::world::{BlockChange, RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
@@ -109,21 +109,33 @@ impl App {
     /// 慢的活交给工作线程（见 `load_chunks`）。
     ///
     /// 世界种子来自 `session`：一个人玩和当主机用自己的，加入的一方用主机给的，地形才一样。
-    pub fn new(heartbeat: Arc<Heartbeat>, session: Session) -> App {
+    /// 加入的一方加入时已经收齐了以前的改动（见 `Session::connect`）：先改进世界再算出生点，
+    /// 别人在出生点挖了坑、盖了房子，新来的人站在改过的地面上。
+    pub fn new(heartbeat: Arc<Heartbeat>, mut session: Session) -> App {
         let start = Instant::now();
-        let world = World::generate(session.seed(), IVec2::ZERO, RENDER_DISTANCE);
+        let mut world = World::generate(session.seed(), IVec2::ZERO, RENDER_DISTANCE);
         log::info!(
             "World: generated {} chunks in {} ms",
             world.chunk_count(),
             start.elapsed().as_millis()
         );
-        let spawn = player::spawn_point(&world).expect("the spawn column is generated");
-        let player = Player::new(spawn);
+        let mut audio = Audio::start();
+        receive(&mut session, &mut world, &mut audio);
+        // 网格还一个都没上传（`resumed` 里一起建），不用重建。
+        world.take_dirty();
+        let player = player::arrive(&world);
+        let feet = player.feet();
+        log::info!(
+            "Starting at ({:.1}, {:.1}, {:.1}), {} mode",
+            feet.x,
+            feet.y,
+            feet.z,
+            player.mode().name()
+        );
         // 留一个核给主线程（见 `worker_count`）；查不到核数就当只有 1 个
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let workers = Workers::new(worker_count(cores), run_job);
         log::info!("Chunk workers: {}", workers.count());
-        let mut audio = Audio::start();
         audio.set_listener(player.eye(), START_YAW);
         App {
             renderer: None,
@@ -238,20 +250,18 @@ impl ApplicationHandler for App {
                         // 怪物要在 3.5 格以内，并且比准星对着的方块近（不能隔着方块砍）。
                         let reach = combat::sword_reach(eye, look, hit.map(|hit| hit.block));
                         match self.mobs.swing(eye, look, reach, &mut self.sword) {
-                            // 没对着怪物：和原来一样挖方块。
+                            // 没对着怪物：和原来一样挖方块（联机时由主机说了算，见 `change_blocks`）。
                             Swing::Miss => {
-                                // 挖掉的是什么方块，决定是什么声音：草、石头、木头不一样。
-                                if let Some(hit) = hit
-                                    && let Some(old) = edit_block(
+                                if let Some(hit) = hit {
+                                    change_blocks(
+                                        &self.session,
                                         &mut self.world,
-                                        renderer,
-                                        &self.heartbeat,
-                                        hit.block,
-                                        Block::Air,
-                                    )
-                                {
-                                    self.audio
-                                        .play_at(sound::dig_sound(old), block_center(hit.block));
+                                        &mut self.audio,
+                                        Edits::one(BlockChange {
+                                            pos: hit.block,
+                                            block: Block::Air,
+                                        }),
+                                    );
                                 }
                             }
                             // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
@@ -267,25 +277,30 @@ impl ApplicationHandler for App {
                             }
                         }
                     }
-                    // 检查会不会放进身体里时，用物理上的真实位置，不用插值后的相机位置。
+                    // 检查会不会放进身体里时，自己用物理上的真实位置，不用插值后的相机位置；
+                    // 联机时别人的身体也挡路，按这一刻画他的位置（自己屏幕上看到的）。
                     // 没对着方块时什么也不放。
                     MouseButton::Right => {
                         let Some(hit) = hit else {
                             return;
                         };
-                        match player::place_target(&self.world, hit, &self.player.aabb()) {
-                            Ok(pos) => {
-                                let placed = edit_block(
-                                    &mut self.world,
-                                    renderer,
-                                    &self.heartbeat,
+                        let mut bodies = vec![self.player.aabb()];
+                        bodies.extend(
+                            self.session
+                                .others_feet(Instant::now())
+                                .into_iter()
+                                .map(|feet| self.player.body().aabb_at(feet)),
+                        );
+                        match player::place_target(&self.world, hit, &bodies) {
+                            Ok(pos) => change_blocks(
+                                &self.session,
+                                &mut self.world,
+                                &mut self.audio,
+                                Edits::one(BlockChange {
                                     pos,
-                                    self.selected,
-                                );
-                                if placed.is_some() {
-                                    self.audio.play_at(Sound::Place, block_center(pos));
-                                }
-                            }
+                                    block: self.selected,
+                                }),
+                            ),
                             Err(reason) => {
                                 log::info!("Cannot place {:?}: {reason:?}", self.selected)
                             }
@@ -421,6 +436,9 @@ impl ApplicationHandler for App {
                         .calling_window_system(|| renderer.window().set_title(&title));
                 }
 
+                // 联机：收别人发来的消息（不等网络）。要改的方块马上改进世界，物理这一帧就按新的方块算。
+                receive(&mut self.session, &mut self.world, &mut self.audio);
+
                 // 物理用固定步长：这一帧的时间攒够几步就跑几步（最多 5 步），每步 1/60 秒。
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
                 let input = self.keys.move_input();
@@ -488,8 +506,10 @@ impl ApplicationHandler for App {
                         Event::Lit(at) => self.audio.play_at(Sound::Fuse, at),
                         Event::Spat(at) => self.audio.play_at(Sound::Spit, at),
                         Event::KilledByBlast(at) => self.audio.play_at(Sound::MobDeath, at),
+                        // 炸掉的方块和挖的一样由主机说了算；闪白、"轰"只在这台电脑上。
                         Event::Exploded(center) => {
-                            explode(&mut self.world, renderer, &self.heartbeat, center);
+                            let blast = blast_edits(&self.world, center);
+                            change_blocks(&self.session, &mut self.world, &mut self.audio, blast);
                             self.flash
                                 .start(center.distance(self.player.aabb().center()));
                             self.audio.play_at(Sound::Explosion, center);
@@ -512,6 +532,8 @@ impl ApplicationHandler for App {
                     &self.heartbeat,
                     self.player.chunk(),
                 );
+                // 这一帧改了的方块：每个区块重建一次网格，画之前做完。
+                remesh_dirty(&mut self.world, renderer, &self.heartbeat);
                 // 相机放在上一步和这一步之间（按 alpha 插值），画面才平滑。
                 // 第三人称时画面从眼睛后面看过来，身后有墙就拉近（瞄准还是从眼睛，见 camera.rs）。
                 let alpha = self.timestep.alpha();
@@ -525,8 +547,7 @@ impl ApplicationHandler for App {
                 // 箭和怪物拼进同一个顶点数组，一次画完。
                 let mut entities = self.mobs.vertices(alpha);
                 self.arrows.vertices(alpha, &mut entities);
-                // 联机：收别人发来的样子（不等网络），把别人也画进同一个顶点数组。
-                self.session.poll();
+                // 联机：把别人也画进同一个顶点数组（他们的样子在这一帧开头收的）。
                 self.session.figures(now, &mut entities);
                 let held = held(self.weapon, &self.sword, &self.bow);
                 // 自己的外套：按自己的编号（一个人玩时是 0 号的芥末黄）。
@@ -583,12 +604,14 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// 一批事件处理完、要睡觉之前。渲染在跑时什么都不用做：每帧都会 `poll`、`step`。
-    /// 窗口看不见、渲染停了的时候，联机还得接着收发（见 `Session::idle`）：定个闹钟，
-    /// 到时候醒来再收发一次。一个人玩就一直睡到有事件来。
+    /// 一批事件处理完、要睡觉之前。渲染在跑时什么都不用做：每帧都会收消息、`step`。
+    /// 窗口看不见、渲染停了的时候，联机还得接着收发（见 `Session::idle`）：收消息、改方块
+    /// （网格等窗口重新可见时再重建），再定个闹钟，到时候醒来再收发一次。
+    /// 一个人玩就一直睡到有事件来。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let paused = self.renderer.is_some() && !self.heartbeat.snapshot().rendering;
         let wake = if paused {
+            receive(&mut self.session, &mut self.world, &mut self.audio);
             self.session.idle(Instant::now())
         } else {
             None
@@ -633,7 +656,7 @@ fn upload_meshes(world: &World, renderer: &mut Renderer) {
 /// 3. 发新的请求。放在收结果之后：刚收到的数据，这一帧就能发建网格的请求。
 ///
 /// 这期间 `heartbeat` 的阶段是 `Load`，卡在这里时看门狗的日志能看出来。
-/// 和 `edit_block` 一样写成自由函数：`renderer` 借用着 `self.renderer` 时，只能分别借用别的字段。
+/// 写成自由函数：`renderer` 借用着 `self.renderer` 时，只能分别借用别的字段。
 fn load_chunks(
     world: &mut World,
     loader: &mut Loader,
@@ -695,67 +718,92 @@ fn upload_mesh(world: &World, renderer: &mut Renderer, pos: IVec2) -> usize {
     vertices.len()
 }
 
-/// 在主线程上立即重建 `chunks` 这些区块的网格并上传。重建期间 `heartbeat` 的阶段是 `Remesh`，
-/// 卡在这里时看门狗的日志能看出来；重建完切到 `then`（调用方原来所在的阶段）。
-fn remesh_now<'a>(
-    world: &World,
-    renderer: &mut Renderer,
-    heartbeat: &Heartbeat,
-    chunks: impl IntoIterator<Item = &'a IVec2>,
-    then: Stage,
-) {
-    heartbeat.enter(Stage::Remesh);
-    for &chunk_pos in chunks {
-        upload_mesh(world, renderer, chunk_pos);
+/// 这一帧改了方块、还有网格的区块（`World::take_dirty`），在主线程上每个重建一次网格并上传：
+/// 一帧里改很多格也只重建一次，画之前做完。重建期间 `heartbeat` 的阶段是 `Remesh`，
+/// 卡在这里时看门狗的日志能看出来。
+fn remesh_dirty(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat) {
+    let chunks = world.take_dirty();
+    if chunks.is_empty() {
+        return;
     }
-    heartbeat.enter(then);
-}
-
-/// 把 `pos` 那一格改成 `block`，然后马上重建受影响区块的网格（见 `remesh_now`），
-/// 日志里记下重建了几个区块、花了多久。返回原来那一格是什么（挖的声音按它选）；
-/// 没改成（y 超出范围、区块没加载）时返回 `None`，也就不出声。
-///
-/// 写成自由函数而不是 `&mut self` 方法：`window_event` 里 `renderer` 已经可变借用了
-/// `self.renderer`，这时不能再借用整个 `self`，只能分别借用 `self.world` 等字段。
-fn edit_block(
-    world: &mut World,
-    renderer: &mut Renderer,
-    heartbeat: &Heartbeat,
-    pos: IVec3,
-    block: Block,
-) -> Option<Block> {
     let start = Instant::now();
-    let (old, dirty) = world.set_block(pos, block)?;
-    // 挖、放方块在输入事件里处理，那时主线程在等事件。
-    remesh_now(world, renderer, heartbeat, &dirty, Stage::Waiting);
-    let ms = start.elapsed().as_secs_f64() * 1000.0;
-    let (verb, shown) = if block == Block::Air {
-        ("Dug", old)
-    } else {
-        ("Placed", block)
-    };
-    log::info!(
-        "{verb} {shown:?} at {pos}: remeshed {} chunks in {ms:.2} ms",
-        dirty.len()
+    heartbeat.enter(Stage::Remesh);
+    for &pos in &chunks {
+        upload_mesh(world, renderer, pos);
+    }
+    heartbeat.enter(Stage::Update);
+    log::debug!(
+        "Remeshed {} chunks in {:.2} ms",
+        chunks.len(),
+        start.elapsed().as_secs_f64() * 1000.0
     );
-    Some(old)
 }
 
-/// 火药桶在 `center` 爆炸：半径 `BLAST_RADIUS` 的球里的方块变成空气（见 `World::explode`），
-/// 然后马上把受影响的区块各重建一次（见 `remesh_now`），日志里记下炸掉几个方块、重建了几个区块、花了多久。
-fn explode(world: &mut World, renderer: &mut Renderer, heartbeat: &Heartbeat, center: Vec3) {
-    let start = Instant::now();
-    let (removed, dirty) = world.explode(center, combat::BLAST_RADIUS);
-    // 爆炸在一帧的更新中间处理（`edit_block` 是在输入事件里），重建完回到 `Update`。
-    remesh_now(world, renderer, heartbeat, &dirty, Stage::Update);
-    let ms = start.elapsed().as_secs_f64() * 1000.0;
+/// 我想改这些方块（挖、放、我这边的火药桶炸了）。我说了算（一个人玩、主机）就马上改进世界、
+/// 告诉大家；加入的一方请主机改，主机改了以后从 `receive` 送回来再改（见 net/mod.rs"方块"）。
+///
+/// 和 `load_chunks` 一样写成自由函数：`window_event` 里 `renderer` 借着 `self.renderer`，
+/// 不能再借整个 `self`，只能分别借用要用的字段。
+fn change_blocks(session: &Session, world: &mut World, audio: &mut Audio, edits: Edits) {
+    if let Some(edits) = session.propose(edits) {
+        session.share(&apply_edits(world, audio, edits));
+    }
+}
+
+/// 收网络上来的消息（不等）。要改的方块（主机收到的请求、加入的一方收到的决定）马上改进世界；
+/// 主机改完再告诉大家。
+fn receive(session: &mut Session, world: &mut World, audio: &mut Audio) {
+    for edits in session.poll(world) {
+        session.share(&apply_edits(world, audio, edits));
+    }
+}
+
+/// 把 `edits` 改进世界：每一格 `set_block`（网格要重建的区块世界记着，这一帧画之前重建）。
+/// 一格一格挖的、放的（`noisy`）在那一格出声、写一行日志；一下子改很多格的写一行总数。
+/// 返回真的变了的格子：主机 `share` 的就是它们（本来就是这个方块的，不用告诉别人）。
+fn apply_edits(world: &mut World, audio: &mut Audio, mut edits: Edits) -> Edits {
+    edits.changes.retain(|change| {
+        let Some(edited) = world.set_block(change.pos, change.block) else {
+            return false;
+        };
+        if edits.noisy {
+            // 挖掉的是什么方块，决定是什么声音：草、石头、木头不一样。
+            if let Some(sound) = sound::edit_sound(edited.old, change.block) {
+                audio.play_at(sound, block_center(change.pos));
+            }
+            match (change.block, edited.old) {
+                (Block::Air, Some(old)) => log::info!("Dug {old:?} at {}", change.pos),
+                (Block::Air, None) => log::info!("Dug an unloaded block at {}", change.pos),
+                (block, _) => log::info!("Placed {block:?} at {}", change.pos),
+            }
+        }
+        true
+    });
+    if !edits.noisy && !edits.changes.is_empty() {
+        log::info!("Changed {} blocks at once", edits.changes.len());
+    }
+    edits
+}
+
+/// 火药桶在 `center` 爆炸：半径 `BLAST_RADIUS` 以内的方块变成空气（见 `World::blast`），
+/// 不出挖方块的声音（"轰"是另外放的）。炸掉几格，改进世界时（`apply_edits`）记日志。
+fn blast_edits(world: &World, center: Vec3) -> Edits {
     log::info!(
-        "Explosion at ({:.1}, {:.1}, {:.1}): removed {removed} blocks, remeshed {} chunks in {ms:.2} ms",
+        "Explosion at ({:.1}, {:.1}, {:.1})",
         center.x,
         center.y,
-        center.z,
-        dirty.len()
+        center.z
     );
+    Edits::quiet(
+        world
+            .blast(center, combat::BLAST_RADIUS)
+            .into_iter()
+            .map(|pos| BlockChange {
+                pos,
+                block: Block::Air,
+            })
+            .collect(),
+    )
 }
 
 /// 手里拿着什么、挥到哪儿或者拉了多少：画自己的手、自己的人形，和报给别人都用它。

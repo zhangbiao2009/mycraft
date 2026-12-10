@@ -43,7 +43,7 @@ use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
-use glam::FloatExt;
+use glam::{FloatExt, Vec3};
 
 use crate::mobs::model::{Figure, Held, limb_swing};
 use crate::net::protocol::PlayerState;
@@ -82,21 +82,7 @@ impl Track {
 
     /// 这一帧要画的样子：`now − DELAY` 那一刻的，穿 `jacket` 这件外套。还没收到过状态时是 `None`。
     pub fn figure(&self, now: Instant, jacket: [f32; 3]) -> Option<Figure> {
-        let shown = now.checked_sub(DELAY).unwrap_or(now);
-        // 不晚于 `shown` 的状态有几个：前一个是 `after − 1`，后一个是 `after`。
-        let after = self.samples.partition_point(|&(at, _)| at <= shown);
-        // `step`：前后两个状态之间走过的距离，没在两个状态之间（停在最早、最新的上面）时是 0。
-        let (state, step) = if after == 0 {
-            (self.samples.front()?.1, 0.0)
-        } else if after == self.samples.len() {
-            (self.samples.back()?.1, 0.0)
-        } else {
-            let (a_at, a) = self.samples[after - 1];
-            let (b_at, b) = self.samples[after];
-            // a 是最后一个不晚于 `shown` 的，b 在它后面、晚于 `shown`：b_at > shown ≥ a_at，不会除以 0。
-            let u = (shown - a_at).as_secs_f32() / (b_at - a_at).as_secs_f32();
-            (between(&a, &b, u), b.walked - a.walked)
-        };
+        let (state, step) = self.shown(now)?;
         Some(Figure {
             feet: state.feet,
             yaw: state.yaw,
@@ -107,6 +93,31 @@ impl Track {
             // 别人的头总是画：只有自己的头才会挡着相机。
             camera_back: f32::INFINITY,
         })
+    }
+
+    /// 这一帧画他的脚在哪儿（和 `figure` 同一个时刻）。放方块时别人的身体按它挡路。
+    pub fn feet(&self, now: Instant) -> Option<Vec3> {
+        self.shown(now).map(|(state, _)| state.feet)
+    }
+
+    /// `now − DELAY` 那一刻的样子，和前后两个状态之间走过的距离
+    /// （没在两个状态之间、停在最早或者最新的上面时是 0）。还没收到过状态时是 `None`。
+    fn shown(&self, now: Instant) -> Option<(PlayerState, f32)> {
+        let shown = now.checked_sub(DELAY).unwrap_or(now);
+        // 不晚于 `shown` 的状态有几个：前一个是 `after − 1`，后一个是 `after`。
+        let after = self.samples.partition_point(|&(at, _)| at <= shown);
+        // `step`：前后两个状态之间走过的距离，没在两个状态之间（停在最早、最新的上面）时是 0。
+        if after == 0 {
+            Some((self.samples.front()?.1, 0.0))
+        } else if after == self.samples.len() {
+            Some((self.samples.back()?.1, 0.0))
+        } else {
+            let (a_at, a) = self.samples[after - 1];
+            let (b_at, b) = self.samples[after];
+            // a 是最后一个不晚于 `shown` 的，b 在它后面、晚于 `shown`：b_at > shown ≥ a_at，不会除以 0。
+            let u = (shown - a_at).as_secs_f32() / (b_at - a_at).as_secs_f32();
+            Some((between(&a, &b, u), b.walked - a.walked))
+        }
     }
 }
 
@@ -173,6 +184,15 @@ mod tests {
         assert_eq!(Track::default().latest(), None);
         let (track, _) = track(&[at_x(0.0), at_x(1.0), at_x(2.0)]);
         assert_eq!(track.latest(), Some(at_x(2.0)));
+    }
+
+    /// 放方块时按别人画在哪儿挡路：脚的位置和这一刻画的人形一样。
+    #[test]
+    fn feet_are_where_the_figure_stands() {
+        assert_eq!(Track::default().feet(Instant::now()), None);
+        let (track, base) = track(&[at_x(0.0), at_x(1.0)]);
+        let now = base + DELAY + ms(25);
+        assert_eq!(track.feet(now), Some(shown(&track, base, 25).feet));
     }
 
     #[test]

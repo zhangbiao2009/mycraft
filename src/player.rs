@@ -280,6 +280,19 @@ pub fn spawn_point(world: &World) -> Option<Vec3> {
         .map(|y| Vec3::new(SPAWN_X, (y + 1) as f32, SPAWN_Z))
 }
 
+/// 开局的玩家：站在出生点上（见 `spawn_point`）。出生点那一列被挖空了（联机时后加入的人，
+/// 别人把它挖穿了）就和复活时一样飞着出现：在世界的最高处，自己找地方落下去。
+pub fn arrive(world: &World) -> Player {
+    match spawn_point(world) {
+        Some(spawn) => Player::new(spawn),
+        None => {
+            let mut player = Player::new(Vec3::new(SPAWN_X, CHUNK_HEIGHT as f32, SPAWN_Z));
+            player.mode = Mode::Fly;
+            player
+        }
+    }
+}
+
 /// 在 `world` 里走一步物理。
 ///
 /// 行走时，脚底所在的区块和它的 3×3 邻居没加载完（也就是这个区块还没有网格），这一步什么也不做：
@@ -345,17 +358,19 @@ pub enum PlaceError {
     /// 目标格已经有方块了。相机钻进方块里时会这样：射线忽略起始格，
     /// 瞄准的面外面就是相机所在的那一格。
     Occupied,
-    /// 目标格和玩家的身体重叠。
+    /// 目标格和一个人（自己，或者看得见的别人）的身体重叠。
     OverlapsPlayer,
 }
 
 /// 右键瞄准 `hit` 时，新方块放在哪一格：被瞄准的那个面外面的一格（`hit.block + hit.normal`）。
-/// 那一格必须在世界里、是空气，并且不和玩家的身体 `body` 重叠。
-pub fn place_target(world: &World, hit: RayHit, body: &Aabb) -> Result<IVec3, PlaceError> {
+/// 那一格必须在世界里、是空气，并且不和 `bodies` 里任何一个人的身体重叠。
+pub fn place_target(world: &World, hit: RayHit, bodies: &[Aabb]) -> Result<IVec3, PlaceError> {
     let pos = hit.block + hit.normal;
     match world.block(pos) {
         None => Err(PlaceError::OutsideWorld),
-        Some(Block::Air) if body.overlaps_block(pos) => Err(PlaceError::OverlapsPlayer),
+        Some(Block::Air) if bodies.iter().any(|body| body.overlaps_block(pos)) => {
+            Err(PlaceError::OverlapsPlayer)
+        }
         Some(Block::Air) => Ok(pos),
         Some(_) => Err(PlaceError::Occupied),
     }
@@ -426,7 +441,7 @@ mod tests {
     fn a_block_goes_into_the_empty_cell_outside_the_aimed_face() {
         let (world, hit, hole) = world_with_a_hole();
         let far_away = Player::new(Vec3::splat(100.0)).aabb();
-        assert_eq!(place_target(&world, hit, &far_away), Ok(hole));
+        assert_eq!(place_target(&world, hit, &[far_away]), Ok(hole));
     }
 
     #[test]
@@ -435,11 +450,11 @@ mod tests {
         let center = hole.as_vec3() + Vec3::new(0.5, 0.0, 0.5);
         let standing_in_the_hole = Player::new(center).aabb();
         assert_eq!(
-            place_target(&world, hit, &standing_in_the_hole),
+            place_target(&world, hit, &[standing_in_the_hole]),
             Err(PlaceError::OverlapsPlayer)
         );
         let standing_on_the_hole = Player::new(center + Vec3::Y).aabb();
-        assert_eq!(place_target(&world, hit, &standing_on_the_hole), Ok(hole));
+        assert_eq!(place_target(&world, hit, &[standing_on_the_hole]), Ok(hole));
     }
 
     #[test]
@@ -452,7 +467,7 @@ mod tests {
             normal: IVec3::Y,
         };
         assert_eq!(
-            place_target(&world, into_stone, &far_away),
+            place_target(&world, into_stone, &[far_away]),
             Err(PlaceError::Occupied)
         );
         let above_the_top = RayHit {
@@ -460,8 +475,21 @@ mod tests {
             normal: IVec3::Y,
         };
         assert_eq!(
-            place_target(&world, above_the_top, &far_away),
+            place_target(&world, above_the_top, &[far_away]),
             Err(PlaceError::OutsideWorld)
+        );
+    }
+
+    /// 联机：别人站在洞里时也放不进去（按自己屏幕上画的他，见 spec「方块（M11b）」）。
+    #[test]
+    fn a_block_cannot_go_inside_someone_else() {
+        let (world, hit, hole) = world_with_a_hole();
+        let me = Player::new(Vec3::splat(100.0)).aabb();
+        let someone_in_the_hole = Player::new(hole.as_vec3() + Vec3::new(0.5, 0.0, 0.5)).aabb();
+        assert_eq!(place_target(&world, hit, &[me]), Ok(hole));
+        assert_eq!(
+            place_target(&world, hit, &[me, someone_in_the_hole]),
+            Err(PlaceError::OverlapsPlayer)
         );
     }
 
@@ -1102,6 +1130,26 @@ mod tests {
         let world = World::generate(SEED, IVec2::ZERO, 1);
         update(&mut p, &world, &STILL, 0.0, DT);
         assert!((p.feet().y - spawn_point(&world).unwrap().y).abs() <= SKIN + 1e-4);
+    }
+
+    #[test]
+    fn a_new_player_stands_on_the_spawn_point() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let p = arrive(&world);
+        assert_eq!(p.feet(), spawn_point(&world).unwrap());
+        assert_eq!(p.mode(), Mode::Walk);
+    }
+
+    /// 联机时后加入的人：别人把出生点那一列挖穿了。不能 panic，在世界最高处飞着出现。
+    #[test]
+    fn a_new_player_over_a_dug_out_spawn_column_starts_flying_at_the_top() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        for y in 0..CHUNK_HEIGHT {
+            world.set_block(IVec3::new(0, y, 0), Block::Air);
+        }
+        let p = arrive(&world);
+        assert_eq!(p.mode(), Mode::Fly);
+        assert_eq!(p.feet(), Vec3::new(SPAWN_X, CHUNK_HEIGHT as f32, SPAWN_Z));
     }
 
     #[test]

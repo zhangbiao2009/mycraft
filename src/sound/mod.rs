@@ -176,12 +176,24 @@ impl Audio {
 }
 
 /// 挖掉 `block` 时的声音：软的（草、土、沙子、树叶）"噗"，石头"咔"，木头和木板"咚"。
-pub fn dig_sound(block: Block) -> Sound {
+fn dig_sound(block: Block) -> Sound {
     match block {
         Block::Stone => Sound::DigStone,
         Block::Wood | Block::Planks => Sound::DigWood,
         _ => Sound::DigSoft,
     }
+}
+
+/// 一格方块从 `old` 改成 `new` 时的声音：挖掉（改成空气）按原来的方块（`dig_sound`），
+/// 放上去是"笃"（`Place`）。原来是什么不知道（区块还没有数据，离得很远，反正听不见）时不出声。
+pub fn edit_sound(old: Option<Block>, new: Block) -> Option<Sound> {
+    old.map(|old| {
+        if new == Block::Air {
+            dig_sound(old)
+        } else {
+            Sound::Place
+        }
+    })
 }
 
 /// 剑或箭打中一个怪物、它还剩 `health` 点血时放的声音："啪"，打死了再加一声惨叫"啊——"（M10c）。
@@ -322,6 +334,21 @@ mod tests {
     fn a_hit_and_a_death_when_the_mob_has_no_health_left() {
         assert_eq!(hit_sounds(5), [Sound::Hit]);
         assert_eq!(hit_sounds(0), [Sound::Hit, Sound::MobDeath]);
+    }
+
+    #[test]
+    fn edit_sound_digs_by_material_places_with_a_thud_and_is_silent_without_data() {
+        assert_eq!(
+            edit_sound(Some(Block::Stone), Block::Air),
+            Some(Sound::DigStone)
+        );
+        assert_eq!(
+            edit_sound(Some(Block::Air), Block::Planks),
+            Some(Sound::Place)
+        );
+        // 区块还没有数据（离得很远）：挖、放都不出声。
+        assert_eq!(edit_sound(None, Block::Air), None);
+        assert_eq!(edit_sound(None, Block::Stone), None);
     }
 
     #[test]

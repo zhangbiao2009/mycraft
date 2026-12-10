@@ -65,6 +65,8 @@ cargo run --release -- --join
 - The game uses port **41730**, TCP and UDP. A firewall on the host must let it in (for example `sudo ufw allow 41730` on Ubuntu, if `ufw` is on).
 - On macOS, the first run may ask whether the terminal may find devices on the local network, or accept incoming connections. Allow it.
 - Jackets: the host wears mustard, players 1–3 wear blue, red and green.
+- Everyone digs and builds in the same world: the host decides every block change and tells the others, so a guest's dig shows up after a round trip to the host (a few milliseconds on a home network). Someone who joins later sees everything dug and built before. You can't place a block where you see another player standing.
+- Monsters are still separate on each computer (a later version shares them), but a crater blown by anyone's powder keg is the same for everyone.
 - If someone leaves, the others stop seeing them. If the host quits, the others keep playing alone.
 
 ## Controls

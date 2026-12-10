@@ -4,13 +4,17 @@
 //! 由渲染器按这个编号生成贴图、放进纹理数组。
 
 use glam::IVec3;
+use serde::{Deserialize, Serialize};
 
 /// 一格里放的是什么方块。
 ///
 /// `#[repr(u8)]` 让每个方块只占 1 个字节，一个区块 16 × 128 × 16 格正好 32 KB。
 /// 新的方块类型按 spec 的顺序加在后面，已有方块的编号保持不变。
+///
+/// 联机时方块也要发给别人（见 net/protocol.rs），所以能编码（`Serialize`、`Deserialize`）：
+/// postcard 按变体的顺序编号，网络上就是这个号。
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Block {
     Air = 0,
     Grass,

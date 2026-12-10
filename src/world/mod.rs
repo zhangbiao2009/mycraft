@@ -14,9 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{IVec2, IVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::world::block::{Block, Face};
-use crate::world::chunk::{CHUNK_HEIGHT, Chunk, split_block_pos};
+use crate::world::chunk::{CHUNK_HEIGHT, Chunk, chunk_origin, split_block_pos};
 use crate::world::mesher::{Vertex, mesh_chunk, neighbor_index};
 use crate::world::terrain::generate_chunk;
 
@@ -29,6 +30,20 @@ pub const RENDER_DISTANCE: i32 = 8;
 fn chunks_in_radius(center: IVec2, radius: i32) -> impl Iterator<Item = IVec2> {
     (-radius..=radius)
         .flat_map(move |dz| (-radius..=radius).map(move |dx| center + IVec2::new(dx, dz)))
+}
+
+/// 一格方块改成什么（挖掉就是改成空气）。联机时原样发给别人（见 net/protocol.rs）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockChange {
+    pub pos: IVec3,
+    pub block: Block,
+}
+
+/// 改了一格以后（`World::set_block`）：原来是什么。
+#[derive(Debug, PartialEq)]
+pub struct Edited {
+    /// 原来的方块。区块还没有数据（还没生成、或者卸载了）时不知道，是 `None`。
+    pub old: Option<Block>,
 }
 
 /// 世界：方块数据、哪些区块已经加载了，还有玩家改过的方块。
@@ -53,6 +68,8 @@ pub struct World {
     meshed: HashSet<IVec2>,
     /// 玩家改过的方块：区块坐标 → (区块内坐标 → 方块)。区块卸载以后还留着，重新生成时放回去。
     edits: HashMap<IVec2, HashMap<IVec3, Block>>,
+    /// 改了方块、网格要重建的区块（见 `take_dirty`）。一个区块改多少格都只记一次。
+    dirty: HashSet<IVec2>,
     /// 下一个要发出去的版本号。只增不减，所以一个号永远只代表一份数据。
     next_version: u64,
 }
@@ -103,6 +120,7 @@ impl World {
             chunks: HashMap::new(),
             meshed: HashSet::new(),
             edits: HashMap::new(),
+            dirty: HashSet::new(),
             next_version: 0,
         }
     }
@@ -271,10 +289,16 @@ impl World {
         self.block(pos).is_some_and(Block::is_solid)
     }
 
-    /// 把 `pos` 那一格改成 `block`，返回原来的方块和网格需要重建的区块。
-    /// 改不了（`block(pos)` 是 `None`）时什么也不改，返回 `None`。
+    /// 把 `pos` 那一格改成 `block`，返回原来是什么（见 `Edited`）。
+    /// y 不在 0..128 里，或者那一格本来就是 `block` 时什么也不改，返回 `None`。
     ///
-    /// 方块在区块边上时，挨着的邻居区块也要重建：
+    /// 区块加没加载都能改（联机时别人可能在很远的地方挖，见 spec「方块（M11b）」）：
+    /// - 改动总是记进改动清单：区块卸载以后再生成、或者第一次生成时，按清单放回去；
+    /// - 区块有数据（不管有没有网格）就马上改数据，换一个新的版本号；
+    /// - 区块没有数据时只记清单，原来是什么不知道（`old` 是 `None`）。
+    ///
+    /// 网格要重建的区块记下来，由调用方在画之前统一取走（`take_dirty`）。方块在区块边上时，
+    /// 挨着的邻居区块也要重建：
     ///
     /// ```text
     ///          区块 A │ 区块 B
@@ -286,78 +310,92 @@ impl World {
     ///
     /// 对角的区块和这一格没有共用的面，现在不用重建。M7 加了环境光遮蔽（AO）以后，
     /// 角上的方块也会影响顶点的明暗，那时才需要。
-    pub fn set_block(&mut self, pos: IVec3, block: Block) -> Option<(Block, Vec<IVec2>)> {
-        let (chunk_pos, local) = self.locate(pos)?;
+    pub fn set_block(&mut self, pos: IVec3, block: Block) -> Option<Edited> {
+        let (chunk_pos, local) = split_in_height(pos)?;
         let version = self.new_version();
-        let entry = self
-            .chunks
-            .get_mut(&chunk_pos)
-            .expect("every meshed chunk has data");
-        let old = entry.chunk.get(local);
-        // 写时复制：后台线程手里如果还拿着这份数据（正在用它建网格），先复制一份再改，
-        // 它看到的还是改之前的样子；没有别人拿着时直接改，不复制。
-        Arc::make_mut(&mut entry.chunk).set(local, block);
-        entry.version = version;
-        // 记进改动清单：这个区块卸载以后再生成时，要把这一格改回来。
+        let old = match self.chunks.get_mut(&chunk_pos) {
+            Some(entry) => {
+                let old = entry.chunk.get(local);
+                if old == block {
+                    return None;
+                }
+                // 写时复制：后台线程手里如果还拿着这份数据（正在用它建网格），先复制一份再改，
+                // 它看到的还是改之前的样子；没有别人拿着时直接改，不复制。
+                Arc::make_mut(&mut entry.chunk).set(local, block);
+                entry.version = version;
+                Some(old)
+            }
+            None => None,
+        };
+        // 记进改动清单：这个区块卸载以后再生成（或者第一次生成）时，要把这一格改成这样。
         self.edits
             .entry(chunk_pos)
             .or_default()
             .insert(local, block);
-
-        // 这一格的 6 个面各挨着一格：挨着的那一格在别的区块里，那个区块也要重建。
-        // 上下两面挨着的格子总在同一个区块里（区块在 y 方向不分块）。
-        let mut dirty = vec![chunk_pos];
+        // 这一格的区块，和 6 个面挨着的格子所在的区块（上下两面总在同一个区块里，
+        // 区块在 y 方向不分块）。有没有网格等取走时再看（`take_dirty`）。
+        self.dirty.insert(chunk_pos);
         for face in Face::ALL {
-            let (neighbor, _) = split_block_pos(pos + face.normal());
-            if neighbor != chunk_pos && self.is_meshed(neighbor) {
-                dirty.push(neighbor);
-            }
+            self.dirty.insert(split_block_pos(pos + face.normal()).0);
         }
-        Some((old, dirty))
+        Some(Edited { old })
     }
 
-    /// 爆炸：方块中心离 `center` 不超过 `radius` 的方块全部变成空气。
-    /// 返回变成空气的方块数，和要重建网格的区块（集合：每个只出现一次）。
-    ///
-    /// 一次爆炸要改一百多格（半径 3 的球里有 123 个方块中心）。每格都调用 `set_block`
-    /// （记下改动、找出挨着的别的区块），但**这里不重建网格**：先把所有方块改完，
-    /// 每格报上来的区块放进一个集合去重，最后调用方每个区块只重建一次。
-    /// 要是每改一格就重建一次，同一个区块要重建几十遍，一次爆炸就是上百次重建。
+    /// 取走改了方块以后、网格要重建的区块（取完就清空）。只给现在有网格的：
+    /// 没有网格的（还没加载，或者改完以后卸载了）以后加载时按新数据建网格，不用重建。
+    pub fn take_dirty(&mut self) -> Vec<IVec2> {
+        let dirty = std::mem::take(&mut self.dirty);
+        dirty
+            .into_iter()
+            .filter(|&pos| self.is_meshed(pos))
+            .collect()
+    }
+
+    /// 爆炸会炸掉哪些格：方块中心离 `center` 不超过 `radius`、加载了、不是空气的格子。
+    /// 只是列出来，不改世界：由谁来改要看联机的规矩（见 app.rs 的 `change_blocks`）。
     ///
     /// 距离用方块的**中心**量：格子 `pos` 占 `[pos, pos + 1)`，中心在 `pos + 0.5`。
     /// 用角（`pos` 本身）量的话，坑会往一个方向偏半格。
-    /// 已经是空气的格子不用改（不然也会记成一次改动，区块白白重建）；
-    /// y 超出范围、没有网格的区块里的格子，`set_block` 返回 `None`，跳过。
-    pub fn explode(&mut self, center: Vec3, radius: f32) -> (usize, HashSet<IVec2>) {
+    /// 已经是空气的格子不列（不然也会记成一次改动）；y 超出范围、没有网格的区块里的格子
+    /// `block` 是 `None`，也不列。
+    pub fn blast(&self, center: Vec3, radius: f32) -> Vec<IVec3> {
         let lo = (center - radius).floor().as_ivec3();
         let hi = (center + radius).floor().as_ivec3();
-        let mut removed = 0;
-        let mut dirty = HashSet::new();
+        let mut cells = Vec::new();
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     let pos = IVec3::new(x, y, z);
-                    if (pos.as_vec3() + 0.5).distance(center) > radius
-                        || self.block(pos) == Some(Block::Air)
-                    {
-                        continue;
-                    }
-                    if let Some((_, chunks)) = self.set_block(pos, Block::Air) {
-                        removed += 1;
-                        dirty.extend(chunks);
+                    if (pos.as_vec3() + 0.5).distance(center) <= radius && self.is_solid(pos) {
+                        cells.push(pos);
                     }
                 }
             }
         }
-        (removed, dirty)
+        cells
+    }
+
+    /// 改动清单里的每一格（世界坐标，每格是最后一次改成的方块）。后加入的人先收到这些。
+    pub fn edits(&self) -> impl Iterator<Item = BlockChange> + '_ {
+        self.edits.iter().flat_map(|(&chunk_pos, cells)| {
+            cells.iter().map(move |(&local, &block)| BlockChange {
+                pos: chunk_origin(chunk_pos) + local,
+                block,
+            })
+        })
     }
 
     /// 世界坐标拆成（区块坐标，区块内坐标）；y 超出范围或者区块没有网格时返回 `None`。
     fn locate(&self, pos: IVec3) -> Option<(IVec2, IVec3)> {
-        let (chunk_pos, local) = split_block_pos(pos);
-        ((0..CHUNK_HEIGHT).contains(&pos.y) && self.is_meshed(chunk_pos))
-            .then_some((chunk_pos, local))
+        split_in_height(pos).filter(|&(chunk_pos, _)| self.is_meshed(chunk_pos))
     }
+}
+
+/// 世界坐标拆成（区块坐标，区块内坐标）；y 不在 0..128 里时返回 `None`。
+fn split_in_height(pos: IVec3) -> Option<(IVec2, IVec3)> {
+    (0..CHUNK_HEIGHT)
+        .contains(&pos.y)
+        .then(|| split_block_pos(pos))
 }
 
 #[cfg(test)]
@@ -464,27 +502,37 @@ mod tests {
         assert_eq!(world.block(pos), Some(Block::Stone));
         assert_eq!(
             world.set_block(pos, Block::Air),
-            Some((Block::Stone, vec![IVec2::ZERO]))
+            Some(Edited {
+                old: Some(Block::Stone)
+            })
         );
         assert_eq!(world.block(pos), Some(Block::Air));
+        assert_eq!(dirty(&mut world), HashSet::from([IVec2::ZERO]));
+    }
+
+    /// 要重建网格的区块：取一次就清空；取之前卸载了的不给（以后加载时按新数据建网格）。
+    #[test]
+    fn taking_the_dirty_chunks_empties_them_and_skips_unloaded_ones() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        world.set_block(IVec3::new(5, DEEP, 7), Block::Air).unwrap();
+        world
+            .set_block(IVec3::new(-10, DEEP, 7), Block::Air)
+            .unwrap();
+        world.unmark_meshed(IVec2::new(-1, 0));
+        assert_eq!(dirty(&mut world), HashSet::from([IVec2::ZERO]));
+        assert!(world.take_dirty().is_empty());
     }
 
     #[test]
     fn editing_a_block_on_a_chunk_border_also_reports_the_neighbors() {
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
-        let edge: HashSet<IVec2> = world
-            .set_block(IVec3::new(0, DEEP, 7), Block::Air)
-            .unwrap()
-            .1
-            .into_iter()
-            .collect();
+        world.set_block(IVec3::new(0, DEEP, 7), Block::Air).unwrap();
+        let edge = dirty(&mut world);
         assert_eq!(edge, HashSet::from([IVec2::ZERO, IVec2::new(-1, 0)]));
-        let corner: HashSet<IVec2> = world
+        world
             .set_block(IVec3::new(15, DEEP, 15), Block::Air)
-            .unwrap()
-            .1
-            .into_iter()
-            .collect();
+            .unwrap();
+        let corner = dirty(&mut world);
         assert_eq!(
             corner,
             HashSet::from([IVec2::ZERO, IVec2::new(1, 0), IVec2::new(0, 1)])
@@ -492,84 +540,129 @@ mod tests {
     }
 
     #[test]
-    fn an_explosion_turns_blocks_within_3_of_its_centre_into_air() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+    fn a_blast_lists_the_solid_cells_within_3_of_its_centre() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
         let center = Vec3::new(8.5, DEEP as f32 + 0.5, 8.5);
         // 离一个方块中心不超过 3 的格点有 123 个，这一带全是石头。
-        assert_eq!(
-            world.explode(center, 3.0),
-            (123, HashSet::from([IVec2::ZERO]))
-        );
-        assert_eq!(world.block(IVec3::new(8, DEEP, 8)), Some(Block::Air));
+        let cells = world.blast(center, 3.0);
+        assert_eq!(cells.len(), 123);
+        assert!(cells.contains(&IVec3::new(8, DEEP, 8)));
         // 正好 3 格：算在里面。
-        assert_eq!(world.block(IVec3::new(11, DEEP, 8)), Some(Block::Air));
-        assert_eq!(world.block(IVec3::new(12, DEEP, 8)), Some(Block::Stone));
+        assert!(cells.contains(&IVec3::new(11, DEEP, 8)));
+        assert!(!cells.contains(&IVec3::new(12, DEEP, 8)));
         // √12 ≈ 3.46：在外面。
-        assert_eq!(
-            world.block(IVec3::new(10, DEEP + 2, 10)),
-            Some(Block::Stone)
-        );
+        assert!(!cells.contains(&IVec3::new(10, DEEP + 2, 10)));
+        // 只是列出来，不改世界。
+        assert_eq!(world.block(IVec3::new(8, DEEP, 8)), Some(Block::Stone));
     }
 
     #[test]
-    fn an_explosion_on_a_chunk_corner_reports_each_of_the_four_chunks_once() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
-        let corner = Vec3::new(0.0, DEEP as f32 + 0.5, 0.0);
-        assert_eq!(
-            world.explode(corner, 3.0),
-            (
-                112,
-                HashSet::from([
-                    IVec2::ZERO,
-                    IVec2::new(-1, 0),
-                    IVec2::new(0, -1),
-                    IVec2::new(-1, -1)
-                ])
-            )
-        );
-    }
-
-    #[test]
-    fn an_explosion_skips_unmeshed_chunks_and_rows_outside_the_world() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+    fn a_blast_skips_unloaded_chunks_and_rows_outside_the_world() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
         // 区块 (1, 0) 的最东边一列：东边的区块 (2, 0) 在最外一圈，没有网格。
-        let (removed, dirty) = world.explode(Vec3::new(31.5, DEEP as f32 + 0.5, 8.5), 3.0);
-        assert!(removed > 0);
-        assert!(!dirty.contains(&IVec2::new(2, 0)), "{dirty:?}");
-        assert_eq!(world.block(IVec3::new(32, DEEP, 8)), None);
+        let cells = world.blast(Vec3::new(31.5, DEEP as f32 + 0.5, 8.5), 3.0);
+        assert!(cells.contains(&IVec3::new(31, DEEP, 8)));
+        assert!(cells.iter().all(|cell| cell.x < 32), "{cells:?}");
         // 贴着世界底部：y < 0 的格子跳过。
-        world.explode(Vec3::new(8.5, 0.5, 8.5), 3.0);
-        assert_eq!(world.block(IVec3::new(8, 0, 8)), Some(Block::Air));
+        let cells = world.blast(Vec3::new(8.5, 0.5, 8.5), 3.0);
+        assert!(cells.contains(&IVec3::new(8, 0, 8)));
+        assert!(cells.iter().all(|cell| cell.y >= 0), "{cells:?}");
     }
 
     #[test]
-    fn exploding_where_everything_is_already_air_changes_nothing() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
-        assert_eq!(
-            world.explode(Vec3::new(8.5, 120.5, 8.5), 3.0),
-            (0, HashSet::new())
-        );
+    fn a_blast_where_everything_is_air_lists_nothing() {
+        let world = World::generate(SEED, IVec2::ZERO, 1);
+        assert!(world.blast(Vec3::new(8.5, 120.5, 8.5), 3.0).is_empty());
     }
 
     #[test]
     fn neighbors_without_a_mesh_are_not_reported() {
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
         // 区块 (1, 0) 的最东边一列，东边的区块 (2, 0) 在最外一圈，没有网格。
-        assert_eq!(
-            world.set_block(IVec3::new(31, DEEP, 5), Block::Air),
-            Some((Block::Stone, vec![IVec2::new(1, 0)]))
-        );
+        world
+            .set_block(IVec3::new(31, DEEP, 5), Block::Air)
+            .unwrap();
+        assert_eq!(dirty(&mut world), HashSet::from([IVec2::new(1, 0)]));
     }
 
     #[test]
-    fn blocks_outside_the_height_range_or_the_meshed_area_cannot_be_set() {
+    fn blocks_outside_the_height_range_cannot_be_set() {
         let mut world = World::generate(SEED, IVec2::ZERO, 1);
         assert_eq!(world.set_block(IVec3::new(0, 128, 0), Block::Stone), None);
         assert_eq!(world.set_block(IVec3::new(0, -1, 0), Block::Stone), None);
+        assert_eq!(world.edits().count(), 0);
+    }
+
+    /// 最外一圈的区块有数据、没有网格（联机时别人在那儿挖）：数据马上改，换一个新的版本号；
+    /// 它自己没有网格不用重建，挨着的区块 (1, 0) 有网格，要重建。
+    #[test]
+    fn a_chunk_with_data_but_no_mesh_has_its_data_changed() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
         let ring = IVec3::new(32, DEEP, 0);
-        assert_eq!(world.set_block(ring, Block::Air), None);
         let (chunk, local) = split_block_pos(ring);
-        assert_eq!(world.chunks[&chunk].chunk.get(local), Block::Stone);
+        let before = version(&world, chunk);
+        assert_eq!(
+            world.set_block(ring, Block::Air),
+            Some(Edited {
+                old: Some(Block::Stone)
+            })
+        );
+        assert_eq!(dirty(&mut world), HashSet::from([IVec2::new(1, 0)]));
+        assert_eq!(world.chunks[&chunk].chunk.get(local), Block::Air);
+        assert_ne!(version(&world, chunk), before);
+    }
+
+    /// 还没生成的区块（联机时主机没加载加入的人那边）：只记进改动清单，原来是什么不知道；
+    /// 以后生成这个区块时放进去。
+    #[test]
+    fn an_edit_in_a_chunk_without_data_shows_when_it_is_generated() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let far = IVec3::new(100, 60, 0);
+        assert_eq!(
+            world.set_block(far, Block::Planks),
+            Some(Edited { old: None })
+        );
+        assert!(world.take_dirty().is_empty());
+        let (chunk, local) = split_block_pos(far);
+        world.insert_chunk(chunk, generate_chunk(SEED, chunk));
+        assert_eq!(world.chunks[&chunk].chunk.get(local), Block::Planks);
+    }
+
+    #[test]
+    fn setting_a_block_to_what_it_already_is_changes_nothing() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let before = version(&world, IVec2::ZERO);
+        assert_eq!(world.set_block(IVec3::new(5, DEEP, 5), Block::Stone), None);
+        assert_eq!(version(&world, IVec2::ZERO), before);
+        assert_eq!(world.edits().count(), 0);
+    }
+
+    /// 改动清单按世界坐标列出来（后加入的人要的就是它）：负的坐标也对，同一格只有最后一次。
+    #[test]
+    fn edits_lists_every_change_in_world_coordinates() {
+        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let west = IVec3::new(-3, DEEP, 20);
+        world.set_block(west, Block::Air).unwrap();
+        world
+            .set_block(IVec3::new(6, 120, 6), Block::Stone)
+            .unwrap();
+        world
+            .set_block(IVec3::new(6, 120, 6), Block::Planks)
+            .unwrap();
+        let edits: HashSet<BlockChange> = world.edits().collect();
+        assert_eq!(
+            edits,
+            HashSet::from([
+                BlockChange {
+                    pos: west,
+                    block: Block::Air
+                },
+                BlockChange {
+                    pos: IVec3::new(6, 120, 6),
+                    block: Block::Planks
+                },
+            ])
+        );
     }
 
     /// spec M4 的验收："在区块边界处挖和放，两边区块的网格都能正确更新"。
@@ -580,8 +673,8 @@ mod tests {
         let before = (faces(&world, center), faces(&world, west));
         // 挖掉区块 (0, 0) 最西边一列地下深处的一块石头：自己区块里露出 5 个面（上、下、南、北、东），
         // 西边的邻居露出 1 个面（它朝 +X 的那一面）。
-        let (_, dirty) = world.set_block(IVec3::new(0, DEEP, 7), Block::Air).unwrap();
-        for pos in dirty {
+        world.set_block(IVec3::new(0, DEEP, 7), Block::Air).unwrap();
+        for pos in world.take_dirty() {
             assert_eq!(faces(&world, pos), brute_force_faces(&world, pos), "{pos}");
         }
         assert_eq!(faces(&world, center), before.0 + 5);
@@ -701,6 +794,11 @@ mod tests {
         loader::load_now(&mut world, IVec2::ZERO, 1);
         assert_eq!(world.block(border), Some(Block::Air));
         assert_eq!(sides.map(|pos| faces(&world, pos)), expected);
+    }
+
+    /// 取走要重建网格的区块（`take_dirty`），放进集合里比较（顺序不重要）。
+    fn dirty(world: &mut World) -> HashSet<IVec2> {
+        world.take_dirty().into_iter().collect()
     }
 
     /// 区块 `pos` 现在的版本号。

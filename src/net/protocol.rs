@@ -46,9 +46,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::mobs::model::Held;
+use crate::world::BlockChange;
 
 /// 联机版本号：消息或者联机的规则改了就加 1。握手时两边不一样，主机就拒绝。
-pub const NET_VERSION: u32 = 1;
+/// 2：M11b 加了方块改动（`Blocks`）。
+pub const NET_VERSION: u32 = 2;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -66,24 +68,58 @@ pub struct PlayerState {
     pub held: Held,
 }
 
+/// 一批方块改动（见 spec「方块（M11b）」）。两个方向都用它：加入的一方说"我想这样改"，
+/// 主机说"我这样改了"。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Edits {
+    pub changes: Vec<BlockChange>,
+    /// 一格一格挖的、放的：改的时候在那一格出声。爆炸炸掉的、后加入时补发的不出声。
+    pub noisy: bool,
+}
+
+impl Edits {
+    /// 挖了、放了一格：出声。
+    pub fn one(change: BlockChange) -> Edits {
+        Edits {
+            changes: vec![change],
+            noisy: true,
+        }
+    }
+
+    /// 一下子改很多格（爆炸、补发以前的改动）：不出声。
+    pub fn quiet(changes: Vec<BlockChange>) -> Edits {
+        Edits {
+            changes,
+            noisy: false,
+        }
+    }
+}
+
 /// 加入的一方发给主机的消息。
+///
+/// 变体只能往后加、不能调顺序：postcard 按顺序给变体编号，网络上发的是编号。
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToHost {
     /// 连上以后的第一条：我的联机版本号。
     Hello { version: u32 },
     /// 我现在的样子（每 3 个物理步一次）。
     State(PlayerState),
+    /// 我想这样改方块（挖、放、我这边的火药桶炸了）：主机照着改，再告诉所有人。
+    Blocks(Edits),
 }
 
-/// 主机发给加入的一方的消息。
+/// 主机发给加入的一方的消息（变体的顺序同样不能改）。
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToGuest {
-    /// 握手成功：你是几号，世界种子是多少（加入的一方用它生成同样的地形）。
-    Welcome { id: u8, seed: u32 },
+    /// 握手成功：你是几号，世界种子是多少（加入的一方用它生成同样的地形），
+    /// 紧接着补发的以前的改动一共几格（`earlier`，见 spec「方块（M11b）」"后加入的人"）。
+    Welcome { id: u8, seed: u32, earlier: u32 },
     /// 握手失败，连接随后断开。
     Refused(Refusal),
     /// 大家的样子：除了收的这个人以外，每个报过状态的人（编号，最新的状态）。
     Players(Vec<(u8, PlayerState)>),
+    /// 主机改了这些方块（谁挖的、放的、炸的都一样）；刚加入时补发的以前的改动也是它。
+    Blocks(Edits),
 }
 
 /// 主机为什么不让进。
@@ -160,6 +196,8 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::block::Block;
+    use glam::IVec3;
 
     fn state(held: Held) -> PlayerState {
         PlayerState {
@@ -190,17 +228,50 @@ mod tests {
     }
 
     #[test]
+    fn one_edit_is_noisy_and_a_batch_is_quiet() {
+        let change = BlockChange {
+            pos: IVec3::ZERO,
+            block: Block::Stone,
+        };
+        assert_eq!(
+            Edits::one(change),
+            Edits {
+                changes: vec![change],
+                noisy: true
+            }
+        );
+        assert!(!Edits::quiet(vec![change, change]).noisy);
+    }
+
+    #[test]
     fn every_message_comes_back_the_same() {
         let s = state(Held::Bow(Some(0.5)));
         let s2 = state(Held::Sword(None));
-        for msg in [ToHost::Hello { version: 1 }, ToHost::State(s)] {
+        let dig = BlockChange {
+            pos: IVec3::new(-3, 64, 20),
+            block: Block::Air,
+        };
+        let place = BlockChange {
+            pos: IVec3::new(5, 127, -9),
+            block: Block::Planks,
+        };
+        for msg in [
+            ToHost::Hello { version: 1 },
+            ToHost::State(s),
+            ToHost::Blocks(Edits::one(place)),
+        ] {
             assert_eq!(round_trip(&msg), msg);
         }
         for msg in [
-            ToGuest::Welcome { id: 2, seed: 2026 },
+            ToGuest::Welcome {
+                id: 2,
+                seed: 2026,
+                earlier: 5000,
+            },
             ToGuest::Refused(Refusal::WrongVersion { host: 7 }),
             ToGuest::Refused(Refusal::Full),
             ToGuest::Players(vec![(0, s), (3, s2)]),
+            ToGuest::Blocks(Edits::quiet(vec![dig, place])),
         ] {
             assert_eq!(round_trip(&msg), msg);
         }

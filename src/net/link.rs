@@ -256,10 +256,18 @@ mod tests {
         assert_eq!(second.msg, ToHost::State(state()));
         assert!(first.at <= second.at);
 
-        host.send(ToGuest::Welcome { id: 1, seed: 9 });
+        host.send(ToGuest::Welcome {
+            id: 1,
+            seed: 9,
+            earlier: 0,
+        });
         assert_eq!(
             next(&guest).unwrap().msg,
-            ToGuest::Welcome { id: 1, seed: 9 }
+            ToGuest::Welcome {
+                id: 1,
+                seed: 9,
+                earlier: 0
+            }
         );
     }
 

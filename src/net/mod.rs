@@ -10,8 +10,22 @@
 //!  2 号的电脑 ──┘                       └── 主机把"大家的样子"转给每个人（不含收的人自己）
 //! ```
 //!
-//! 主机说了算：以后的方块改动、怪物、打没打中都在主机上算（M11b–M11d）。
-//! M11a 只有"大家的样子"：每台电脑的方块改动和怪物还是各算各的。
+//! 主机说了算：方块改动（M11b）、以后的怪物、打没打中都在主机上算（M11c–M11d）。
+//!
+//! ## 方块（M11b）
+//!
+//! ```text
+//!  加入的人挖了一格 ──"我想这样改"──→ 主机：照着改 ──"我这样改了"──→ 每个加入的人（包括他）
+//!  主机挖了一格：马上改 ─────────────────────────"我这样改了"──→ 每个加入的人
+//! ```
+//!
+//! 加入的一方自己从来不改方块，只照主机说的改。主机按收到的先后一个一个改，
+//! 每个人收到的也是同样的先后（TCP 保证顺序），所以大家的世界永远一样：
+//! 两个人同时往同一格放方块，后到主机的那个算数，每个人看到的都是它。
+//!
+//! 游戏这边只有一条路（app.rs）：想改方块先问 `propose`（我说了算就马上改），
+//! 改完 `share`（主机告诉大家）；`poll` 送回来要改的（主机收到的请求、加入的一方收到的决定），
+//! 照样改、再 `share`。
 //!
 //! ## 启动的顺序（main.rs）
 //!
@@ -21,7 +35,7 @@
 //! 3. 加入的一方：先找主机（find.rs），连上、握手（`Session::connect`），拿到自己的编号和世界种子，
 //!    然后才打开窗口、用这个种子生成世界：地形和主机的一模一样；
 //! 4. 游戏里每个物理步调一次 `step`（每 3 步发一次自己的样子），每帧调一次 `poll`（收消息、
-//!    安排新来的人、发现谁走了）和 `figures`（画别人）。
+//!    安排新来的人、发现谁走了，返回要改的方块）和 `figures`（画别人）。
 //!
 //! ## 座位和外套
 //!
@@ -44,10 +58,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use glam::Vec3;
+
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
+use crate::world::{BlockChange, World};
 use find::{Answerer, find_host};
 use link::{Link, Received};
-use protocol::{NET_VERSION, PlayerState, Refusal, ToGuest, ToHost};
+use protocol::{Edits, NET_VERSION, PlayerState, Refusal, ToGuest, ToHost};
 use track::Track;
 
 /// 游戏用的端口：TCP 用来玩，UDP 用来找主机（TCP 和 UDP 的端口号是分开的两套，可以用同一个数）。
@@ -58,6 +75,9 @@ pub const MAX_PLAYERS: usize = JACKETS.len();
 const SEND_EVERY: u32 = 3;
 /// 窗口看不见、游戏停住时（`idle`），每隔多久收发一次：和走物理步时一样，每秒 20 次。
 const IDLE_EVERY: Duration = Duration::from_millis(50);
+/// 后加入的人补发以前的改动时，一条消息最多几格：几千格也就几十 KB，
+/// 一条消息再大也不会超过 `MAX_FRAME`。
+const CATCH_UP_BATCH: usize = 4096;
 /// `--join` 找主机最多找多久。
 const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 连主机、握手最多等多久。
@@ -190,6 +210,8 @@ struct Guest {
     link: Link<ToHost, ToGuest>,
     /// 名单上的人（编号 → 收到的样子）。
     others: BTreeMap<u8, Track>,
+    /// 加入时收齐的以前的改动（见 `connect`），第一次 `poll` 交出去。
+    caught_up: Vec<Edits>,
 }
 
 impl Session {
@@ -240,40 +262,35 @@ impl Session {
         Session::connect(addr)
     }
 
-    /// 连上 `addr` 的主机，握手：发"你好"，等"欢迎"或者"不行"。最多等 5 秒。
+    /// 连上 `addr` 的主机，握手：发"你好"，等"欢迎"或者"不行"；"欢迎"了再收齐紧跟着补发的
+    /// 以前的改动（"欢迎"里说了一共几格），才算加入。一共最多等 5 秒。
+    ///
+    /// 收齐了才返回：游戏打开窗口之前就把它们改进世界，出生点按改过的地形算
+    /// （不然出生点挖了个深坑，新来的人会站在原来的地面高度上，一进来就掉下去摔死）。
     ///
     /// 一连上就交给 `Link`：报平安的空消息它自己就扔掉了，这里只看真正的回答。
-    /// 主机的窗口最小化了也照样回答（见 `idle`）；5 秒还没回答就算失败。
+    /// 主机的窗口最小化了也照样回答（见 `idle`）；5 秒还没回答完就算失败。
     pub fn connect(addr: SocketAddr) -> Result<Session, JoinError> {
         let link = Link::new(TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)?)?;
         link.send(ToHost::Hello {
             version: NET_VERSION,
         });
-        match link
-            .recv_timeout(HANDSHAKE_TIMEOUT)
-            .map(|received| received.msg)
-        {
-            Ok(ToGuest::Welcome { id, seed }) if (1..MAX_PLAYERS).contains(&usize::from(id)) => {
-                log::info!("Joined as player {id}");
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        match answer(&link, deadline)? {
+            ToGuest::Welcome { id, seed, earlier }
+                if (1..MAX_PLAYERS).contains(&usize::from(id)) =>
+            {
+                let caught_up = catch_up(&link, earlier, deadline)?;
+                log::info!("Joined as player {id} ({earlier} earlier block changes)");
                 let guest = Guest {
                     link,
                     others: BTreeMap::new(),
+                    caught_up,
                 };
                 Ok(Session::with_role(id, seed, Role::Guest(guest)))
             }
-            Ok(ToGuest::Refused(why)) => Err(JoinError::Refused(why)),
-            Ok(_) => Err(JoinError::Unexpected),
-            Err(RecvTimeoutError::Timeout) => Err(JoinError::Io(io::Error::new(
-                ErrorKind::TimedOut,
-                format!(
-                    "the host did not answer within {} s",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ),
-            ))),
-            Err(RecvTimeoutError::Disconnected) => Err(JoinError::Io(io::Error::new(
-                ErrorKind::ConnectionAborted,
-                "the host closed the connection",
-            ))),
+            ToGuest::Refused(why) => Err(JoinError::Refused(why)),
+            _ => Err(JoinError::Unexpected),
         }
     }
 
@@ -308,17 +325,17 @@ impl Session {
         }
     }
 
-    /// 窗口看不见的时候，游戏不画、也不走物理步（`step`、`poll` 都不调了），但联机不能跟着停：
-    /// 主机停了，别人互相看着就不动了，新来的人也进不来；收到的消息也会一直攒着。
-    /// 所以这时每隔一会儿调一次它：照样收消息、安排新来的人，每 50 毫秒把我最新的样子
-    /// （停住时就站在那儿）报一次，主机照样转发大家的样子。
+    /// 窗口看不见的时候，游戏不画、也不走物理步（`step` 不调了），但联机不能跟着停：
+    /// 主机停了，别人互相看着就不动了，新来的人也进不来，加入的人挖不了方块；
+    /// 收到的消息也会一直攒着。所以这时游戏每隔一会儿先 `poll` 一次（收消息、安排新来的人、
+    /// 改方块），再调一次它：每 50 毫秒把我最新的样子（停住时就站在那儿）报一次，
+    /// 主机照样转发大家的样子。
     ///
-    /// 返回下一次什么时候再调；一个人玩是 `None`，不用醒过来。
+    /// 返回下一次什么时候再醒过来；一个人玩是 `None`，不用醒。
     pub fn idle(&mut self, now: Instant) -> Option<Instant> {
         if matches!(self.role, Role::Alone) {
             return None;
         }
-        self.poll();
         if now >= self.idle_due {
             self.idle_due = now + IDLE_EVERY;
             if let Some(me) = self.last {
@@ -337,58 +354,104 @@ impl Session {
         }
     }
 
-    /// 每帧调一次：收消息。主机还要安排新来的人、发现谁走了；加入的一方发现和主机断了，
-    /// 就接着一个人玩。
-    pub fn poll(&mut self) {
+    /// 每帧调一次：收消息，返回要改的方块（按收到的先后）。主机还要安排新来的人
+    /// （先回"欢迎"，再把 `world` 的改动清单补发给他）、发现谁走了，返回的是加入的人想改的；
+    /// 加入的一方返回的是主机改了的，发现和主机断了就接着一个人玩。
+    ///
+    /// 返回的每一批，游戏都马上改进世界，再 `share`（见模块注释"方块"）。
+    pub fn poll(&mut self, world: &World) -> Vec<Edits> {
+        let mut edits = Vec::new();
         match &mut self.role {
             Role::Alone => {}
-            Role::Host(host) => host.poll(self.seed),
+            Role::Host(host) => host.poll(self.seed, world, &mut edits),
             Role::Guest(guest) => {
-                if !guest.poll() {
+                if !guest.poll(&mut edits) {
                     log::warn!("Lost the connection to the host; playing alone");
                     self.role = Role::Alone;
                 }
+            }
+        }
+        edits
+    }
+
+    /// 我想改这些方块（挖、放、我这边的火药桶炸了）。我说了算（一个人玩、主机）就原样还回来：
+    /// 游戏马上改，改完 `share`。加入的一方把它发给主机，返回 `None`：主机改了以后，
+    /// 从 `poll` 送回来再改。
+    pub fn propose(&self, edits: Edits) -> Option<Edits> {
+        match &self.role {
+            Role::Guest(guest) => {
+                guest.link.send(ToHost::Blocks(edits));
+                None
+            }
+            Role::Alone | Role::Host(_) => Some(edits),
+        }
+    }
+
+    /// 这些方块改好了：主机告诉每个加入的人（也告诉想这样改的那个人）。
+    /// 一个人玩和加入的一方什么也不做；什么也没改（`changes` 是空的）时不发。
+    pub fn share(&self, edits: &Edits) {
+        if let Role::Host(host) = &self.role
+            && !edits.changes.is_empty()
+        {
+            for (_, seat) in host.occupied() {
+                seat.link.send(ToGuest::Blocks(edits.clone()));
             }
         }
     }
 
     /// 把别人这一帧的样子（`now − 0.1 秒` 那一刻，见 track.rs）加到 `out` 后面。
     pub fn figures(&self, now: Instant, out: &mut Vec<EntityVertex>) {
-        let mut draw = |id: u8, track: &Track| {
+        for (id, track) in self.others() {
             if let Some(figure) = JACKETS
                 .get(id as usize)
                 .and_then(|&jacket| track.figure(now, jacket))
             {
                 figure_vertices(&figure, out);
             }
-        };
+        }
+    }
+
+    /// 别人这一帧画在哪儿（脚的位置，和 `figures` 同一个时刻）：放方块时他们的身体挡路。
+    pub fn others_feet(&self, now: Instant) -> Vec<Vec3> {
+        self.others()
+            .into_iter()
+            .filter_map(|(_, track)| track.feet(now))
+            .collect()
+    }
+
+    /// 别人：(编号, 收到的样子)。主机是坐着人的座位，加入的一方是名单上的人。
+    fn others(&self) -> Vec<(u8, &Track)> {
         match &self.role {
-            Role::Alone => {}
-            Role::Host(host) => {
-                for (id, seat) in host.occupied() {
-                    draw(id, &seat.track);
-                }
-            }
-            Role::Guest(guest) => {
-                for (&id, track) in &guest.others {
-                    draw(id, track);
-                }
-            }
+            Role::Alone => Vec::new(),
+            Role::Host(host) => host
+                .occupied()
+                .map(|(id, seat)| (id, &seat.track))
+                .collect(),
+            Role::Guest(guest) => guest
+                .others
+                .iter()
+                .map(|(&id, track)| (id, track))
+                .collect(),
         }
     }
 }
 
 impl Host {
-    /// 新来的人坐最小的空位，回"欢迎"；满了回"不行"。然后收每个人报来的样子，
-    /// 连接断了的人让出座位。
-    fn poll(&mut self, seed: u32) {
+    /// 新来的人坐最小的空位，回"欢迎"、补发 `world` 的改动；满了回"不行"。
+    /// 然后收每个人报来的样子和想改的方块（放进 `edits`），连接断了的人让出座位。
+    ///
+    /// 想改的方块按收到的先后排（不管是谁的）：两个人这一帧都想改同一格时，后到的算数，
+    /// 每个人的世界都按主机收到的先后顺序改（见 spec「方块（M11b）」）。
+    fn poll(&mut self, seed: u32, world: &World, edits: &mut Vec<Edits>) {
         while let Ok(link) = self.arrivals.try_recv() {
-            self.seat(link, seed);
+            self.seat(link, seed, world);
         }
+        let mut asked = Vec::new();
         for (i, slot) in self.seats.iter_mut().enumerate() {
             let Some(seat) = slot else { continue };
             let here = seat.link.drain(|Received { at, msg }| match msg {
                 ToHost::State(state) => seat.track.push(at, state),
+                ToHost::Blocks(blocks) => asked.push((at, blocks)),
                 // 握手早就做完了，多余的"你好"不理。
                 ToHost::Hello { .. } => {}
             });
@@ -397,6 +460,9 @@ impl Host {
                 *slot = None;
             }
         }
+        // 稳定排序：同一个人的请求本来就按先后，时间一样的不会换位置。
+        asked.sort_by_key(|&(at, _)| at);
+        edits.extend(asked.into_iter().map(|(_, blocks)| blocks));
     }
 
     /// 坐着人的座位：(编号, 座位)。
@@ -407,12 +473,26 @@ impl Host {
             .filter_map(|(i, seat)| Some((seat_id(i), seat.as_ref()?)))
     }
 
-    fn seat(&mut self, link: Link<ToGuest, ToHost>, seed: u32) {
+    /// 安排一个握手通过的人。坐下以后先补发以前所有的改动（改动清单里每一格最后是什么），
+    /// 之后主机再改的，`share` 会发给他：一格也不会漏，也不会重复。
+    fn seat(&mut self, link: Link<ToGuest, ToHost>, seed: u32, world: &World) {
         match self.seats.iter().position(Option::is_none) {
             Some(i) => {
                 let id = seat_id(i);
-                link.send(ToGuest::Welcome { id, seed });
-                log::info!("Player {id} joined from {}", link.peer());
+                let earlier: Vec<BlockChange> = world.edits().collect();
+                link.send(ToGuest::Welcome {
+                    id,
+                    seed,
+                    earlier: earlier.len() as u32,
+                });
+                for batch in earlier.chunks(CATCH_UP_BATCH) {
+                    link.send(ToGuest::Blocks(Edits::quiet(batch.to_vec())));
+                }
+                log::info!(
+                    "Player {id} joined from {} ({} earlier block changes sent)",
+                    link.peer(),
+                    earlier.len()
+                );
                 self.seats[i] = Some(Seat {
                     link,
                     track: Track::default(),
@@ -440,14 +520,55 @@ impl Host {
 }
 
 impl Guest {
-    /// 收主机发来的"大家的样子"。返回和主机还连着没有。
-    fn poll(&mut self) -> bool {
+    /// 收主机发来的"大家的样子"和改了的方块（放进 `edits`；加入时收齐的以前的改动排在最前面）。
+    /// 返回和主机还连着没有。
+    fn poll(&mut self, edits: &mut Vec<Edits>) -> bool {
+        edits.append(&mut self.caught_up);
         self.link.drain(|Received { at, msg }| match msg {
             ToGuest::Players(players) => update_others(&mut self.others, at, players),
+            ToGuest::Blocks(told) => edits.push(told),
             // 握手以后不该再有"欢迎""不行"：不理。
             ToGuest::Welcome { .. } | ToGuest::Refused(_) => {}
         })
     }
+}
+
+/// 加入时等主机的下一条消息，最晚等到 `deadline`。
+fn answer(link: &Link<ToHost, ToGuest>, deadline: Instant) -> Result<ToGuest, JoinError> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    match link.recv_timeout(wait) {
+        Ok(received) => Ok(received.msg),
+        Err(RecvTimeoutError::Timeout) => Err(JoinError::Io(io::Error::new(
+            ErrorKind::TimedOut,
+            format!(
+                "the host did not answer within {} s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            ),
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(JoinError::Io(io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "the host closed the connection",
+        ))),
+    }
+}
+
+/// 收"欢迎"后面紧跟着补发的以前的改动，收够 `earlier` 格为止。主机发完"欢迎"马上一批一批地发它们，
+/// 中间不会夹着别的消息（见 `Host::seat`），夹着别的就是出错了。
+fn catch_up(
+    link: &Link<ToHost, ToGuest>,
+    earlier: u32,
+    deadline: Instant,
+) -> Result<Vec<Edits>, JoinError> {
+    let mut batches = Vec::new();
+    let mut got = 0;
+    while got < earlier as usize {
+        let ToGuest::Blocks(edits) = answer(link, deadline)? else {
+            return Err(JoinError::Unexpected);
+        };
+        got += edits.changes.len();
+        batches.push(edits);
+    }
+    Ok(batches)
 }
 
 /// 按一份名单更新别人：名单上没有的人走了；名单上的人收下这个样子（新来的从这时开始画）。
@@ -534,8 +655,15 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 mod tests {
     use super::*;
     use crate::mobs::model::Held;
-    use glam::Vec3;
+    use crate::world::block::Block;
+    use glam::IVec3;
     use protocol::{read_frame, write_frame};
+    use std::collections::HashSet;
+
+    /// 没有改动的世界：只是给 `poll` 用的（后加入的人补发的改动从这里来）。
+    fn no_edits() -> World {
+        World::new(77)
+    }
 
     fn args(list: &[&str]) -> Result<Mode, String> {
         parse_args(list.iter().map(|arg| arg.to_string()))
@@ -579,10 +707,11 @@ mod tests {
         for _ in 0..3 {
             alone.step(state_at(1.0));
         }
-        alone.poll();
+        assert!(alone.poll(&no_edits()).is_empty());
         let mut out = Vec::new();
         alone.figures(Instant::now(), &mut out);
         assert!(out.is_empty());
+        assert!(alone.others_feet(Instant::now()).is_empty());
         // 窗口看不见时也不用醒过来。
         assert_eq!(alone.idle(Instant::now()), None);
     }
@@ -609,14 +738,42 @@ mod tests {
 
     /// 在另一个线程里连主机；主机这边一直 poll（安排座位、回"欢迎"），直到连上或者被拒绝。
     fn join_test(host: &mut Session, addr: SocketAddr) -> Result<Session, JoinError> {
+        join_into(host, addr, &no_edits())
+    }
+
+    /// 同上，主机的世界是 `world`（新来的人先收到它的改动清单）。
+    fn join_into(
+        host: &mut Session,
+        addr: SocketAddr,
+        world: &World,
+    ) -> Result<Session, JoinError> {
         let joining = thread::spawn(move || Session::connect(addr));
         let deadline = Instant::now() + Duration::from_secs(3);
         while !joining.is_finished() {
             assert!(Instant::now() < deadline, "joining took over 3 s");
-            host.poll();
+            host.poll(world);
             thread::sleep(Duration::from_millis(5));
         }
         joining.join().unwrap()
+    }
+
+    /// 反复 `poll`，把收到的方块改动攒起来，直到攒够 `n` 批（2 秒为限）。
+    fn edits_from(session: &mut Session, n: usize) -> Vec<Edits> {
+        let world = no_edits();
+        let mut got = Vec::new();
+        until(|| {
+            got.extend(session.poll(&world));
+            got.len() >= n
+        });
+        got
+    }
+
+    /// 挖掉 (x, 60, 0) 那一格。
+    fn dig(x: i32) -> BlockChange {
+        BlockChange {
+            pos: IVec3::new(x, 60, 0),
+            block: Block::Air,
+        }
     }
 
     /// 反复做 `poll`，直到它返回 true（2 秒为限）。
@@ -628,23 +785,20 @@ mod tests {
         }
     }
 
-    /// 这一方在画谁：主机是报过状态的座位，加入的一方是名单上的人。
+    /// 这一方在画谁：报过状态的人（主机的座位要等报过，加入的一方名单上的人都报过）。
     fn tracked(session: &Session) -> Vec<u8> {
-        match &session.role {
-            Role::Alone => Vec::new(),
-            Role::Host(host) => host
-                .occupied()
-                .filter(|(_, seat)| seat.track.latest().is_some())
-                .map(|(id, _)| id)
-                .collect(),
-            Role::Guest(guest) => guest.others.keys().copied().collect(),
-        }
+        session
+            .others()
+            .into_iter()
+            .filter(|(_, track)| track.latest().is_some())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// 反复 `poll`，直到这一方画的正好是 `ids` 这几个人（2 秒为限）。
     fn sees(session: &mut Session, ids: &[u8]) {
         until(|| {
-            session.poll();
+            session.poll(&no_edits());
             tracked(session) == ids
         });
     }
@@ -747,7 +901,7 @@ mod tests {
         let (mut host, addr, first, mut second) = two_guests();
         drop(first);
         until(|| {
-            host.poll();
+            host.poll(&no_edits());
             seated(&host) == [2]
         });
         let third = join_test(&mut host, addr).unwrap();
@@ -765,14 +919,20 @@ mod tests {
         }
     }
 
+    /// 主机的窗口最小化了：不画、不走物理步，只每隔一会儿 `poll` 一次、再 `idle` 一次
+    /// （见 app.rs 的 `about_to_wait`）。
+    fn hidden(host: &mut Session) {
+        host.poll(&no_edits());
+        host.idle(Instant::now());
+    }
+
     #[test]
     fn a_hidden_host_still_relays_the_others() {
-        // 主机的窗口最小化了：不画、不走物理步，只每隔一会儿 `idle` 一次。
         let (mut host, _, mut first, mut second) = two_guests();
         steps(&mut first, state_at(2.0));
         until(|| {
-            host.idle(Instant::now());
-            second.poll();
+            hidden(&mut host);
+            second.poll(&no_edits());
             latest_x(&second, 1) == Some(2.0)
         });
     }
@@ -782,7 +942,7 @@ mod tests {
         let (mut host, addr) = host_for_test(77);
         let joining = thread::spawn(move || Session::connect(addr));
         until(|| {
-            host.idle(Instant::now());
+            hidden(&mut host);
             joining.is_finished()
         });
         assert_eq!(joining.join().unwrap().unwrap().me, 1);
@@ -796,13 +956,116 @@ mod tests {
         sees(&mut guest, &[0]);
         drop(host);
         until(|| {
-            guest.poll();
+            guest.poll(&no_edits());
             matches!(guest.role, Role::Alone)
         });
         // 还穿着自己的外套，接着一个人玩。
         assert_eq!(guest.jacket(), JACKETS[1]);
         steps(&mut guest, state_at(2.0));
-        guest.poll();
+        guest.poll(&no_edits());
+    }
+
+    // ---- 方块（M11b）----
+
+    #[test]
+    fn alone_and_the_host_decide_blocks_themselves() {
+        let edits = Edits::one(dig(1));
+        assert_eq!(
+            Session::alone(5).propose(edits.clone()),
+            Some(edits.clone())
+        );
+        let (host, _) = host_for_test(77);
+        assert_eq!(host.propose(edits.clone()), Some(edits));
+    }
+
+    #[test]
+    fn a_guest_asks_the_host_instead_of_changing_blocks() {
+        let (mut host, addr) = host_for_test(77);
+        let guest = join_test(&mut host, addr).unwrap();
+        let (first, second) = (Edits::one(dig(1)), Edits::quiet(vec![dig(2), dig(3)]));
+        assert_eq!(guest.propose(first.clone()), None);
+        assert_eq!(guest.propose(second.clone()), None);
+        // 主机按收到的先后交给游戏去改。
+        assert_eq!(edits_from(&mut host, 2), [first, second]);
+    }
+
+    /// 两个人的请求按到主机的先后排，不按座位：后到的那个算数（spec「方块（M11b）」）。
+    #[test]
+    fn requests_from_two_guests_come_back_in_arrival_order() {
+        let (mut host, _, first, second) = two_guests();
+        let (early, late) = (Edits::one(dig(2)), Edits::one(dig(1)));
+        second.propose(early.clone());
+        thread::sleep(Duration::from_millis(50));
+        first.propose(late.clone());
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(host.poll(&no_edits()), [early, late]);
+    }
+
+    #[test]
+    fn what_the_host_shares_reaches_every_guest() {
+        let (host, _, mut first, mut second) = two_guests();
+        // 什么也没改的一批不发。
+        host.share(&Edits::quiet(Vec::new()));
+        let edits = Edits::quiet(vec![dig(1), dig(2)]);
+        host.share(&edits);
+        assert_eq!(edits_from(&mut first, 1), std::slice::from_ref(&edits));
+        assert_eq!(edits_from(&mut second, 1), [edits]);
+    }
+
+    #[test]
+    fn a_new_guest_first_gets_every_earlier_change() {
+        let mut world = no_edits();
+        world.set_block(IVec3::new(1, 60, 0), Block::Air);
+        world.set_block(IVec3::new(-40, 61, 9), Block::Planks);
+        let (mut host, addr) = host_for_test(77);
+        let mut guest = join_into(&mut host, addr, &world).unwrap();
+        let got = edits_from(&mut guest, 1);
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].noisy);
+        let changes: HashSet<BlockChange> = got[0].changes.iter().copied().collect();
+        assert_eq!(changes, world.edits().collect());
+    }
+
+    #[test]
+    fn the_catch_up_comes_in_batches_of_4096() {
+        let mut world = no_edits();
+        for x in 0..5000 {
+            world.set_block(IVec3::new(x, 60, 0), Block::Stone);
+        }
+        let (mut host, addr) = host_for_test(77);
+        let mut guest = join_into(&mut host, addr, &world).unwrap();
+        let got = edits_from(&mut guest, 2);
+        let sizes: Vec<usize> = got.iter().map(|edits| edits.changes.len()).collect();
+        assert_eq!(sizes, [CATCH_UP_BATCH, 5000 - CATCH_UP_BATCH]);
+        assert!(got.iter().all(|edits| !edits.noisy));
+    }
+
+    #[test]
+    fn a_guest_that_lost_the_host_decides_blocks_itself() {
+        let (mut host, addr) = host_for_test(77);
+        let mut guest = join_test(&mut host, addr).unwrap();
+        drop(host);
+        until(|| {
+            guest.poll(&no_edits());
+            matches!(guest.role, Role::Alone)
+        });
+        let edits = Edits::one(dig(1));
+        assert_eq!(guest.propose(edits.clone()), Some(edits));
+    }
+
+    /// 放方块时挡路的别人：按这一帧画他的位置（晚 0.1 秒的那个）。
+    #[test]
+    fn others_feet_are_where_they_are_drawn() {
+        let (mut host, addr) = host_for_test(77);
+        let mut guest = join_test(&mut host, addr).unwrap();
+        assert!(guest.others_feet(Instant::now()).is_empty());
+        steps(&mut host, state_at(5.0));
+        sees(&mut guest, &[0]);
+        steps(&mut guest, state_at(2.0));
+        sees(&mut host, &[1]);
+        let later = Instant::now() + Duration::from_secs(1);
+        assert_eq!(guest.others_feet(later), [state_at(5.0).feet]);
+        assert_eq!(host.others_feet(later), [state_at(2.0).feet]);
     }
 
     #[test]
@@ -813,12 +1076,18 @@ mod tests {
 
     /// 一个假主机：收下"你好"，然后按顺序发 `replies`。
     fn fake_host(replies: Vec<ToGuest>) -> SocketAddr {
+        slow_fake_host(replies, Duration::ZERO)
+    }
+
+    /// 同上，每条回答之前先停 `pause`（第一条也是）。
+    fn slow_fake_host(replies: Vec<ToGuest>, pause: Duration) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _hello: Option<ToHost> = read_frame(&mut stream).unwrap();
             for reply in replies {
+                thread::sleep(pause);
                 write_frame(&mut stream, &reply).unwrap();
             }
             thread::sleep(Duration::from_millis(500));
@@ -826,9 +1095,52 @@ mod tests {
         addr
     }
 
+    /// 主机说"后面还有 2 格以前的改动"，过一会儿才一批一批发来：`connect` 要等收齐了才返回，
+    /// 第一次 `poll` 马上就有。游戏开局算出生点时地形就是改过的（不会掉进出生点挖的深坑里）。
+    #[test]
+    fn joining_waits_for_every_earlier_change() {
+        let addr = slow_fake_host(
+            vec![
+                ToGuest::Welcome {
+                    id: 1,
+                    seed: 1,
+                    earlier: 2,
+                },
+                ToGuest::Blocks(Edits::quiet(vec![dig(1)])),
+                ToGuest::Blocks(Edits::quiet(vec![dig(2)])),
+            ],
+            Duration::from_millis(100),
+        );
+        let mut guest = Session::connect(addr).unwrap();
+        assert_eq!(
+            guest.poll(&no_edits()),
+            [Edits::quiet(vec![dig(1)]), Edits::quiet(vec![dig(2)])]
+        );
+    }
+
+    /// 说好的改动没发完主机就不说话了：和握手一样，5 秒后算加入失败。
+    #[test]
+    fn a_catch_up_that_never_finishes_fails_the_join() {
+        let addr = fake_host(vec![ToGuest::Welcome {
+            id: 1,
+            seed: 1,
+            earlier: 3,
+        }]);
+        let joined = Session::connect(addr);
+        assert!(
+            matches!(joined, Err(JoinError::Io(_))),
+            "{:?}",
+            joined.err()
+        );
+    }
+
     #[test]
     fn a_welcome_with_an_impossible_id_is_unexpected() {
-        let addr = fake_host(vec![ToGuest::Welcome { id: 9, seed: 1 }]);
+        let addr = fake_host(vec![ToGuest::Welcome {
+            id: 9,
+            seed: 1,
+            earlier: 0,
+        }]);
         let joined = Session::connect(addr);
         assert!(
             matches!(joined, Err(JoinError::Unexpected)),
@@ -840,7 +1152,11 @@ mod tests {
     #[test]
     fn players_with_an_impossible_id_are_ignored() {
         let addr = fake_host(vec![
-            ToGuest::Welcome { id: 1, seed: 1 },
+            ToGuest::Welcome {
+                id: 1,
+                seed: 1,
+                earlier: 0,
+            },
             ToGuest::Players(vec![(9, state_at(0.0)), (0, state_at(1.0))]),
         ]);
         let mut guest = Session::connect(addr).unwrap();
