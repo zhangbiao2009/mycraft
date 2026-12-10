@@ -135,7 +135,7 @@ use serde::{Deserialize, Serialize};
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
-use crate::combat::{Blast, SWORD_REACH, Sword, arrow_damage, blast, ray_aabb};
+use crate::combat::{Blast, SWORD_REACH, Sword, arrow_damage, blast, draw_from_net, ray_aabb};
 use crate::player::{self, EYE_HEIGHT, Player};
 use crate::projectile::sweep;
 use crate::rng::Rng;
@@ -980,17 +980,19 @@ impl Mobs {
                 }
                 Hit::Sword
             }
-            Hit::Arrow { draw } if draw.is_finite() => Hit::Arrow {
-                draw: draw.clamp(0.0, 1.0),
-            },
-            Hit::Arrow { .. } => return false,
+            Hit::Arrow { draw } => {
+                let Some(draw) = draw_from_net(draw) else {
+                    return false;
+                };
+                Hit::Arrow { draw }
+            }
         };
         self.pending.push(mob.struck(by, hit, dir));
         true
     }
 
     /// 从 `origin` 沿 `dir`（单位向量）看，`reach` 以内对着哪个怪物（见 `aim_at`）。
-    fn aim(&self, origin: Vec3, dir: Vec3, reach: f32) -> Option<Aim> {
+    pub(crate) fn aim(&self, origin: Vec3, dir: Vec3, reach: f32) -> Option<Aim> {
         let mobs = self
             .list
             .iter()

@@ -20,7 +20,12 @@
 //! `update` 不直接拿 `World` 和 `Mobs`，而是两个闭包：`is_solid` 说某一格是不是实心的，
 //! `hit_mob` 说这一段上射中了哪个怪物。这样测试里不用生成世界、摆怪物，
 //! 用 `|pos| pos.z == -6`（一堵墙）这样的闭包就能把各种情况试一遍；
-//! 游戏里传进来的就是 `World::is_solid` 和 `Mobs::arrow_hit`。
+//! 游戏里传进来的就是 `World::is_solid` 和 `Session::arrow_hit`（一个人玩、主机是 `Mobs::arrow_hit`，
+//! 加入的一方射这一刻画着的主机的怪物，M11d）。
+//!
+//! 别人射的箭（M11e）在这台电脑上也飞一支，放在另一个 `Arrows` 里，规则一模一样；
+//! 只是 `hit_mob` 换成 `Session::arrow_touches`：碰到怪物（倒下的也算）箭就消失，但怪物不挨打
+//! （打没打中是射的那台电脑说了算）。
 //!
 //! ## 消失
 //!
@@ -103,7 +108,7 @@ impl Arrows {
     }
 
     /// 走一个物理步（见模块注释"每一步"）。`hit_mob(起点, 单位方向, 最远多远, 力度)`
-    /// 说射没射中怪物（游戏里是 `Mobs::arrow_hit`，加入的一方是 `Session::shoot`）。
+    /// 说射没射中怪物（游戏里是 `Session::arrow_hit`；别人的箭是 `Session::arrow_touches`，见模块注释）。
     /// 返回这一步射中了哪些怪物、插住了哪些箭（大多数时候是空的）。
     pub fn update(
         &mut self,

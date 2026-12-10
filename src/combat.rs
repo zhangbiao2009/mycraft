@@ -238,6 +238,12 @@ impl Bow {
     }
 }
 
+/// 网络上来的拉弓程度（M11d 别人射中了怪物、M11e 别人射了一箭）：不是有限的数不要（`None`）；
+/// 拉得比满还满的按拉满算，比 0 还小的按 0 算。
+pub fn draw_from_net(draw: f32) -> Option<f32> {
+    draw.is_finite().then(|| draw.clamp(0.0, 1.0))
+}
+
 /// 力度 d 的一箭扣多少血：round(6 × d)，至少 1 点（点一下的箭射中了也扣血）。
 pub fn arrow_damage(draw: f32) -> u32 {
     (ARROW_DAMAGE * draw).round().max(1.0) as u32

@@ -43,6 +43,17 @@
 //!
 //! 主机的窗口看不见时不走物理步，怪物停住，也不发"怪物的样子"：加入的人看到它们停在原地。
 //!
+//! ## 别人做了什么（M11e）
+//!
+//! 别人的脚步、"哎"按画他的样子算（`others_noises`，见 track.rs 的 `Track::noises`），不用新消息；
+//! 挥剑、射箭是一下就过去的事，一下发一条"做了什么"（`act`，见 acts.rs）：
+//!
+//! ```text
+//!  加入的一方：ToHost::Act ──→ 主机：收下（晚 0.1 秒自己做），转给别的加入的人（ToGuest::Act，不转回给他）
+//!  主机自己的：ToGuest::Act ──→ 每个加入的人
+//!  收到的一方：晚 0.1 秒交出去（take_acts）："嗖"，射的箭这边也飞一支（碰到怪物只消失，见 `arrow_touches`）
+//! ```
+//!
 //! ## 启动的顺序（main.rs）
 //!
 //! 1. 看启动参数（`parse_args`）：不加参数一个人玩，`--host` 当主机，`--join` 加入；
@@ -61,6 +72,7 @@
 //! 网络上来的东西不能让程序 panic：编号不在 0–3 里的"欢迎"当作握手失败，
 //! 名单里编号不对的人不理（不然拿它去 `JACKETS` 里取颜色就越界了）。
 
+mod acts;
 pub mod find;
 pub mod link;
 pub mod protocol;
@@ -80,10 +92,12 @@ use crate::combat::Sword;
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::remote::Remote;
 use crate::mobs::{self, Aim, Event, Hit, Mobs, Strike, Swing};
+use crate::sound::Sound;
 use crate::world::{BlockChange, World};
+use acts::Acts;
 use find::{Answerer, find_host};
 use link::{Link, Received};
-use protocol::{Edits, NET_VERSION, PlayerState, Refusal, ToGuest, ToHost};
+use protocol::{Act, Edits, NET_VERSION, PlayerState, Refusal, ToGuest, ToHost};
 use track::Track;
 
 /// 游戏用的端口：TCP 用来玩，UDP 用来找主机（TCP 和 UDP 的端口号是分开的两套，可以用同一个数）。
@@ -214,6 +228,8 @@ struct Host {
     events: Vec<Event>,
     /// 加入的人说"我打中了几号"（谁说的, 说了什么），按收到的先后排，等游戏拿走（`take_strikes`）。
     strikes: Vec<(u8, Strike)>,
+    /// 加入的人挥剑、射箭（M11e）：晚 0.1 秒交给游戏（`take_acts`）。
+    acts: Acts,
 }
 
 /// 主机上一个加入的人。
@@ -237,6 +253,8 @@ struct Guest {
     caught_up: Vec<Edits>,
     /// 主机发来的怪物（M11c）：晚 0.1 秒画出来，发生的事也晚 0.1 秒交出去。
     mobs: Remote,
+    /// 别人挥剑、射箭（M11e）：晚 0.1 秒交给游戏（`take_acts`）。
+    acts: Acts,
 }
 
 impl Session {
@@ -268,6 +286,7 @@ impl Session {
             seats: Default::default(),
             events: Vec::new(),
             strikes: Vec::new(),
+            acts: Acts::default(),
         };
         Ok(Session::with_role(0, seed, Role::Host(Box::new(host))))
     }
@@ -314,6 +333,7 @@ impl Session {
                     others: BTreeMap::new(),
                     caught_up,
                     mobs: Remote::default(),
+                    acts: Acts::default(),
                 };
                 Ok(Session::with_role(id, seed, Role::Guest(guest)))
             }
@@ -564,6 +584,71 @@ impl Session {
             .collect()
     }
 
+    /// 别人的一支箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格（M11e）：碰没碰到这台电脑上画着的
+    /// 怪物。碰到了箭消失，但谁也不挨打：打没打中是射的那台电脑说了算，打中了的"啪"、
+    /// 惨叫跟着 `Event::Struck` 来。一个人玩、主机看自己的 `mobs`；加入的一方看这一刻画着的主机的怪物。
+    ///
+    /// 倒下的怪物也挡它（自己的箭不挡）：射死怪物的正是这一箭。主机上，加入的人的"打中了"一到就算，
+    /// 这里的这支箭晚 0.1 秒才飞到，那时怪物已经在倒下了；不挡的话，箭会穿过它、插到后面的地上。
+    pub fn arrow_touches(
+        &self,
+        now: Instant,
+        mobs: &Mobs,
+        from: Vec3,
+        dir: Vec3,
+        reach: f32,
+    ) -> bool {
+        let aim = match &self.role {
+            Role::Guest(guest) => guest.mobs.aim(now, from, dir, reach),
+            Role::Alone | Role::Host(_) => mobs.aim(from, dir, reach),
+        };
+        aim.is_some()
+    }
+
+    /// 我挥了一下剑、射了一支箭（M11e）：告诉别人，他们那里"嗖"一声、也飞一支箭。
+    /// 主机发给每个加入的人；加入的一方发给主机，主机再转给别人；一个人玩什么也不做。
+    pub fn act(&self, act: Act) {
+        match &self.role {
+            Role::Alone => {}
+            Role::Host(host) => host.relay(self.me, act),
+            Role::Guest(guest) => guest.link.send(ToHost::Act(act)),
+        }
+    }
+
+    /// 别人挥剑、射箭，到 `now − 0.1 秒` 为止该做的（谁, 做了什么），每条只交一次（见 acts.rs）。
+    /// 每帧调一次。
+    pub fn take_acts(&mut self, now: Instant) -> Vec<(u8, Act)> {
+        match &mut self.role {
+            Role::Alone => Vec::new(),
+            Role::Host(host) => host.acts.take(now),
+            Role::Guest(guest) => guest.acts.take(now),
+        }
+    }
+
+    /// 别人这一帧该响的脚步、"哎"、死掉的声音和在哪儿响（M11e，见 `Track::noises`）。每帧调一次。
+    pub fn others_noises(&mut self, now: Instant) -> Vec<(Sound, Vec3)> {
+        self.others_mut()
+            .into_iter()
+            .flat_map(|(_, track)| track.noises(now))
+            .collect()
+    }
+
+    /// 和 `others` 一样，但能改（`Track::noises` 要记下这一帧显示的样子）。
+    fn others_mut(&mut self) -> Vec<(u8, &mut Track)> {
+        match &mut self.role {
+            Role::Alone => Vec::new(),
+            Role::Host(host) => host
+                .occupied_mut()
+                .map(|(id, seat)| (id, &mut seat.track))
+                .collect(),
+            Role::Guest(guest) => guest
+                .others
+                .iter_mut()
+                .map(|(&id, track)| (id, track))
+                .collect(),
+        }
+    }
+
     /// 别人：(编号, 收到的样子)。主机是坐着人的座位，加入的一方是名单上的人。
     fn others(&self) -> Vec<(u8, &Track)> {
         match &self.role {
@@ -593,12 +678,14 @@ impl Host {
         }
         let mut asked = Vec::new();
         let mut struck = Vec::new();
+        let mut acted = Vec::new();
         for (i, slot) in self.seats.iter_mut().enumerate() {
             let Some(seat) = slot else { continue };
             let here = seat.link.drain(|Received { at, msg }| match msg {
                 ToHost::State(state) => seat.track.push(at, state),
                 ToHost::Blocks(blocks) => asked.push((at, blocks)),
                 ToHost::Strike(strike) => struck.push((at, seat_id(i), strike)),
+                ToHost::Act(act) => acted.push((at, seat_id(i), act)),
                 // 握手早就做完了，多余的"你好"不理。
                 ToHost::Hello { .. } => {}
             });
@@ -614,6 +701,20 @@ impl Host {
         struck.sort_by_key(|&(at, ..)| at);
         self.strikes
             .extend(struck.into_iter().map(|(_, id, strike)| (id, strike)));
+        // 挥剑、射箭（M11e）：主机自己晚 0.1 秒做，再转给别的加入的人（不转回给他自己）。
+        // 数不对的主机不收，也不转（收到的人自己也还会再查一遍）。
+        for (at, by, act) in acted {
+            if let Some(act) = self.acts.push(at, by, act) {
+                self.relay(by, act);
+            }
+        }
+    }
+
+    /// 把 `by` 号做的事（M11e）发给每个加入的人，不发回给他自己（主机自己是 0 号，没有 0 号座位）。
+    fn relay(&self, by: u8, act: Act) {
+        for (_, seat) in self.occupied().filter(|&(id, _)| id != by) {
+            seat.link.send(ToGuest::Act { by, act });
+        }
     }
 
     /// 坐着人的座位：(编号, 座位)。
@@ -622,6 +723,14 @@ impl Host {
             .iter()
             .enumerate()
             .filter_map(|(i, seat)| Some((seat_id(i), seat.as_ref()?)))
+    }
+
+    /// 和 `occupied` 一样，但能改。
+    fn occupied_mut(&mut self) -> impl Iterator<Item = (u8, &mut Seat)> {
+        self.seats
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, seat)| Some((seat_id(i), seat.as_mut()?)))
     }
 
     /// 报过样子的人：(编号, 最新的样子)。
@@ -695,6 +804,9 @@ impl Guest {
             ToGuest::Players(players) => update_others(&mut self.others, at, players),
             ToGuest::Blocks(told) => edits.push(told),
             ToGuest::Mobs(frame) => self.mobs.push(at, frame),
+            ToGuest::Act { by, act } => {
+                self.acts.push(at, by, act);
+            }
             // 握手以后不该再有"欢迎""不行"：不理。
             ToGuest::Welcome { .. } | ToGuest::Refused(_) => {}
         })
@@ -823,6 +935,7 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 mod tests {
     use super::*;
     use crate::combat::{SWORD_REACH, Sword};
+    use crate::health::MAX_HEALTH;
     use crate::mobs::model::Held;
     use crate::mobs::{Event, Hit, MobKind, Mobs, Strike, Swing};
     use crate::world::block::Block;
@@ -898,6 +1011,8 @@ mod tests {
             held: Held::Sword(None),
             alive: true,
             vulnerable: true,
+            on_ground: true,
+            health: MAX_HEALTH,
         }
     }
 
@@ -1156,6 +1271,34 @@ mod tests {
         assert!(host.take_strikes().is_empty());
     }
 
+    /// 别人的箭在这台电脑上飞（M11e）：加入的一方看它碰没碰到这一刻画着的主机的怪物，
+    /// 主机看自己的 `Mobs`。碰到了箭消失，但不算打中（`&Mobs`：谁也不挨打）。
+    #[test]
+    fn a_guest_s_arrow_touches_the_mobs_it_draws() {
+        let (host, mobs, guest, now) = guest_sees_a_mudling();
+        assert!(!guest.arrow_touches(now, &not_run(), EYE, Vec3::X, 2.0));
+        assert!(!guest.arrow_touches(now, &not_run(), EYE, Vec3::Z, 10.0));
+        assert!(guest.arrow_touches(now, &not_run(), EYE, Vec3::X, 3.0));
+        assert!(host.arrow_touches(now, &mobs, EYE, Vec3::X, 3.0));
+        assert!(!host.arrow_touches(now, &mobs, EYE, Vec3::Z, 10.0));
+    }
+
+    /// 别人射死怪物的那一箭（M11e 审查）：主机上他的"打中了"马上算，怪物已经在倒下了，这里的这支箭
+    /// 晚 0.1 秒才飞到。它要停在倒下的怪物身上，不能穿过去插到后面的地上。
+    #[test]
+    fn an_arrow_copy_stops_on_a_falling_mob() {
+        let (host, mut mobs, _guest, now) = guest_sees_a_mudling();
+        // 拉满的箭一下 6 点，泥巴人 20 点血：四箭射死，开始倒下。
+        for _ in 0..4 {
+            assert!(mobs.arrow_hit(1, EYE, Vec3::X, 3.0, 1.0));
+        }
+        assert!(
+            !mobs.arrow_hit(1, EYE, Vec3::X, 3.0, 1.0),
+            "the mudling is falling"
+        );
+        assert!(host.arrow_touches(now, &mobs, EYE, Vec3::X, 3.0));
+    }
+
     /// 打着打着和主机断了（M11d 审查）：变回一个人玩，挥剑、射箭都打自己的 `Mobs`，
     /// 记在自己（还是 1 号）名下，什么也不发。
     #[test]
@@ -1290,6 +1433,61 @@ mod tests {
         steps(&mut host, state_at(0.0));
         sees(&mut second, &[0, 1]);
         (host, addr, first, second)
+    }
+
+    /// 挥剑：眼睛在 x 那里。
+    fn swing_at(x: f32) -> Act {
+        Act::Swing {
+            eye: Vec3::new(x, 71.6, 5.0),
+        }
+    }
+
+    /// 反复 `poll`，把显示的时刻已经走到的"做了什么"攒起来，直到攒够 `n` 条（2 秒为限）。
+    fn acts_of(session: &mut Session, n: usize) -> Vec<(u8, Act)> {
+        let world = no_edits();
+        let mut got = Vec::new();
+        until(|| {
+            session.poll(&world);
+            got.extend(session.take_acts(Instant::now() + DELAY));
+            got.len() >= n
+        });
+        got
+    }
+
+    /// 1 号挥剑：主机自己做，也转给 2 号（M11e）。
+    #[test]
+    fn a_guest_s_act_reaches_the_host_and_the_other_guest() {
+        let (mut host, _, first, mut second) = two_guests();
+        first.act(swing_at(1.0));
+        assert_eq!(acts_of(&mut host, 1), [(1, swing_at(1.0))]);
+        assert_eq!(acts_of(&mut second, 1), [(1, swing_at(1.0))]);
+    }
+
+    #[test]
+    fn the_host_s_act_reaches_every_guest() {
+        let (host, _, mut first, mut second) = two_guests();
+        host.act(swing_at(0.0));
+        assert_eq!(acts_of(&mut first, 1), [(0, swing_at(0.0))]);
+        assert_eq!(acts_of(&mut second, 1), [(0, swing_at(0.0))]);
+    }
+
+    /// 主机不把 1 号的"做了什么"转回给 1 号：不然他自己的"嗖"要响两遍。
+    #[test]
+    fn a_guest_does_not_get_its_own_act_back() {
+        let (mut host, _, mut first, mut second) = two_guests();
+        first.act(swing_at(1.0));
+        assert_eq!(acts_of(&mut host, 1), [(1, swing_at(1.0))]);
+        assert_eq!(acts_of(&mut second, 1), [(1, swing_at(1.0))]);
+        // 主机转发的在它自己的这一条之前发出：1 号收到这一条时，转回来的（要是有）也早到了。
+        host.act(swing_at(0.0));
+        assert_eq!(acts_of(&mut first, 1), [(0, swing_at(0.0))]);
+    }
+
+    #[test]
+    fn acting_alone_does_nothing() {
+        let mut alone = Session::alone(1);
+        alone.act(swing_at(0.0));
+        assert_eq!(alone.take_acts(Instant::now() + DELAY), []);
     }
 
     #[test]

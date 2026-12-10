@@ -26,7 +26,6 @@ use std::sync::mpsc::SyncSender;
 
 use glam::Vec3;
 
-use crate::health::Health;
 use crate::mobs::model::SWING_STRIDE;
 use crate::world::block::Block;
 use mixer::{CENTER, Command, gains};
@@ -227,12 +226,12 @@ pub fn footstep(before: Stride, after: Stride) -> bool {
     after.on_ground && (!before.on_ground || stride(before.walked) != stride(after.walked))
 }
 
-/// 血从 `before` 变成 `now`：少了就是受伤（`Hurt`），少到 0 就是死了（`Death`，这一下只放它）。
-/// 没变或者回血了，不出声。
-pub fn hurt_sound(before: &Health, now: &Health) -> Option<Sound> {
-    if now.points() >= before.points() {
+/// 血从 `before` 点变成 `now` 点：少了就是受伤（`Hurt`），少到 0 就是死了（`Death`，这一下只放它）。
+/// 没变或者回血了（包括复活），不出声。自己的血和别人报来的血（M11e）都按这一条。
+pub fn hurt_sound(before: u32, now: u32) -> Option<Sound> {
+    if now >= before {
         None
-    } else if now.is_dead() {
+    } else if now == 0 {
         Some(Sound::Death)
     } else {
         Some(Sound::Hurt)
@@ -242,6 +241,7 @@ pub fn hurt_sound(before: &Health, now: &Health) -> Option<Sound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::MAX_HEALTH;
     use std::sync::mpsc::sync_channel;
 
     #[test]
@@ -314,23 +314,12 @@ mod tests {
 
     #[test]
     fn hurt_or_death_sound_from_the_health_change() {
-        let full = Health::default();
-        let mut hurt = full;
-        assert!(hurt.damage(3));
-        assert_eq!(hurt_sound(&full, &hurt), Some(Sound::Hurt));
-
-        let mut dead = full;
-        assert!(dead.damage(100));
-        assert_eq!(hurt_sound(&full, &dead), Some(Sound::Death));
-
-        assert_eq!(hurt_sound(&full, &full), None);
-        // 回血：血变多了，不出声。
-        let mut healed = hurt;
-        for _ in 0..60 * 10 {
-            healed.tick(1.0 / 60.0);
-        }
-        assert!(healed.points() > hurt.points());
-        assert_eq!(hurt_sound(&hurt, &healed), None);
+        assert_eq!(hurt_sound(MAX_HEALTH, 17), Some(Sound::Hurt));
+        assert_eq!(hurt_sound(MAX_HEALTH, 0), Some(Sound::Death));
+        assert_eq!(hurt_sound(MAX_HEALTH, MAX_HEALTH), None);
+        // 回血、复活：血变多了，不出声。
+        assert_eq!(hurt_sound(17, 18), None);
+        assert_eq!(hurt_sound(0, MAX_HEALTH), None);
     }
 
     #[test]

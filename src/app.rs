@@ -23,7 +23,7 @@ use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::mobs::{self, Event, Mobs, Strike, Swing, Target, model};
 use crate::net::Session;
-use crate::net::protocol::{Edits, PlayerState};
+use crate::net::protocol::{Act, Edits, PlayerState};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
 use crate::sound::{self, Audio, Sound, Stride};
@@ -81,6 +81,9 @@ pub struct App {
     bow: Bow,
     /// 所有射出去的箭（见 arrows.rs）。和玩家、怪物一起按固定步长更新。
     arrows: Arrows,
+    /// 别人射的箭（M11e）：在这台电脑上也飞一支，插在方块上；碰到画着的怪物就消失，不扣血
+    /// （打没打中是射的那台电脑说了算，见 `Session::arrow_touches`）。
+    their_arrows: Arrows,
     /// 第一人称还是第三人称，V 切换（见 camera.rs"第三人称"）。
     view: View,
     /// 爆炸时屏幕闪白（见 combat.rs）。每帧更新一次。
@@ -154,6 +157,7 @@ impl App {
             weapon: Weapon::default(),
             bow: Bow::default(),
             arrows: Arrows::default(),
+            their_arrows: Arrows::default(),
             view: View::default(),
             flash: Flash::default(),
             timestep: FixedTimestep::default(),
@@ -251,6 +255,8 @@ impl ApplicationHandler for App {
                         // 每次按下都挥一下剑（"嗖"）；砍不砍得到怪物，看下面。
                         self.sword.swing();
                         self.audio.play(Sound::Swing);
+                        // 别人那里在我眼睛那儿"嗖"一声（M11e）。
+                        self.session.act(Act::Swing { eye });
                         // 怪物要在 3.5 格以内，并且比准星对着的方块近（不能隔着方块砍）。
                         let reach = combat::sword_reach(eye, look, hit.map(|hit| hit.block));
                         // 一个人玩、主机对着自己的 `Mobs` 挥剑；加入的一方对着画着的主机的怪物挥剑，
@@ -328,9 +334,11 @@ impl ApplicationHandler for App {
                 ..
             } if can_draw(self.weapon, self.cursor_grabbed, self.player.health()) => {
                 if let Some(draw) = self.bow.release() {
-                    self.arrows
-                        .shoot(self.camera.position(), self.camera.forward(), draw);
+                    let (eye, look) = (self.camera.position(), self.camera.forward());
+                    self.arrows.shoot(eye, look, draw);
                     self.audio.play(Sound::Shoot);
+                    // 别人那里也飞一支一样的箭（M11e）。
+                    self.session.act(Act::Shot { eye, look, draw });
                     log::info!("Shot an arrow (draw {draw:.2})");
                 }
             }
@@ -465,6 +473,22 @@ impl ApplicationHandler for App {
                 // 主机：加入的人说打中了的怪物，按收到的先后检查、算数（M11d）；
                 // 结果（`Event::Struck`）下一个物理步交出来，跟着怪物的样子发给大家。
                 apply_strikes(&mut self.mobs, self.session.take_strikes(), &others);
+                // 别人的脚步、"哎"、死掉的声音（M11e）：按这一帧画他的样子算，在他那里响。
+                for (sound, at) in self.session.others_noises(now) {
+                    self.audio.play_at(sound, at);
+                }
+                // 别人挥剑、射箭（M11e）：和画他同一个时刻（晚 0.1 秒），在他眼睛那里"嗖"；
+                // 射的箭这里也飞一支，下面和自己的箭一起按物理步走。
+                for (by, act) in self.session.take_acts(now) {
+                    match act {
+                        Act::Swing { eye } => self.audio.play_at(Sound::Swing, eye),
+                        Act::Shot { eye, look, draw } => {
+                            log::info!("Player {by} shot an arrow (draw {draw:.2})");
+                            self.their_arrows.shoot(eye, look, draw);
+                            self.audio.play_at(Sound::Shoot, eye);
+                        }
+                    }
+                }
 
                 // 物理用固定步长：这一帧的时间攒够几步就跑几步（最多 5 步），每步 1/60 秒。
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
@@ -519,6 +543,21 @@ impl ApplicationHandler for App {
                             ArrowEvent::Stuck { at } => self.audio.play_at(Sound::ArrowStick, at),
                         }
                     }
+                    // 别人的箭（M11e）：和自己的一样飞、插在方块上"笃"；碰到这里画着的怪物就消失，
+                    // 不扣血、不出声（"啪"跟着 `Event::Struck` 来，见下面）。
+                    let theirs = self.their_arrows.update(
+                        |pos| self.world.is_solid(pos),
+                        |from, dir, reach, _| {
+                            self.session
+                                .arrow_touches(now, &self.mobs, from, dir, reach)
+                        },
+                        PHYSICS_DT,
+                    );
+                    for event in theirs {
+                        if let ArrowEvent::Stuck { at } = event {
+                            self.audio.play_at(Sound::ArrowStick, at);
+                        }
+                    }
                     // 联机：我这一步走完的样子，和怪物这一步走完的样子、发生的事
                     // （每 3 步发一次，见 net/mod.rs）。
                     self.session.step(
@@ -530,6 +569,8 @@ impl ApplicationHandler for App {
                             held: held(self.weapon, &self.sword, &self.bow),
                             alive: !self.player.health().is_dead(),
                             vulnerable: self.player.vulnerable(),
+                            on_ground: self.player.body().on_ground(),
+                            health: self.player.health().points(),
                         },
                         &self.mobs,
                         &events,
@@ -546,7 +587,9 @@ impl ApplicationHandler for App {
                 }
                 log_health_change(&before, self.player.health());
                 // 这一帧受了伤（怪打、摔、炸、孢子球都算）就"哎"一声，死了换成更长的那声。
-                if let Some(sound) = sound::hurt_sound(&before, self.player.health()) {
+                if let Some(sound) =
+                    sound::hurt_sound(before.points(), self.player.health().points())
+                {
                     self.audio.play(sound);
                 }
                 renderer.set_health(self.player.health());
@@ -629,6 +672,7 @@ impl ApplicationHandler for App {
                 let mut entities = self.mobs.vertices(alpha);
                 self.session.mob_vertices(now, &mut entities);
                 self.arrows.vertices(alpha, &mut entities);
+                self.their_arrows.vertices(alpha, &mut entities);
                 // 联机：把别人也画进同一个顶点数组（他们的样子在这一帧开头收的）。
                 self.session.figures(now, &mut entities);
                 let held = held(self.weapon, &self.sword, &self.bow);
@@ -987,6 +1031,8 @@ mod tests {
             held: Held::Sword(None),
             alive,
             vulnerable,
+            on_ground: true,
+            health: MAX_HEALTH,
         }
     }
 

@@ -20,7 +20,8 @@
 //!   比显示的时刻早 0.5 秒以上的事也不交出去：窗口刚回来时，不一下子响一串以前的"轰"、不闪白。
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::ops::Range;
+use std::time::Instant;
 
 use glam::{FloatExt, Vec3};
 
@@ -28,13 +29,10 @@ use glam::{FloatExt, Vec3};
 use super::model::MAX_VERTICES_PER_MOB;
 use super::model::{self, BLAST_TIME, EntityVertex};
 use super::{Aim, Event, MobState, MobsFrame, aim_at, pose_of};
-use crate::net::track::{Shown, passed, shown, turn};
+use crate::net::track::{Shown, due, shown, turn};
 
 /// 最多留几条"怪物的样子"：主机每秒发 20 条，40 条是 2 秒。
 pub const MAX_FRAMES: usize = 40;
-/// 比显示的时刻还早这么久的事不放了（窗口看不见了一阵子、刚回来：不一下子响一串以前的"轰""嘶"、
-/// 也不为早就炸完的爆炸闪白）。卡一下（几十、一两百毫秒）的还照样放。
-const STALE: Duration = Duration::from_millis(500);
 
 /// 主机发来的"怪物的样子"：(收到的时刻, 样子)，按收到的先后排。
 #[derive(Default)]
@@ -77,11 +75,11 @@ impl Remote {
     /// 显示的时刻已经走到的那些条里的事（每件只交一次），再丢掉用不着的旧样子
     /// （显示的时刻前面那条之前的）。每帧调一次。
     pub fn take_events(&mut self, now: Instant) -> Vec<Event> {
-        let after = passed(&self.frames, now);
-        // 前 `stale` 条比显示的时刻早了 0.5 秒以上：里面的事扔掉，不交出去。
-        let stale = now
-            .checked_sub(STALE)
-            .map_or(0, |then| passed(&self.frames, then));
+        // 前 `stale` 条比显示的时刻早了 0.5 秒以上：里面的事扔掉，不交出去（见 track.rs 的 `due`）。
+        let Range {
+            start: stale,
+            end: after,
+        } = due(&self.frames, now);
         let mut events = Vec::new();
         for (i, (_, frame)) in self.frames.range_mut(..after).enumerate() {
             let these = std::mem::take(&mut frame.events);

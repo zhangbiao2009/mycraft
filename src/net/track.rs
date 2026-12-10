@@ -41,15 +41,22 @@
 
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use glam::{FloatExt, Vec3};
 
 use crate::mobs::model::{Figure, Held, limb_swing};
 use crate::net::protocol::PlayerState;
+use crate::player::eye_above_feet;
+use crate::sound::{self, Sound, Stride};
 
 /// 显示的是多久以前的样子。
 pub const DELAY: Duration = Duration::from_millis(100);
+/// 比显示的时刻还早这么久的事不做了（窗口看不见了一阵子、刚回来：不一下子响一串以前的"轰""嘶"、
+/// 也不为早就炸完的爆炸闪白，不一下子射出一串箭）。卡一下（几十、一两百毫秒）的还照样做。
+/// 主机发来的怪物的事（mobs/remote.rs）和别人挥剑、射箭（acts.rs）都按它（见 `due`）。
+pub(crate) const STALE: Duration = Duration::from_millis(500);
 /// 最多留多少个状态（每秒 20 个，1.6 秒）：插值只用得到 0.1 秒以前前后的两个，多留一点就够了。
 const MAX_SAMPLES: usize = 32;
 
@@ -57,6 +64,8 @@ const MAX_SAMPLES: usize = 32;
 #[derive(Default)]
 pub struct Track {
     samples: VecDeque<(Instant, PlayerState)>,
+    /// 上一次 `noises` 时显示的样子（M11e）：这一帧显示的和它比，才知道他这一帧走过了半步、掉了血。
+    heard: Option<PlayerState>,
 }
 
 impl Track {
@@ -100,6 +109,33 @@ impl Track {
         self.shown(now).map(|(state, _)| state.feet)
     }
 
+    /// 他这一帧该响的声音和在哪儿响（M11e）：这一帧显示的样子（`now − DELAY` 那一刻）和上一次调用时
+    /// 显示的比，规则和自己的一样：
+    /// - 脚步：他能挨打（活着、在行走），站在地上，走过了半步或者刚落地（`sound::footstep`），在他脚下；
+    /// - 血少了："哎"，少到 0 换成死掉的那声（`sound::hurt_sound`），在他眼睛那里。
+    ///
+    /// 第一次调用（刚看到他）没有上一帧可比，只记下，不出声。每帧调一次。
+    pub fn noises(&mut self, now: Instant) -> Vec<(Sound, Vec3)> {
+        let Some((after, _)) = self.shown(now) else {
+            return Vec::new();
+        };
+        let Some(before) = self.heard.replace(after) else {
+            return Vec::new();
+        };
+        let stride = |state: &PlayerState| Stride {
+            walked: state.walked,
+            on_ground: state.on_ground,
+        };
+        let mut out = Vec::new();
+        if after.vulnerable && sound::footstep(stride(&before), stride(&after)) {
+            out.push((Sound::Step, after.feet));
+        }
+        if let Some(hurt) = sound::hurt_sound(before.health, after.health) {
+            out.push((hurt, eye_above_feet(after.feet)));
+        }
+        out
+    }
+
     /// `now − DELAY` 那一刻的样子，和前后两个状态之间走过的距离
     /// （没在两个状态之间、停在最早或者最新的上面时是 0）。还没收到过状态时是 `None`。
     fn shown(&self, now: Instant) -> Option<(PlayerState, f32)> {
@@ -135,6 +171,15 @@ fn shown_time(now: Instant) -> Instant {
 pub(crate) fn passed<T>(samples: &VecDeque<(Instant, T)>, now: Instant) -> usize {
     let shown = shown_time(now);
     samples.partition_point(|&(at, _)| at <= shown)
+}
+
+/// `samples`（按收到的时刻排好）里该做的事在哪一段：`start..end`。显示的时刻走到了的（前 `end` 个）
+/// 里，比显示的时刻早 `STALE` 以上的（前 `start` 个）太旧了，不做，只扔掉。
+pub(crate) fn due<T>(samples: &VecDeque<(Instant, T)>, now: Instant) -> Range<usize> {
+    let stale = now
+        .checked_sub(STALE)
+        .map_or(0, |then| passed(samples, then));
+    stale..passed(samples, now)
 }
 
 /// 显示的时刻落在 `samples` 的哪两个之间（见 `Shown`）。一个也没有时是 `None`。
@@ -174,9 +219,11 @@ fn between(a: &PlayerState, b: &PlayerState, u: f32) -> PlayerState {
             (Held::Bow(Some(p)), Held::Bow(Some(q))) => Held::Bow(Some(p.lerp(q, u))),
             _ => a.held,
         },
-        // 活着没有、能不能挨打：插不了，用前一个。
+        // 活着没有、能不能挨打、站没站在地上、还剩多少血：插不了，用前一个。
         alive: a.alive,
         vulnerable: a.vulnerable,
+        on_ground: a.on_ground,
+        health: a.health,
     }
 }
 
@@ -188,6 +235,7 @@ fn short_way(turn: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::MAX_HEALTH;
     use crate::mobs::model::JACKETS;
     use glam::Vec3;
 
@@ -204,7 +252,22 @@ mod tests {
             held: Held::Sword(None),
             alive: true,
             vulnerable: true,
+            on_ground: true,
+            health: MAX_HEALTH,
         }
+    }
+
+    /// 站在 x = 0、一共走过了 `walked` 格。
+    fn walked(walked: f32) -> PlayerState {
+        PlayerState {
+            walked,
+            ..at_x(0.0)
+        }
+    }
+
+    /// 显示到 `base + shown_ms` 那一刻时，这一帧听到的（现在的时刻要再加上 DELAY）。
+    fn heard(track: &mut Track, base: Instant, shown_ms: u64) -> Vec<(Sound, Vec3)> {
+        track.noises(base + DELAY + ms(shown_ms))
     }
 
     /// 一条轨迹：从 `base` 开始，每 50 毫秒收到一个状态。
@@ -391,5 +454,105 @@ mod tests {
         let (track, base) = track(&states);
         // 比所有状态都早：用留下来的最早的那个，第 8 个（40 − 32）。
         assert_eq!(track.figure(base, JACKETS[1]).unwrap().feet.x, 8.0);
+    }
+
+    /// 显示的样子走过了半步（0 → 0.6 格）：脚落地，"嚓"一声，在他脚下。
+    #[test]
+    fn a_step_sounds_when_the_shown_walk_crosses_a_stride() {
+        let (mut track, base) = track(&[walked(0.0), walked(1.0)]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        assert_eq!(heard(&mut track, base, 30), [(Sound::Step, at_x(0.0).feet)]);
+        // 还没走到下一个半步（1.5 格）：不再响。
+        assert_eq!(heard(&mut track, base, 50), []);
+    }
+
+    /// 飞着的、死了的人（不能挨打）走过半步也不响，和自己的脚步一样。
+    #[test]
+    fn no_step_while_flying_or_dead() {
+        let flying = |w| PlayerState {
+            vulnerable: false,
+            ..walked(w)
+        };
+        let (mut track, base) = track(&[flying(0.0), flying(1.0)]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        assert_eq!(heard(&mut track, base, 30), []);
+    }
+
+    #[test]
+    fn no_step_in_the_air() {
+        let jumping = |w| PlayerState {
+            on_ground: false,
+            ..walked(w)
+        };
+        let (mut track, base) = track(&[jumping(0.0), jumping(1.0)]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        assert_eq!(heard(&mut track, base, 30), []);
+    }
+
+    /// 站没站在地上插不了，用前一个：显示的时刻走到落地的那个样子才响。
+    #[test]
+    fn a_landing_sounds_a_step() {
+        let in_the_air = PlayerState {
+            on_ground: false,
+            ..walked(0.2)
+        };
+        let (mut track, base) = track(&[in_the_air, walked(0.2)]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        assert_eq!(heard(&mut track, base, 40), []);
+        assert_eq!(heard(&mut track, base, 50), [(Sound::Step, at_x(0.0).feet)]);
+    }
+
+    /// 血少了："哎"一声，在他眼睛那里。
+    #[test]
+    fn losing_health_sounds_hurt_at_the_eye() {
+        let hurt = PlayerState {
+            health: 15,
+            ..at_x(0.0)
+        };
+        let (mut track, base) = track(&[at_x(0.0), hurt]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        let eye = eye_above_feet(at_x(0.0).feet);
+        assert_eq!(heard(&mut track, base, 50), [(Sound::Hurt, eye)]);
+    }
+
+    /// 少到 0：只放死掉的那声，不再放"哎"。
+    #[test]
+    fn dropping_to_zero_sounds_death_only() {
+        let dead = PlayerState {
+            health: 0,
+            alive: false,
+            vulnerable: false,
+            ..at_x(0.0)
+        };
+        let (mut track, base) = track(&[at_x(0.0), dead]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        let eye = eye_above_feet(at_x(0.0).feet);
+        assert_eq!(heard(&mut track, base, 50), [(Sound::Death, eye)]);
+    }
+
+    /// 复活：血从 0 回到满、换了个地方站着，不出声。
+    #[test]
+    fn healing_or_respawning_is_silent() {
+        let dead = PlayerState {
+            health: 0,
+            alive: false,
+            vulnerable: false,
+            ..at_x(0.0)
+        };
+        let (mut track, base) = track(&[dead, at_x(30.0)]);
+        assert_eq!(heard(&mut track, base, 0), []);
+        assert_eq!(heard(&mut track, base, 50), []);
+    }
+
+    /// 刚看到他的那一帧没有上一帧可比：只记下，不出声（不然一来就"哎"一声、"嚓"一声）。
+    #[test]
+    fn the_first_shown_state_is_only_remembered() {
+        assert_eq!(Track::default().noises(Instant::now()), []);
+        let hurt_mid_stride = PlayerState {
+            health: 5,
+            ..walked(0.6)
+        };
+        let (mut track, base) = track(&[hurt_mid_stride]);
+        assert_eq!(heard(&mut track, base, 0), []);
     }
 }

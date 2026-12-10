@@ -239,6 +239,8 @@ mod tests {
             held: Held::Sword(None),
             alive: true,
             vulnerable: true,
+            on_ground: true,
+            health: 20,
         }
     }
 

@@ -45,6 +45,7 @@ use glam::Vec3;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::combat::draw_from_net;
 use crate::mobs::model::Held;
 use crate::mobs::{MobsFrame, Strike};
 use crate::world::BlockChange;
@@ -53,7 +54,9 @@ use crate::world::BlockChange;
 /// 2：M11b 加了方块改动（`Blocks`）。
 /// 3：M11c 加了怪物（`ToGuest::Mobs`），人的样子里加了活着没有、能不能挨打。
 /// 4：M11d 加了"我打中了几号"（`ToHost::Strike`），发生的事里加了谁打中了怪物（`Event::Struck`）。
-pub const NET_VERSION: u32 = 4;
+/// 5：M11e 人的样子里加了站没站在地上、还剩多少血（别人的脚步声、"哎"一声），
+///    加了"我挥了一下剑、射了一支箭"（`ToHost::Act`、`ToGuest::Act`）。
+pub const NET_VERSION: u32 = 5;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -74,6 +77,10 @@ pub struct PlayerState {
     pub alive: bool,
     /// 能不能挨打（M11c，见 `Player::vulnerable`）：活着、并且在行走。死了、在飞的人怪物不追、不打。
     pub vulnerable: bool,
+    /// 站没站在地上（M11e）：别的电脑按它和走过的距离放他的脚步声（规则和自己的一样，`sound::footstep`）。
+    pub on_ground: bool,
+    /// 还剩多少点血（M11e）：别的电脑看它少了，就在他那里"哎"一声（`sound::hurt_sound`）。
+    pub health: u32,
 }
 
 /// 一批方块改动（见 spec「方块（M11b）」）。两个方向都用它：加入的一方说"我想这样改"，
@@ -116,6 +123,8 @@ pub enum ToHost {
     Blocks(Edits),
     /// 我用剑砍中、用箭射中了你的一个怪物（M11d）：主机检查过再算数（`Mobs::struck_by`）。
     Strike(Strike),
+    /// 我挥了一下剑、射了一支箭（M11e）：主机自己做（"嗖"、飞一支箭），再转给别的加入的人。
+    Act(Act),
 }
 
 /// 主机发给加入的一方的消息（变体的顺序同样不能改）。
@@ -132,6 +141,42 @@ pub enum ToGuest {
     Blocks(Edits),
     /// 怪物此刻的样子，和上一次以来发生的事（M11c，每 3 个物理步一次，跟着 `Players` 发）。
     Mobs(MobsFrame),
+    /// `by` 号挥了一下剑、射了一支箭（M11e）：主机自己的，和别的加入的人报来的（不转回给他自己）。
+    Act { by: u8, act: Act },
+}
+
+/// 离原点这么远（格）以外的位置当作坏数据（M11e）：那里的格子编号装不下 `i32`，扫方块会出错。
+/// 一个人走 100 万格要走好几十个小时，玩的时候到不了。
+const MAX_COORD: f32 = 1.0e6;
+
+/// 一个人做了什么（M11e，见 acts.rs）：一下就过去的事，不是样子（`PlayerState`）里的一项。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Act {
+    /// 按了一下左键挥剑：在他眼睛 `eye` 那里"嗖"一声。
+    Swing { eye: Vec3 },
+    /// 射了一支箭：和自己射箭（`Arrows::shoot`）用的一样，从眼睛 `eye` 沿视线 `look`、拉了 `draw`。
+    Shot { eye: Vec3, look: Vec3, draw: f32 },
+}
+
+impl Act {
+    /// 网络上来的数检查一遍：不是有限的数、离原点太远（`MAX_COORD`）、视线方向长度是 0 的不要（`None`）；
+    /// 视线换成单位向量，拉得比满还满的按拉满算，比 0 还小的按 0 算。
+    pub fn checked(self) -> Option<Act> {
+        let near = |eye: Vec3| eye.is_finite() && eye.abs().max_element() <= MAX_COORD;
+        match self {
+            Act::Swing { eye } => near(eye).then_some(self),
+            Act::Shot { eye, look, draw } => {
+                if !near(eye) {
+                    return None;
+                }
+                Some(Act::Shot {
+                    eye,
+                    look: look.try_normalize()?,
+                    draw: draw_from_net(draw)?,
+                })
+            }
+        }
+    }
 }
 
 /// 主机为什么不让进。
@@ -221,6 +266,8 @@ mod tests {
             held,
             alive: true,
             vulnerable: true,
+            on_ground: false,
+            health: 13,
         }
     }
 
@@ -284,6 +331,14 @@ mod tests {
                 hit: Hit::Arrow { draw: 0.25 },
                 dir: Vec3::NEG_Z,
             }),
+            ToHost::Act(Act::Swing {
+                eye: Vec3::new(1.0, 71.6, -2.5),
+            }),
+            ToHost::Act(Act::Shot {
+                eye: Vec3::new(1.0, 71.6, -2.5),
+                look: Vec3::new(0.0, 0.6, -0.8),
+                draw: 0.75,
+            }),
         ] {
             assert_eq!(round_trip(&msg), msg);
         }
@@ -333,6 +388,14 @@ mod tests {
                     ..s
                 },
             )]),
+            ToGuest::Act {
+                by: 3,
+                act: Act::Shot {
+                    eye: Vec3::ZERO,
+                    look: Vec3::X,
+                    draw: 1.0,
+                },
+            },
         ] {
             assert_eq!(round_trip(&msg), msg);
         }
