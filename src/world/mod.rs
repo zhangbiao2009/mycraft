@@ -387,10 +387,13 @@ impl World {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     let pos = IVec3::new(x, y, z);
-                    let destroyable = self
-                        .block(pos)
-                        .is_some_and(|block| block.is_solid() && block.is_changeable());
-                    if (pos.as_vec3() + 0.5).distance(center) <= radius && destroyable {
+                    // 先看远近，够近了才查这一格是什么方块。
+                    let in_reach = (pos.as_vec3() + 0.5).distance(center) <= radius;
+                    if in_reach
+                        && self
+                            .block(pos)
+                            .is_some_and(|block| block.is_solid() && block.is_changeable())
+                    {
                         cells.push(pos);
                     }
                 }
@@ -514,15 +517,7 @@ mod tests {
     fn hardstone_at(pos: IVec3) -> World {
         let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
         builder.set(pos, Block::Hardstone);
-        let map = crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            IVec2::ZERO,
-            crate::maps::Monsters::none(),
-            builder,
-        );
+        let map = crate::maps::test_map(builder, IVec2::ZERO);
         World::generate(Arc::new(map), IVec2::ZERO, 1)
     }
 

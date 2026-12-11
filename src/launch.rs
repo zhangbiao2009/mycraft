@@ -57,7 +57,6 @@ enum Stage {
     /// 在选地图。窗口在 `resumed` 里开（之前 `renderer` 是 `None`）。
     Menu {
         menu: Menu,
-        host: bool,
         /// 渲染器很大，放在堆上（`Stage` 的几种大小差不多，换来换去不用拷一大块）。
         renderer: Option<Box<Renderer>>,
         heartbeat: Arc<Heartbeat>,
@@ -72,17 +71,19 @@ impl Launcher {
     /// 先选地图（`host`：选好了当主机）。地图都先做出来（很快），菜单上要写它们的名字和介绍，
     /// 选好的那张直接拿去玩；有没有存档看当前文件夹下的 `saves/`。
     pub fn menu(heartbeat: Arc<Heartbeat>, host: bool) -> Launcher {
-        let maps: Vec<Arc<Map>> = maps::MAPS
-            .iter()
-            .map(|info| Arc::new((info.build)()))
-            .collect();
         let saves = Saves::here();
-        let saved = maps.iter().map(|map| saves.exists(map.id)).collect();
+        let maps = maps::MAPS
+            .iter()
+            .map(|info| {
+                let map = Arc::new((info.build)());
+                let saved = saves.exists(map.id);
+                (map, saved)
+            })
+            .collect();
         log::info!("Showing the map menu");
         Launcher {
             stage: Stage::Menu {
-                menu: Menu::new(maps, saved, host),
-                host,
+                menu: Menu::new(maps, host),
                 renderer: None,
                 heartbeat,
             },
@@ -105,7 +106,6 @@ impl Launcher {
     /// 选好了：当主机、读存档、生成世界，再把窗口交给游戏。
     fn start(&mut self, event_loop: &ActiveEventLoop, choice: Choice) {
         let Stage::Menu {
-            host,
             renderer: Some(mut renderer),
             heartbeat,
             ..
@@ -126,7 +126,7 @@ impl Launcher {
             Place::Middle,
         );
         renderer.render_menu(&heartbeat);
-        match begin(choice.map, host, choice.new) {
+        match begin(choice.map, choice.host, choice.new) {
             Ok((session, opened)) => {
                 let mut app = App::new(heartbeat, session, Some(opened));
                 // 菜单的字不能留到游戏里。
@@ -149,7 +149,7 @@ impl ApplicationHandler for Launcher {
             Stage::Menu { menu, renderer, .. } => {
                 // 有些平台会多次调用 resumed，窗口只开一次。
                 if renderer.is_none() {
-                    let mut opened = app::open_window(event_loop, "mycraft");
+                    let mut opened = app::open_window(event_loop);
                     opened.set_text(menu.lines(), Place::Middle);
                     opened.window().request_redraw();
                     *renderer = Some(Box::new(opened));

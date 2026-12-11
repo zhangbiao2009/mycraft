@@ -55,6 +55,24 @@ impl Builder {
         }
     }
 
+    /// 一圈方墙：x、z 都在 `-half..=half` 里、并且 x 或 z 正好是 ±`half` 的那些列，
+    /// 从 `bottom` 摆到 `top`（两头都包括）全是 `block`。两面东西走向（z = ±half）、
+    /// 两面南北走向（x = ±half），四个角两边都盖到。
+    pub fn ring(&mut self, half: i32, bottom: i32, top: i32, block: Block) {
+        for side in [-half, half] {
+            self.fill(
+                IVec3::new(-half, bottom, side),
+                IVec3::new(half, top, side),
+                block,
+            );
+            self.fill(
+                IVec3::new(side, bottom, -half),
+                IVec3::new(side, top, half),
+                block,
+            );
+        }
+    }
+
     /// 在 (x, z) 这一列的地面上种一棵树干 `trunk` 格高的树，和地形里的树一个样子
     /// （见 `terrain::tree_blocks`）。树叶不盖掉已经摆上去的方块（比如旁边那棵树的树干）。
     pub fn tree(&mut self, x: i32, z: i32, trunk: i32) {
@@ -129,6 +147,31 @@ mod tests {
             assert_eq!(hills.ground(x, z), terrain::surface_height(2026, x, z));
         }
         assert_eq!(flat().ground(-500, 77), 60);
+    }
+
+    /// 一圈方墙：四条边都摆上，四个角也有，中间和外面都不摆。
+    #[test]
+    fn a_ring_is_the_edge_of_the_square() {
+        let mut builder = flat();
+        builder.ring(2, 61, 62, Block::Stone);
+        // 5 × 5 的边上有 16 列，每列 2 格高。
+        assert_eq!(builder.blocks.len(), 16 * 2);
+        for pos in [
+            IVec3::new(-2, 61, -2),
+            IVec3::new(2, 62, 2),
+            IVec3::new(0, 61, 2),
+            IVec3::new(-2, 62, 1),
+        ] {
+            assert_eq!(builder.blocks.get(&pos), Some(&Block::Stone), "{pos}");
+        }
+        for pos in [
+            IVec3::new(0, 61, 0),
+            IVec3::new(1, 61, 1),
+            IVec3::new(3, 61, 0),
+            IVec3::new(2, 63, 2),
+        ] {
+            assert_eq!(builder.blocks.get(&pos), None, "{pos}");
+        }
     }
 
     /// 树站在地面上：树干从地面上一格起，树冠在树干顶上。

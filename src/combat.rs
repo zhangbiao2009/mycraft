@@ -136,6 +136,18 @@ pub fn sword_reach(eye: Vec3, look: Vec3, block: Option<IVec3>) -> f32 {
     block_distance.map_or(SWORD_REACH, |distance| distance.min(SWORD_REACH))
 }
 
+/// 主机检查别人的剑时（M11d），眼睛离被砍的碰撞盒最远可以比剑的攻击距离多这么多（格）：
+/// 他的位置是最近报来的，最多晚 0.05 秒，再加上怪物在主机上又走了一点。
+const STRIKE_SLACK: f32 = 1.5;
+
+/// 主机检查别人的剑够不够得着：眼睛 `eye`（他最近报来的位置）到被砍的碰撞盒 `body`
+/// 不超过剑的攻击距离加 `STRIKE_SLACK`。查怪物（`Mobs::struck_by`）和查人（`pvp::check`）都用它。
+pub(crate) fn within_sword_reach(eye: Vec3, body: &Aabb) -> bool {
+    // 眼睛到碰撞盒的距离：把眼睛夹进盒子里，就是盒子上离它最近的点。
+    // 眼睛是 NaN 时距离也是 NaN，比较是假的：不算。
+    eye.distance(eye.clamp(body.min, body.max)) <= SWORD_REACH + STRIKE_SLACK
+}
+
 /// 剑的两个计时：挥砍动画、攻击冷却。
 ///
 /// 两个是分开的：每次按左键都挥一下（动画从头开始），但只有**砍中**怪物才开始冷却。

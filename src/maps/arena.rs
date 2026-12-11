@@ -47,19 +47,7 @@ pub fn build() -> Map {
         Block::Sand,
     );
     // 四面墙：两面东西走向（z = ±25），两面南北走向（x = ±25），四个角两边都盖到。
-    for side in [-WALL, WALL] {
-        let (bottom, top) = (WALL_BOTTOM, WALL_TOP);
-        builder.fill(
-            IVec3::new(-WALL, bottom, side),
-            IVec3::new(WALL, top, side),
-            Block::Hardstone,
-        );
-        builder.fill(
-            IVec3::new(side, bottom, -WALL),
-            IVec3::new(side, top, WALL),
-            Block::Hardstone,
-        );
-    }
+    builder.ring(WALL, WALL_BOTTOM, WALL_TOP, Block::Hardstone);
     // 出生点的木板：一眼看出中间在哪。
     builder.fill(
         IVec3::new(-1, GROUND, -1),

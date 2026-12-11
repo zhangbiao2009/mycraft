@@ -246,6 +246,7 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestep::PHYSICS_DT;
     use glam::Vec3;
 
     #[test]
@@ -458,18 +459,18 @@ mod tests {
     fn the_view_widens_while_running() {
         let mut cam = Camera::new(Vec3::new(0.5, 70.0, 0.5), 0.0, 0.0);
         assert!((cam.fov_y().to_degrees() - 70.0).abs() < 1e-3);
-        cam.ease_fov(true, 1.0 / 60.0);
+        cam.ease_fov(true, PHYSICS_DT);
         let first = cam.fov_y().to_degrees();
         assert!(first > 70.0 && first < 77.0, "{first}");
         for _ in 0..60 {
-            cam.ease_fov(true, 1.0 / 60.0);
+            cam.ease_fov(true, PHYSICS_DT);
         }
         assert!((cam.fov_y().to_degrees() - 77.0).abs() < 0.1);
         for corner in near_corners(&cam, 21.0 / 9.0) {
             assert!(corner.distance(cam.position()) < CLEARANCE, "{corner}");
         }
         for _ in 0..60 {
-            cam.ease_fov(false, 1.0 / 60.0);
+            cam.ease_fov(false, PHYSICS_DT);
         }
         assert!((cam.fov_y().to_degrees() - 70.0).abs() < 0.1);
     }

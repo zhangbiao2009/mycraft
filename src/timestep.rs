@@ -25,8 +25,10 @@
 //! 一口气补完要跑很多步物理，这一帧就更慢，下一帧要补的更多……越补越慢，叫"死亡螺旋"。
 //! 所以最多补 5 步，多出来的时间直接丢掉：游戏会"慢一下"，但不会卡死。
 
+/// 一秒走多少个物理步。数时间（M12d 守住几秒）就数走了几步，见 goal.rs。
+pub const STEPS_PER_SECOND: u32 = 60;
 /// 物理一步的时长：1/60 秒。
-pub const PHYSICS_DT: f32 = 1.0 / 60.0;
+pub const PHYSICS_DT: f32 = 1.0 / STEPS_PER_SECOND as f32;
 
 /// 一帧里最多补几步物理（防止死亡螺旋）。
 const MAX_STEPS_PER_FRAME: u32 = 5;

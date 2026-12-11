@@ -50,32 +50,8 @@ const RESPAWN_CLEAR: f32 = 6.0;
 pub fn build() -> Map {
     let mut builder = Builder::new(SEED, Terrain::Flat { height: GROUND });
     // 墙和走道：两面东西走向（z = ±12 / ±11），两面南北走向（x = ±12 / ±11）。
-    for side in [-1, 1] {
-        let (wall, walk) = (side * WALL, side * (WALL - 1));
-        for (a, b) in [
-            (
-                IVec3::new(-WALL, GROUND + 1, wall),
-                IVec3::new(WALL, WALL_TOP, wall),
-            ),
-            (
-                IVec3::new(wall, GROUND + 1, -WALL),
-                IVec3::new(wall, WALL_TOP, WALL),
-            ),
-        ] {
-            builder.fill(a, b, Block::Stone);
-        }
-        let inner = WALL - 1;
-        builder.fill(
-            IVec3::new(-inner, WALKWAY, walk),
-            IVec3::new(inner, WALKWAY, walk),
-            Block::Planks,
-        );
-        builder.fill(
-            IVec3::new(walk, WALKWAY, -inner),
-            IVec3::new(walk, WALKWAY, inner),
-            Block::Planks,
-        );
-    }
+    builder.ring(WALL, GROUND + 1, WALL_TOP, Block::Stone);
+    builder.ring(WALL - 1, WALKWAY, WALKWAY, Block::Planks);
     // 城垛：墙顶上隔一格一个。
     for i in -WALL..=WALL {
         for (x, z) in [(i, -WALL), (i, WALL), (-WALL, i), (WALL, i)] {

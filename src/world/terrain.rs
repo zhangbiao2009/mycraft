@@ -100,9 +100,14 @@ fn fill_column(chunk: &mut Chunk, x: i32, z: i32, height: i32) {
 
 /// 世界坐标 (x, z) 这一列长不长树；长的话树干有几格（4–6）。
 fn tree_height(seed: u32, x: i32, z: i32) -> Option<i32> {
-    let h = hash(seed ^ TREE_SALT, x, z);
-    h.is_multiple_of(TREE_CHANCE)
-        .then(|| 4 + (h / TREE_CHANCE % 3) as i32)
+    trunk_height(hash(seed ^ TREE_SALT, x, z), TREE_CHANCE)
+}
+
+/// 从一列的哈希 `h` 看这一列长不长树：大约每 `chance` 列一棵（`h` 是 `chance` 的倍数）；
+/// 长的话树干 4–6 格，也从同一个哈希里取。地形种树和 `meadow` 地图种树都按这一条。
+pub(crate) fn trunk_height(h: u32, chance: u32) -> Option<i32> {
+    h.is_multiple_of(chance)
+        .then(|| 4 + (h / chance % 3) as i32)
 }
 
 /// 种一棵树。`ground` 是树下那格草（区块内坐标）。树叶只放进空气，不会盖掉树干和地面。

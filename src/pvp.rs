@@ -20,8 +20,8 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Aabb;
-use crate::combat::{SWORD_REACH, crit_damage, draw_from_net, ray_aabb};
-use crate::mobs::{Event, Hit, STRIKE_SLACK};
+use crate::combat::{crit_damage, draw_from_net, ray_aabb, within_sword_reach};
+use crate::mobs::{Event, Hit};
 use crate::net::protocol::PlayerState;
 use crate::player::{aabb_at, eye_above_feet};
 
@@ -82,8 +82,8 @@ pub fn hurt(victim: u8, hit: Hit, dir: Vec3) -> Option<Event> {
 /// 不知道时是 `None`）。规则和查怪物一样（M11d，`Mobs::struck_by`）：
 /// - 不能打自己；那个号要有人，并且按他最新的样子能挨打（活着、在行走）；
 /// - 方向、力度要是有限的数，方向长度不能是 0；
-/// - 剑还要够得着：打的人的眼睛到被打的人的身体不超过剑的距离再加 `STRIKE_SLACK`
-///   （他看到的别人晚 0.1 秒，他自己报来的位置也晚一点）；箭不查远近。
+/// - 剑还要够得着（`combat::within_sword_reach`：打的人的眼睛到被打的人的身体不超过剑的距离再多一点，
+///   他看到的别人晚 0.1 秒，他自己报来的位置也晚一点）；箭不查远近。
 pub fn check(
     by: u8,
     hit: PlayerHit,
@@ -98,10 +98,7 @@ pub fn check(
     }
     match hit.hit {
         Hit::Sword { .. } => striker.is_some_and(|striker| {
-            let eye = eye_above_feet(striker.feet);
-            let body = aabb_at(victim.feet);
-            // 眼睛到碰撞盒的距离：把眼睛夹进盒子里，就是盒子上离它最近的点。是 NaN 时比较是假的。
-            eye.distance(eye.clamp(body.min, body.max)) <= SWORD_REACH + STRIKE_SLACK
+            within_sword_reach(eye_above_feet(striker.feet), &aabb_at(victim.feet))
         }),
         Hit::Arrow { draw } => draw_from_net(draw).is_some(),
     }

@@ -152,7 +152,7 @@ use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
 use crate::combat::{
-    Blast, SWORD_REACH, Sword, arrow_damage, blast, crit_damage, draw_from_net, ray_aabb,
+    Blast, Sword, arrow_damage, blast, crit_damage, draw_from_net, ray_aabb, within_sword_reach,
 };
 use crate::maps::{Monsters, Roaming};
 use crate::player::{self, EYE_HEIGHT, Player};
@@ -449,6 +449,16 @@ pub enum Hit {
     Arrow { draw: f32 },
 }
 
+impl Hit {
+    /// 用 `sword` 砍中的那一下：挥剑的时候是不是往下落着，剑记着（`Sword::falling`）。
+    /// 一个人玩、主机、加入的一方砍怪物和砍人都用它。
+    pub fn sword(sword: &Sword) -> Hit {
+        Hit::Sword {
+            crit: sword.falling(),
+        }
+    }
+}
+
 /// 加入的一方说"我打中了 `id` 号"（M11d，`ToHost::Strike`）：用 `hit` 打的，
 /// `dir` 是剑的视线方向、箭的飞行方向（击退沿它的水平分量）。主机检查过再算数（`Mobs::struck_by`）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -457,10 +467,6 @@ pub struct Strike {
     pub hit: Hit,
     pub dir: Vec3,
 }
-
-/// 主机检查别人的剑时，眼睛离怪物碰撞盒最远可以比剑的攻击距离多这么多（格）：
-/// 他的位置是最近报来的，最多晚 0.05 秒，再加上怪物在主机上又走了一点。
-pub(crate) const STRIKE_SLACK: f32 = 1.5;
 
 /// 怪物现在在干什么。
 enum Behavior {
@@ -965,14 +971,7 @@ impl Mobs {
     pub fn swing(&mut self, by: u8, eye: Vec3, look: Vec3, reach: f32, sword: &mut Sword) -> Swing {
         let swing = swing_on(self.aim(eye, look, reach), sword);
         if let Swing::Hit { id } = swing {
-            self.hit(
-                by,
-                id,
-                Hit::Sword {
-                    crit: sword.falling(),
-                },
-                look,
-            );
+            self.hit(by, id, Hit::sword(sword), look);
         }
         swing
     }
@@ -1005,17 +1004,11 @@ impl Mobs {
             return false;
         };
         let hit = match strike.hit {
-            Hit::Sword { crit } => {
-                // 眼睛到碰撞盒的距离：把眼睛夹进盒子里，就是盒子上离它最近的点。
-                // 眼睛是 NaN 时距离也是 NaN，比较是假的：也不算。
-                let body = mob.body.aabb();
-                let near = eye.is_some_and(|eye| {
-                    eye.distance(eye.clamp(body.min, body.max)) <= SWORD_REACH + STRIKE_SLACK
-                });
-                if !near {
+            Hit::Sword { .. } => {
+                if !eye.is_some_and(|eye| within_sword_reach(eye, &mob.body.aabb())) {
                     return false;
                 }
-                Hit::Sword { crit }
+                strike.hit
             }
             Hit::Arrow { draw } => {
                 let Some(draw) = draw_from_net(draw) else {
@@ -1114,7 +1107,7 @@ impl Mobs {
     fn nests(&mut self, world: &World, players: &[Target], dt: f32) {
         for i in 0..self.monsters.nests.len() {
             let nest = self.monsters.nests[i];
-            let center = Vec3::new(nest.column.x as f32 + 0.5, 0.0, nest.column.y as f32 + 0.5);
+            let center = player::spawn_column(nest.column, 0.0);
             let awake = players
                 .iter()
                 .any(|player| player.alive && near(player.feet, center, nest.wake));
@@ -1141,7 +1134,7 @@ impl Mobs {
                     id,
                     nest: Some(i),
                     chase: nest.wake,
-                    ..Mob::new(kind, center.with_y((y + 1) as f32))
+                    ..Mob::new(kind, player::spawn_column(nest.column, (y + 1) as f32))
                 });
             }
         }
@@ -1338,11 +1331,15 @@ fn spawn_feet(world: &World, x: i32, z: i32) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::SWORD_REACH;
     use crate::combat::sword_reach;
     use crate::maps::{Nest, Weights};
     use crate::player::{MoveInput, spawn_point};
     use glam::IVec2;
     use std::f32::consts::FRAC_PI_2;
+
+    /// 平常的一剑（不是跳劈）。
+    const SWORD: Hit = Hit::Sword { crit: false };
 
     #[test]
     fn clear_removes_every_mob_but_stays_on() {
@@ -2339,12 +2336,7 @@ mod tests {
     #[test]
     fn a_guest_sword_hit_within_reach_hurts_the_mob() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
-        assert!(strike_first(
-            &mut mobs,
-            1,
-            Some(EYE),
-            Hit::Sword { crit: false }
-        ));
+        assert!(strike_first(&mut mobs, 1, Some(EYE), SWORD));
         assert_eq!(mobs.list[0].health, 15);
         assert!(mobs.list[0].pose(1.0).red);
         assert_eq!(struck(&mobs), [(1, 15)]);
@@ -2358,7 +2350,7 @@ mod tests {
             &mut mobs,
             1,
             Some(Vec3::new(0.5, 64.8, 3.95)),
-            Hit::Sword { crit: false }
+            SWORD
         ));
         assert_eq!(mobs.list[0].health, 20);
         assert!(struck(&mobs).is_empty());
@@ -2366,7 +2358,7 @@ mod tests {
             &mut mobs,
             1,
             Some(Vec3::new(0.5, 64.8, 3.75)),
-            Hit::Sword { crit: false }
+            SWORD
         ));
         assert_eq!(mobs.list[0].health, 15);
     }
@@ -2374,18 +2366,8 @@ mod tests {
     #[test]
     fn a_guest_sword_hit_without_a_known_eye_is_ignored() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
-        assert!(!strike_first(
-            &mut mobs,
-            1,
-            None,
-            Hit::Sword { crit: false }
-        ));
-        assert!(!strike_first(
-            &mut mobs,
-            1,
-            Some(Vec3::NAN),
-            Hit::Sword { crit: false }
-        ));
+        assert!(!strike_first(&mut mobs, 1, None, SWORD));
+        assert!(!strike_first(&mut mobs, 1, Some(Vec3::NAN), SWORD));
         assert_eq!(mobs.list[0].health, 20);
     }
 
@@ -2397,12 +2379,7 @@ mod tests {
         }
         mobs.pending.clear();
         // 主机上已经砍死、正在倒下。
-        assert!(!strike_first(
-            &mut mobs,
-            1,
-            Some(EYE),
-            Hit::Sword { crit: false }
-        ));
+        assert!(!strike_first(&mut mobs, 1, Some(EYE), SWORD));
         assert!(!strike_first(&mut mobs, 2, None, Hit::Arrow { draw: 1.0 }));
         // 主机上已经没有这个编号了（倒完了、走远消失了）。
         let gone = Strike {
@@ -2436,12 +2413,7 @@ mod tests {
             swing_at(&mut mobs, SWORD_REACH);
         }
         // 同一帧里 1 号的剑和 2 号的箭先后到：剑砍死了，箭打在正在倒下的怪物上，不算。
-        assert!(strike_first(
-            &mut mobs,
-            1,
-            Some(EYE),
-            Hit::Sword { crit: false }
-        ));
+        assert!(strike_first(&mut mobs, 1, Some(EYE), SWORD));
         assert!(!strike_first(&mut mobs, 2, None, Hit::Arrow { draw: 1.0 }));
         assert_eq!(kills_in(&mobs.pending), 1);
         assert_eq!(struck(&mobs).last(), Some(&(1, 0)));
@@ -2452,8 +2424,8 @@ mod tests {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
         let id = mobs.list[0].id;
         for (hit, dir) in [
-            (Hit::Sword { crit: false }, Vec3::NAN),
-            (Hit::Sword { crit: false }, Vec3::ZERO),
+            (SWORD, Vec3::NAN),
+            (SWORD, Vec3::ZERO),
             (Hit::Arrow { draw: 1.0 }, Vec3::INFINITY),
             (Hit::Arrow { draw: f32::NAN }, Vec3::NEG_Z),
         ] {
@@ -2751,15 +2723,7 @@ mod tests {
     fn nothing_spawns_on_hardstone() {
         let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
         builder.set(IVec3::new(0, 60, 0), Block::Hardstone);
-        let map = crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            IVec2::ZERO,
-            Monsters::none(),
-            builder,
-        );
+        let map = crate::maps::test_map(builder, IVec2::ZERO);
         let world = World::generate(std::sync::Arc::new(map), IVec2::ZERO, 1);
         assert_eq!(spawn_feet(&world, 0, 0), None);
         assert!(spawn_feet(&world, 1, 0).is_some());
@@ -3035,14 +2999,9 @@ mod tests {
 
     /// 平地（地面 y = 60，脚站在 61），有网格的区块是 −3..=3（方块 x、z 在 −48..64）。
     fn flat_world() -> World {
-        let map = crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            IVec2::ZERO,
-            Monsters::none(),
+        let map = crate::maps::test_map(
             crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+            IVec2::ZERO,
         );
         World::generate(std::sync::Arc::new(map), IVec2::ZERO, 3)
     }

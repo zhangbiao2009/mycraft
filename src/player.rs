@@ -156,10 +156,10 @@ impl Player {
         self.running
     }
 
-    /// 正往下落（M14b）：在行走、活着、身体过了最高点往下掉。这时挥剑砍中是跳劈，伤害 1.5 倍。
-    /// 飞着的时候没有重力，不算。
+    /// 正往下落（M14b）：能挨打（在行走、活着，见 `vulnerable`）、身体过了最高点往下掉。
+    /// 这时挥剑砍中是跳劈，伤害 1.5 倍。飞着的时候没有重力，不算。
     pub fn falling(&self) -> bool {
-        self.mode == Mode::Walk && !self.health.is_dead() && self.body.falling()
+        self.vulnerable() && self.body.falling()
     }
 
     /// 走一步物理：`yaw` 是相机的水平转角，`dt` 是这一步的时长（秒）。
@@ -349,8 +349,8 @@ fn home_column(world: &World, id: u8) -> IVec2 {
 }
 
 /// `column` 这一列的中心，高度是 `y`。出生、复活都站在某一列的中心（M12a 起是地图定的那一列，
-/// M13 起是自己的那一列，见 `home_column`）。
-fn spawn_column(column: IVec2, y: f32) -> Vec3 {
+/// M13 起是自己的那一列，见 `home_column`）；刷怪点也从它那一列的中心出怪（`Mobs::nests`）。
+pub(crate) fn spawn_column(column: IVec2, y: f32) -> Vec3 {
     let center = column.as_vec2() + 0.5;
     Vec3::new(center.x, y, center.y)
 }
@@ -1344,15 +1344,7 @@ mod tests {
     fn flat_world(edit: impl FnOnce(&mut crate::maps::Builder)) -> World {
         let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
         edit(&mut builder);
-        let map = crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            IVec2::new(20, -7),
-            crate::maps::Monsters::none(),
-            builder,
-        );
+        let map = crate::maps::test_map(builder, IVec2::new(20, -7));
         World::generate(std::sync::Arc::new(map), IVec2::new(1, -1), 1)
     }
 

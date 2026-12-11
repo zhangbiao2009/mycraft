@@ -287,6 +287,20 @@ pub fn hills_with_seed(seed: u32) -> Arc<Map> {
     Arc::new(hills::with_seed(seed))
 }
 
+/// 测试用的地图：`builder` 里摆好的方块（地形、种子也在它里面），出生点 `spawn`，没有怪物。
+#[cfg(test)]
+pub fn test_map(builder: Builder, spawn: IVec2) -> Map {
+    Map::new(
+        "test",
+        "Test",
+        "A test map.",
+        1,
+        spawn,
+        Monsters::none(),
+        builder,
+    )
+}
+
 /// 测试里看一张地图生成出来是什么样：要哪一格就生成它所在的区块，生成过的记下来不再生成。
 #[cfg(test)]
 pub struct Probe<'a> {
@@ -330,6 +344,10 @@ impl<'a> Probe<'a> {
 mod tests {
     use super::*;
     use crate::goal::Goal;
+    use crate::world::block::Block;
+    use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, split_block_pos};
+    use crate::world::terrain;
+    use glam::{IVec2, IVec3};
 
     #[test]
     fn arena_and_castle_have_goals_and_the_others_do_not() {
@@ -338,23 +356,6 @@ mod tests {
         assert_eq!(goal("castle"), Some(Goal::Survive(300)));
         assert_eq!(goal("hills"), None);
         assert_eq!(goal("meadow"), None);
-    }
-    use crate::world::block::Block;
-    use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, split_block_pos};
-    use crate::world::terrain;
-    use glam::{IVec2, IVec3};
-
-    /// 一张测试用的平地地图：`builder` 里摆好的方块，出生点 `spawn`。
-    fn flat_map(builder: Builder, spawn: IVec2) -> Map {
-        Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            spawn,
-            Monsters::none(),
-            builder,
-        )
     }
 
     /// `hills` 就是原来的世界：同样的种子、同样的地形和树、出生点 (0, 0)。
@@ -376,7 +377,7 @@ mod tests {
     /// 平地：每一列都是 y = 60 的草，下面 3 层土，再往下是石头，上面是空气。
     #[test]
     fn flat_terrain_is_level() {
-        let map = flat_map(Builder::new(1, Terrain::Flat { height: 60 }), IVec2::ZERO);
+        let map = test_map(Builder::new(1, Terrain::Flat { height: 60 }), IVec2::ZERO);
         let chunk = map.generate_chunk(IVec2::new(2, -1));
         for z in 0..CHUNK_SIZE {
             for x in 0..CHUNK_SIZE {
@@ -395,7 +396,7 @@ mod tests {
     fn placed_blocks_cross_chunk_borders() {
         let mut builder = Builder::new(1, Terrain::Flat { height: 60 });
         builder.fill(IVec3::new(-2, 61, 5), IVec3::new(2, 61, 5), Block::Planks);
-        let map = flat_map(builder, IVec2::ZERO);
+        let map = test_map(builder, IVec2::ZERO);
         let left = map.generate_chunk(IVec2::new(-1, 0));
         let right = map.generate_chunk(IVec2::new(0, 0));
         for x in -2..=2 {
@@ -418,7 +419,7 @@ mod tests {
     fn placed_air_carves_the_terrain() {
         let mut builder = Builder::new(1, Terrain::Flat { height: 60 });
         builder.fill(IVec3::new(3, 58, 3), IVec3::new(4, 60, 4), Block::Air);
-        let map = flat_map(builder, IVec2::ZERO);
+        let map = test_map(builder, IVec2::ZERO);
         let chunk = map.generate_chunk(IVec2::ZERO);
         assert_eq!(chunk.get(IVec3::new(3, 58, 4)), Block::Air);
         assert_eq!(chunk.get(IVec3::new(4, 60, 3)), Block::Air);

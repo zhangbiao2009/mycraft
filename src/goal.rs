@@ -24,9 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mobs::Event;
 use crate::renderer::{GOLD, Line, RED};
-
-/// 多少个物理步是一秒（物理步长 `PHYSICS_DT` 是 1/60 秒，见 timestep.rs）。
-const STEPS_PER_SECOND: u32 = 60;
+use crate::timestep::STEPS_PER_SECOND;
 /// `YOU WIN!`、`YOU LOST` 的字多大：一个点画成 3 × 3 个单位（普通字 1，标题 2）。
 const BANNER_SIZE: u32 = 3;
 
@@ -56,8 +54,8 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// 大字写什么，什么颜色。
-    fn banner(self) -> (&'static str, [f32; 4]) {
+    /// 大字写什么，什么颜色。加入的一方的日志也写这几个字（见 net/mod.rs）。
+    pub(crate) fn banner(self) -> (&'static str, [f32; 4]) {
         match self {
             Outcome::Won => ("YOU WIN!", GOLD),
             Outcome::Lost => ("YOU LOST", RED),
@@ -104,7 +102,8 @@ impl Round {
     }
 
     /// 走了一个物理步：`events` 是怪物这一步发生的事，`all_dead` 是这一步走完时是不是所有人都死着。
-    /// 先数打倒的怪物，再看是不是输了，最后数时间。结束了以后进度不变（`all_dead` 还是记着）。
+    /// 先数进度（打倒了几个；守了几秒，大家刚好都死了的那一步不算），够了就赢，不够而大家刚都死了就输。
+    /// 结束了以后进度不变（`all_dead` 还是记着）。
     ///
     /// 输了以后又有人活着了（有人点左键复活了，或者有新的人加入，M14a）：这一局自己重新开始，
     /// 和按回车一样，返回 `true`，调用的一方把怪物清掉。别的时候返回 `false`。
@@ -119,24 +118,25 @@ impl Round {
             return false;
         }
         let target = self.goal.target();
-        if let Goal::Defeat(_) = self.goal {
-            // 有人打死了怪物：`Struck` 报的剩下的血是 0。剑、箭都走这里；炸死的是 `KilledByBlast`，不算。
-            let kills = events
-                .iter()
-                .filter(|event| matches!(event, Event::Struck { health: 0, .. }))
-                .count() as u32;
-            self.score.done = (self.score.done + kills).min(target);
+        match self.goal {
+            Goal::Defeat(_) => {
+                // 有人打死了怪物：`Struck` 报的剩下的血是 0。剑、箭都走这里；炸死的是 `KilledByBlast`，不算。
+                let kills = events
+                    .iter()
+                    .filter(|event| matches!(event, Event::Struck { health: 0, .. }))
+                    .count() as u32;
+                self.score.done = (self.score.done + kills).min(target);
+            }
+            Goal::Survive(_) if !became_all_dead => {
+                self.steps += 1;
+                self.score.done = self.steps / STEPS_PER_SECOND;
+            }
+            Goal::Survive(_) => {}
         }
         if self.score.done >= target {
             self.end(Outcome::Won);
         } else if became_all_dead {
             self.end(Outcome::Lost);
-        } else if let Goal::Survive(_) = self.goal {
-            self.steps += 1;
-            self.score.done = self.steps / STEPS_PER_SECOND;
-            if self.score.done >= target {
-                self.end(Outcome::Won);
-            }
         }
         false
     }
@@ -201,7 +201,6 @@ fn clock(seconds: u32) -> String {
 mod tests {
     use super::*;
     use crate::renderer::{GOLD, RED};
-    use crate::timestep::PHYSICS_DT;
     use glam::Vec3;
 
     /// `by` 号打死了一个怪物。
@@ -292,11 +291,6 @@ mod tests {
                 outcome: Some(Outcome::Won)
             }
         );
-    }
-
-    #[test]
-    fn steps_per_second_matches_the_physics_step() {
-        assert!((STEPS_PER_SECOND as f32 * PHYSICS_DT - 1.0).abs() < 1e-6);
     }
 
     #[test]

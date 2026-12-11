@@ -230,10 +230,10 @@ impl App {
     }
 }
 
-/// 开窗口（标题是 `title`），建好画它的渲染器。
-pub fn open_window(event_loop: &ActiveEventLoop, title: &str) -> Renderer {
+/// 开窗口，建好画它的渲染器。标题先写 mycraft；开始玩时 `show` 再写上地图的名字。
+pub fn open_window(event_loop: &ActiveEventLoop) -> Renderer {
     let attributes = Window::default_attributes()
-        .with_title(title)
+        .with_title(WINDOW_TITLE)
         .with_inner_size(WINDOW_SIZE);
     let window = Arc::new(
         event_loop
@@ -249,8 +249,7 @@ impl ApplicationHandler for App {
         if self.renderer.is_some() {
             return;
         }
-        let renderer = open_window(event_loop, &window_title(self.world.map()));
-        self.show(renderer);
+        self.show(open_window(event_loop));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -444,7 +443,7 @@ impl ApplicationHandler for App {
                     }
                     // 再来一局（M12d）：只有主机（和一个人玩）说了算，和 F5 一样。
                     KeyCode::Enter | KeyCode::NumpadEnter
-                        if self.session.is_guest() && self.world.map().goal.is_some() =>
+                        if !self.session.runs_mobs() && self.world.map().goal.is_some() =>
                     {
                         log::info!("A new round is started by the host");
                     }
@@ -1197,18 +1196,12 @@ mod tests {
         }
     }
 
-    /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）。
     /// 存档里的改动先放进世界，再算出生点（M12b）：存档在出生点那一列盖了两格木板，人站在木板上面。
     #[test]
     fn saved_edits_are_in_the_world_before_the_spawn() {
-        let map = crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            glam::IVec2::ZERO,
-            crate::maps::Monsters::none(),
+        let map = crate::maps::test_map(
             crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+            glam::IVec2::ZERO,
         );
         let pillar = [61, 62].map(|y| BlockChange {
             pos: IVec3::new(0, y, 0),
@@ -1238,14 +1231,9 @@ mod tests {
     fn autosave_runs_while_the_window_is_hidden() {
         let dir = std::env::temp_dir().join(format!("mycraft-app-idle-{}", std::process::id()));
         let saves = crate::save::Saves::new(dir.clone());
-        let map = Arc::new(crate::maps::Map::new(
-            "test",
-            "Test",
-            "A test map.",
-            1,
-            glam::IVec2::ZERO,
-            crate::maps::Monsters::none(),
+        let map = Arc::new(crate::maps::test_map(
             crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+            glam::IVec2::ZERO,
         ));
         let mut world = start_world(Arc::clone(&map), Vec::new());
         let start = Instant::now();
@@ -1278,6 +1266,7 @@ mod tests {
         assert_eq!(window_title(&arena), "mycraft · Arena");
     }
 
+    /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）。
     #[test]
     fn strikes_are_checked_from_the_striker_s_latest_eye() {
         let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());

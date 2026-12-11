@@ -24,10 +24,11 @@ use winit::keyboard::KeyCode;
 use crate::maps::Map;
 use crate::renderer::{GOLD, GREY, Line, WHITE};
 
-/// 选好了：玩哪张地图，要不要从头开始（`--new`）。
+/// 选好了：玩哪张地图，要不要从头开始（`--new`），当不当主机（启动时带了 `--host`）。
 pub struct Choice {
     pub map: Arc<Map>,
     pub new: bool,
+    pub host: bool,
 }
 
 /// 按了一个键以后。
@@ -49,8 +50,7 @@ const SAVED_COLUMN: usize = ABOUT_COLUMN + ABOUT_WIDTH + 2;
 /// 选地图的画面现在的样子。
 pub struct Menu {
     /// 所有的地图（按 `maps::MAPS` 的顺序），和每张有没有存档。
-    maps: Vec<Arc<Map>>,
-    saved: Vec<bool>,
+    maps: Vec<(Arc<Map>, bool)>,
     /// 选着第几张。
     selected: usize,
     /// 在问"这张地图有存档，接着玩还是从头开始"。
@@ -60,12 +60,10 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// `saved[i]`：第 i 张地图有没有存档。一开始选着第一张。
-    pub fn new(maps: Vec<Arc<Map>>, saved: Vec<bool>, host: bool) -> Menu {
-        assert_eq!(maps.len(), saved.len(), "one saved flag per map");
+    /// `maps`：每张地图，和它有没有存档。一开始选着第一张。
+    pub fn new(maps: Vec<(Arc<Map>, bool)>, host: bool) -> Menu {
         Menu {
             maps,
-            saved,
             selected: 0,
             asking: false,
             host,
@@ -96,7 +94,7 @@ impl Menu {
                 self.selected = (self.selected + 1) % count;
                 Press::Changed
             }
-            KeyCode::Enter | KeyCode::NumpadEnter if self.saved[self.selected] => {
+            KeyCode::Enter | KeyCode::NumpadEnter if self.maps[self.selected].1 => {
                 self.asking = true;
                 Press::Changed
             }
@@ -114,8 +112,9 @@ impl Menu {
 
     fn choose(&self, new: bool) -> Press {
         Press::Chosen(Choice {
-            map: Arc::clone(&self.maps[self.selected]),
+            map: Arc::clone(&self.maps[self.selected].0),
             new,
+            host: self.host,
         })
     }
 
@@ -123,7 +122,7 @@ impl Menu {
     pub fn lines(&self) -> Vec<Line> {
         let mut lines = vec![Line::new("MYCRAFT").big().centered(), Line::new("")];
         if self.asking {
-            let name = self.maps[self.selected].name;
+            let name = self.maps[self.selected].0.name;
             lines.extend([
                 Line::new(format!("{name} has a save.")),
                 Line::new(""),
@@ -139,7 +138,7 @@ impl Menu {
             "Choose a map"
         }));
         lines.push(Line::new(""));
-        for (index, map) in self.maps.iter().enumerate() {
+        for (index, (map, saved)) in self.maps.iter().enumerate() {
             let chosen = index == self.selected;
             let marker = if chosen { '>' } else { ' ' };
             let color = if chosen { GOLD } else { WHITE };
@@ -150,7 +149,7 @@ impl Menu {
                 map.name,
                 about.next().unwrap_or_default()
             );
-            if self.saved[index] {
+            if *saved {
                 first = format!("{first:<SAVED_COLUMN$}saved");
             }
             lines.push(Line::new(first).color(color));
@@ -243,12 +242,11 @@ mod tests {
     fn menu(host: bool) -> Menu {
         Menu::new(
             vec![
-                map("hills", "Hills", "Rolling hills."),
-                map("arena", "Arena", "A walled arena."),
-                map("castle", "Castle", "Hold the castle."),
-                map("meadow", "Meadow", "A quiet meadow."),
+                (map("hills", "Hills", "Rolling hills."), false),
+                (map("arena", "Arena", "A walled arena."), true),
+                (map("castle", "Castle", "Hold the castle."), false),
+                (map("meadow", "Meadow", "A quiet meadow."), false),
             ],
-            vec![false, true, false, false],
             host,
         )
     }
@@ -438,7 +436,7 @@ mod tests {
         const LONG: &str = "Twenty words of about text that go on and on, much longer than the \
                             menu is wide, so they have to wrap twice.";
         assert!(LONG.len() >= 100);
-        let menu = Menu::new(vec![map("long", "Long", LONG)], vec![true], false);
+        let menu = Menu::new(vec![(map("long", "Long", LONG), true)], false);
         let shown = texts(&menu);
         let first = shown
             .iter()
@@ -456,12 +454,11 @@ mod tests {
             })
             .collect();
         assert_eq!(rebuilt.join(" "), LONG);
-        let real: Vec<Arc<Map>> = crate::maps::MAPS
+        let real = crate::maps::MAPS
             .iter()
-            .map(|info| Arc::new((info.build)()))
+            .map(|info| (Arc::new((info.build)()), true))
             .collect();
-        let saved = vec![true; real.len()];
-        for menu in [menu, Menu::new(real, saved, true)] {
+        for menu in [menu, Menu::new(real, true)] {
             for text in texts(&menu) {
                 assert!(text.len() <= MENU_WIDTH, "{text:?} is {} long", text.len());
             }

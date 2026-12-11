@@ -4,6 +4,7 @@ use glam::IVec2;
 
 use crate::hash::hash;
 use crate::maps::{Builder, Map, Monsters, Terrain};
+use crate::world::terrain::trunk_height;
 
 pub const ID: &str = "meadow";
 const SEED: u32 = 13;
@@ -22,9 +23,12 @@ pub fn build() -> Map {
     let mut trunks: Vec<IVec2> = Vec::new();
     for z in -REACH..=REACH {
         for x in -REACH..=REACH {
-            let h = hash(SEED ^ TREE_SALT, x, z);
+            // 树干 4–6 格，和地形里的树一样从哈希里取。
+            let Some(trunk) = trunk_height(hash(SEED ^ TREE_SALT, x, z), TREE_CHANCE) else {
+                continue;
+            };
             let near_spawn = x.abs().max(z.abs()) <= CLEAR;
-            if !h.is_multiple_of(TREE_CHANCE) || near_spawn {
+            if near_spawn {
                 continue;
             }
             let here = IVec2::new(x, z);
@@ -35,8 +39,7 @@ pub fn build() -> Map {
                 continue;
             }
             trunks.push(here);
-            // 树干 4–6 格，和地形里的树一样从哈希里取。
-            builder.tree(x, z, 4 + (h / TREE_CHANCE % 3) as i32);
+            builder.tree(x, z, trunk);
         }
     }
     Map::new(

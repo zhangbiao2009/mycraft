@@ -361,7 +361,7 @@ fn rename(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maps::{Builder, Monsters, Terrain};
+    use crate::maps::{Builder, Terrain};
     use crate::world::World;
     use crate::world::block::Block;
     use glam::{IVec2, IVec3};
@@ -401,15 +401,11 @@ mod tests {
 
     /// 一张测试用的平地地图，`revision` 是 2。
     fn map(id: &'static str) -> Map {
-        Map::new(
-            id,
-            "Test",
-            "A test map.",
-            2,
-            IVec2::ZERO,
-            Monsters::none(),
-            Builder::new(1, Terrain::Flat { height: 60 }),
-        )
+        let mut map =
+            crate::maps::test_map(Builder::new(1, Terrain::Flat { height: 60 }), IVec2::ZERO);
+        map.id = id;
+        map.revision = 2;
+        map
     }
 
     fn dig(x: i32) -> BlockChange {
