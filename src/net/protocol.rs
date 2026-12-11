@@ -56,7 +56,8 @@ use crate::world::BlockChange;
 /// 4：M11d 加了"我打中了几号"（`ToHost::Strike`），发生的事里加了谁打中了怪物（`Event::Struck`）。
 /// 5：M11e 人的样子里加了站没站在地上、还剩多少血（别人的脚步声、"哎"一声），
 ///    加了"我挥了一下剑、射了一支箭"（`ToHost::Act`、`ToGuest::Act`）。
-pub const NET_VERSION: u32 = 5;
+/// 6：M12a 欢迎里带地图的 id 和 revision，不再带种子；加了硬石。
+pub const NET_VERSION: u32 = 6;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -130,9 +131,15 @@ pub enum ToHost {
 /// 主机发给加入的一方的消息（变体的顺序同样不能改）。
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToGuest {
-    /// 握手成功：你是几号，世界种子是多少（加入的一方用它生成同样的地形），
+    /// 握手成功：你是几号，玩哪张地图（`map` 是它的 `id`，`revision` 是它的样子改到第几版，
+    /// 加入的一方用它们在自己那边找到同一张地图，M12a），
     /// 紧接着补发的以前的改动一共几格（`earlier`，见 spec「方块（M11b）」"后加入的人"）。
-    Welcome { id: u8, seed: u32, earlier: u32 },
+    Welcome {
+        id: u8,
+        map: String,
+        revision: u32,
+        earlier: u32,
+    },
     /// 握手失败，连接随后断开。
     Refused(Refusal),
     /// 大家的样子：除了收的这个人以外，每个报过状态的人（编号，最新的状态）。
@@ -345,7 +352,8 @@ mod tests {
         for msg in [
             ToGuest::Welcome {
                 id: 2,
-                seed: 2026,
+                map: "castle".into(),
+                revision: 3,
                 earlier: 5000,
             },
             ToGuest::Refused(Refusal::WrongVersion { host: 7 }),

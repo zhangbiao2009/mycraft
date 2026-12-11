@@ -262,14 +262,16 @@ mod tests {
 
         host.send(ToGuest::Welcome {
             id: 1,
-            seed: 9,
+            map: "arena".into(),
+            revision: 1,
             earlier: 0,
         });
         assert_eq!(
             next(&guest).unwrap().msg,
             ToGuest::Welcome {
                 id: 1,
-                seed: 9,
+                map: "arena".into(),
+                revision: 1,
                 earlier: 0
             }
         );

@@ -57,10 +57,13 @@
 //! ## 启动的顺序（main.rs）
 //!
 //! 1. 看启动参数（`parse_args`）：不加参数一个人玩，`--host` 当主机，`--join` 加入；
+//!    一个人玩和当主机可以用 `--map ID` 选地图（M12a），不选就是 `hills`；
 //! 2. 主机：绑好 TCP、UDP 41730（`Session::host`）；后台一个线程等人连进来、握手，
 //!    另一个线程回答"主机在哪"（find.rs）；
-//! 3. 加入的一方：先找主机（find.rs），连上、握手（`Session::connect`），拿到自己的编号和世界种子，
-//!    然后才打开窗口、用这个种子生成世界：地形和主机的一模一样；
+//! 3. 加入的一方：先找主机（find.rs），连上、握手（`Session::connect`），拿到自己的编号和地图的
+//!    `id`、`revision`（M12a），在自己这边找到同一张地图，然后才打开窗口、生成世界：
+//!    地形、建筑和主机的一模一样。这边没有这张地图（`id` 不认识、`revision` 不一样，
+//!    就是两边的游戏版本不一样）就加入失败；
 //! 4. 游戏里每个物理步调一次 `step`（每 3 步发一次自己的样子），每帧调一次 `poll`（收消息、
 //!    安排新来的人、发现谁走了，返回要改的方块）和 `figures`（画别人）。
 //!
@@ -82,6 +85,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,6 +93,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::combat::Sword;
+use crate::maps::{self, Map, MapInfo};
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::remote::Remote;
 use crate::mobs::{self, Aim, Event, Hit, Mobs, Strike, Swing};
@@ -116,7 +121,7 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 连主机、握手最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 启动参数写错时日志里的那一行。
-pub const USAGE: &str = "usage: mycraft [--host | --join [ADDRESS[:PORT]]]";
+pub const USAGE: &str = "usage: mycraft [--map ID] [--host] | mycraft --join [ADDRESS[:PORT]]";
 
 /// 怎么玩：启动参数决定。
 #[derive(Debug, PartialEq)]
@@ -129,20 +134,47 @@ pub enum Mode {
     Join(Option<SocketAddr>),
 }
 
-/// 看启动参数（不含程序名）：`--host`、`--join`、`--join 地址[:端口]`，或者什么都不加。
+/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`，用 `hills`；加入的人一定是 `None`）。
+pub struct Start {
+    pub mode: Mode,
+    pub map: Option<&'static MapInfo>,
+}
+
+/// 看启动参数（不含程序名）：`--host`、`--join`、`--join 地址[:端口]`，或者什么都不加；
+/// 一个人玩和当主机还可以加一个 `--map ID`，写在前面、后面都行。
 /// 写错了是 `Err`，里面是给日志的一行话。
-pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Mode, String> {
+pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, String> {
     let args: Vec<String> = args.into_iter().collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
-        [] => Ok(Mode::Alone),
-        ["--host"] => Ok(Mode::Host),
-        ["--join"] => Ok(Mode::Join(None)),
+    let mut rest: Vec<&str> = args.iter().map(String::as_str).collect();
+    // 先把 `--map ID` 拿出来（只能有一个），剩下的和以前一样看。
+    let map = match rest.iter().position(|&arg| arg == "--map") {
+        None => None,
+        Some(i) => {
+            let id = *rest.get(i + 1).ok_or_else(|| USAGE.to_string())?;
+            rest.drain(i..=i + 1);
+            if rest.contains(&"--map") {
+                return Err(USAGE.to_string());
+            }
+            let info = maps::find(id)
+                .ok_or_else(|| format!("no map called {id}; the maps are: {}", maps::ids()))?;
+            Some(info)
+        }
+    };
+    let mode = match rest[..] {
+        [] => Mode::Alone,
+        ["--host"] => Mode::Host,
+        ["--join"] => Mode::Join(None),
         ["--join", address] => parse_address(address)
             .map(|addr| Mode::Join(Some(addr)))
-            .ok_or_else(|| format!("not an address: {address}; {USAGE}")),
-        _ => Err(USAGE.to_string()),
+            .ok_or_else(|| format!("not an address: {address}; {USAGE}"))?,
+        _ => return Err(USAGE.to_string()),
+    };
+    if map.is_some() && matches!(mode, Mode::Join(_)) {
+        return Err(format!(
+            "--map does not go with --join: a guest plays the host's map; {USAGE}"
+        ));
     }
+    Ok(Start { mode, map })
 }
 
 /// `192.168.1.5`（用游戏的端口）或者 `192.168.1.5:5000`。
@@ -165,6 +197,8 @@ pub enum JoinError {
     Refused(Refusal),
     /// 握手时主机发来了不该发的东西。
     Unexpected,
+    /// 主机玩的地图这边没有：`id` 不认识，或者 `revision` 不一样（两边的游戏版本不一样，M12a）。
+    UnknownMap { id: String, revision: u32 },
 }
 
 impl From<io::Error> for JoinError {
@@ -185,8 +219,22 @@ impl fmt::Display for JoinError {
             JoinError::Io(err) => write!(f, "could not join the host: {err}"),
             JoinError::Refused(why) => write!(f, "the host turned us away: {why}"),
             JoinError::Unexpected => write!(f, "the host sent something unexpected while joining"),
+            JoinError::UnknownMap { id, revision } => write!(
+                f,
+                "the host plays map '{id}' (revision {revision}), which this game doesn't have; \
+                 update the game"
+            ),
         }
     }
+}
+
+/// 主机"欢迎"里说的地图（`id` 和 `revision`）在这边做出来；这边没有、或者样子不一样就是
+/// `UnknownMap`。先比 `revision` 再补收改动：对不上的话那些改动放在别的样子上也是乱的。
+fn same_map(id: String, revision: u32) -> Result<Map, JoinError> {
+    maps::find(&id)
+        .map(|info| (info.build)())
+        .filter(|map| map.revision == revision)
+        .ok_or(JoinError::UnknownMap { id, revision })
 }
 
 /// 主机要的两个端口：TCP 等人连进来，UDP 回答"主机在哪"。有一个被占用（比如这台电脑上
@@ -195,11 +243,12 @@ fn bind_host(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
     Ok((TcpListener::bind(addr)?, UdpSocket::bind(addr)?))
 }
 
-/// 联机在主线程上的这一头：我是几号、世界种子，和别人的样子。
+/// 联机在主线程上的这一头：我是几号、玩哪张地图，和别人的样子。
 /// 所有方法都不等网络（网络在 link.rs 的后台线程上），可以每帧调用。
 pub struct Session {
     me: u8,
-    seed: u32,
+    /// 玩哪张地图：一个人玩和主机用自己选的，加入的一方用主机的（M12a）。
+    map: Arc<Map>,
     /// 调了几次 `step`：每 `SEND_EVERY` 次报一次样子。
     steps: u32,
     /// 我最新的样子：游戏停住时 `idle` 接着报它（人站着不动）。
@@ -259,18 +308,18 @@ struct Guest {
 
 impl Session {
     /// 一个人玩：0 号，什么网络都不碰。
-    pub fn alone(seed: u32) -> Session {
-        Session::with_role(0, seed, Role::Alone)
+    pub fn alone(map: Arc<Map>) -> Session {
+        Session::with_role(0, map, Role::Alone)
     }
 
     /// 当主机：在所有网卡的 41730 端口上等人（TCP）、回答"主机在哪"（UDP）。
-    pub fn host(seed: u32) -> io::Result<Session> {
+    pub fn host(map: Arc<Map>) -> io::Result<Session> {
         let (listener, finder) = bind_host(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT)))?;
-        Session::host_on(seed, listener, finder)
+        Session::host_on(map, listener, finder)
     }
 
     /// 用绑好的两个端口当主机（测试里用本机的随机端口）。
-    pub fn host_on(seed: u32, listener: TcpListener, finder: UdpSocket) -> io::Result<Session> {
+    pub fn host_on(map: Arc<Map>, listener: TcpListener, finder: UdpSocket) -> io::Result<Session> {
         let port = listener.local_addr()?.port();
         let answerer = Answerer::start(finder, port)?;
         let (arrived, arrivals) = mpsc::channel();
@@ -288,7 +337,7 @@ impl Session {
             strikes: Vec::new(),
             acts: Acts::default(),
         };
-        Ok(Session::with_role(0, seed, Role::Host(Box::new(host))))
+        Ok(Session::with_role(0, map, Role::Host(Box::new(host))))
     }
 
     /// 加入：没给地址就先在局域网里找主机（最多 10 秒），然后连上、握手。
@@ -323,9 +372,13 @@ impl Session {
         });
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         match answer(&link, deadline)? {
-            ToGuest::Welcome { id, seed, earlier }
-                if (1..MAX_PLAYERS).contains(&usize::from(id)) =>
-            {
+            ToGuest::Welcome {
+                id,
+                map,
+                revision,
+                earlier,
+            } if (1..MAX_PLAYERS).contains(&usize::from(id)) => {
+                let map = same_map(map, revision)?;
                 let caught_up = catch_up(&link, earlier, deadline)?;
                 log::info!("Joined as player {id} ({earlier} earlier block changes)");
                 let guest = Guest {
@@ -335,17 +388,17 @@ impl Session {
                     mobs: Remote::default(),
                     acts: Acts::default(),
                 };
-                Ok(Session::with_role(id, seed, Role::Guest(guest)))
+                Ok(Session::with_role(id, Arc::new(map), Role::Guest(guest)))
             }
             ToGuest::Refused(why) => Err(JoinError::Refused(why)),
             _ => Err(JoinError::Unexpected),
         }
     }
 
-    fn with_role(me: u8, seed: u32, role: Role) -> Session {
+    fn with_role(me: u8, map: Arc<Map>, role: Role) -> Session {
         Session {
             me,
-            seed,
+            map,
             steps: 0,
             last: None,
             idle_due: Instant::now(),
@@ -363,9 +416,9 @@ impl Session {
         JACKETS[usize::from(self.me)]
     }
 
-    /// 世界种子：加入的一方用主机的。
-    pub fn seed(&self) -> u32 {
-        self.seed
+    /// 玩哪张地图：加入的一方用主机的。
+    pub fn map(&self) -> &Arc<Map> {
+        &self.map
     }
 
     /// 每个物理步调一次，`me` 是我这一步走完的样子。每 3 步：加入的一方把它报给主机；
@@ -528,7 +581,7 @@ impl Session {
         let mut edits = Vec::new();
         match &mut self.role {
             Role::Alone => {}
-            Role::Host(host) => host.poll(self.seed, world, &mut edits),
+            Role::Host(host) => host.poll(&self.map, world, &mut edits),
             Role::Guest(guest) => {
                 if !guest.poll(&mut edits) {
                     log::warn!("Lost the connection to the host; playing alone");
@@ -672,9 +725,9 @@ impl Host {
     ///
     /// 想改的方块按收到的先后排（不管是谁的）：两个人这一帧都想改同一格时，后到的算数，
     /// 每个人的世界都按主机收到的先后顺序改（见 spec「方块（M11b）」）。
-    fn poll(&mut self, seed: u32, world: &World, edits: &mut Vec<Edits>) {
+    fn poll(&mut self, map: &Map, world: &World, edits: &mut Vec<Edits>) {
         while let Ok(link) = self.arrivals.try_recv() {
-            self.seat(link, seed, world);
+            self.seat(link, map, world);
         }
         let mut asked = Vec::new();
         let mut struck = Vec::new();
@@ -741,14 +794,15 @@ impl Host {
 
     /// 安排一个握手通过的人。坐下以后先补发以前所有的改动（改动清单里每一格最后是什么），
     /// 之后主机再改的，`share` 会发给他：一格也不会漏，也不会重复。
-    fn seat(&mut self, link: Link<ToGuest, ToHost>, seed: u32, world: &World) {
+    fn seat(&mut self, link: Link<ToGuest, ToHost>, map: &Map, world: &World) {
         match self.seats.iter().position(Option::is_none) {
             Some(i) => {
                 let id = seat_id(i);
                 let earlier: Vec<BlockChange> = world.edits().collect();
                 link.send(ToGuest::Welcome {
                     id,
-                    seed,
+                    map: map.id.to_string(),
+                    revision: map.revision,
                     earlier: earlier.len() as u32,
                 });
                 for batch in earlier.chunks(CATCH_UP_BATCH) {
@@ -946,30 +1000,78 @@ mod tests {
 
     /// 没有改动的世界：只是给 `poll` 用的（后加入的人补发的改动从这里来）。
     fn no_edits() -> World {
-        World::new(77)
+        World::new(crate::maps::hills_with_seed(77))
     }
 
-    fn args(list: &[&str]) -> Result<Mode, String> {
+    /// 看启动参数，交出怎么玩和选了哪张地图的 id（没选是 `None`）。
+    fn args(list: &[&str]) -> Result<(Mode, Option<&'static str>), String> {
         parse_args(list.iter().map(|arg| arg.to_string()))
+            .map(|start| (start.mode, start.map.map(|info| info.id)))
+    }
+
+    /// 本机的一张地图（`id` 一定有）。
+    fn map(id: &str) -> Arc<Map> {
+        Arc::new((crate::maps::find(id).unwrap().build)())
     }
 
     #[test]
     fn no_arguments_is_alone() {
-        assert_eq!(args(&[]), Ok(Mode::Alone));
+        assert_eq!(args(&[]), Ok((Mode::Alone, None)));
     }
 
     #[test]
     fn host_and_join() {
-        assert_eq!(args(&["--host"]), Ok(Mode::Host));
-        assert_eq!(args(&["--join"]), Ok(Mode::Join(None)));
+        assert_eq!(args(&["--host"]), Ok((Mode::Host, None)));
+        assert_eq!(args(&["--join"]), Ok((Mode::Join(None), None)));
         assert_eq!(
             args(&["--join", "192.168.1.5"]),
-            Ok(Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], PORT)))))
+            Ok((
+                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], PORT)))),
+                None
+            ))
         );
         assert_eq!(
             args(&["--join", "192.168.1.5:5000"]),
-            Ok(Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], 5000)))))
+            Ok((
+                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], 5000)))),
+                None
+            ))
         );
+    }
+
+    /// `--map` 选地图：一个人玩、当主机都行，写在 `--host` 前面、后面都行。
+    #[test]
+    fn map_chooses_the_map() {
+        assert_eq!(args(&["--map", "arena"]), Ok((Mode::Alone, Some("arena"))));
+        assert_eq!(
+            args(&["--host", "--map", "castle"]),
+            Ok((Mode::Host, Some("castle")))
+        );
+        assert_eq!(
+            args(&["--map", "castle", "--host"]),
+            Ok((Mode::Host, Some("castle")))
+        );
+    }
+
+    /// 没有的地图：说清楚有哪些。
+    #[test]
+    fn an_unknown_map_lists_the_maps() {
+        let err = args(&["--map", "nosuch"]).unwrap_err();
+        assert!(err.contains("no map called nosuch"), "{err}");
+        assert!(err.contains(&crate::maps::ids()), "{err}");
+    }
+
+    /// 加入的人玩主机的地图，自己不能选；`--map` 后面没写、写了两次也不行。
+    #[test]
+    fn map_does_not_go_with_join() {
+        for wrong in [
+            &["--join", "--map", "arena"][..],
+            &["--map", "arena", "--join", "1.2.3.4"],
+            &["--map"],
+            &["--map", "arena", "--map", "castle"],
+        ] {
+            assert!(args(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
@@ -986,10 +1088,14 @@ mod tests {
 
     #[test]
     fn alone_nothing_is_networked() {
-        let mut alone = Session::alone(5);
-        assert_eq!((alone.me, alone.seed()), (0, 5));
+        let mut alone = Session::alone(map("arena"));
+        assert_eq!((alone.me, alone.map().id), (0, "arena"));
         for _ in 0..3 {
-            alone.step(state_at(1.0), &Mobs::new(1), &[]);
+            alone.step(
+                state_at(1.0),
+                &Mobs::new(1, crate::maps::Monsters::hills()),
+                &[],
+            );
         }
         assert!(alone.poll(&no_edits()).is_empty());
         let mut out = Vec::new();
@@ -1016,12 +1122,12 @@ mod tests {
         }
     }
 
-    /// 本机 127.0.0.1 上的主机，和它的 TCP 地址。
-    fn host_for_test(seed: u32) -> (Session, SocketAddr) {
+    /// 本机 127.0.0.1 上玩地图 `id` 的主机，和它的 TCP 地址。
+    fn host_for_test(id: &str) -> (Session, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let finder = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        (Session::host_on(seed, listener, finder).unwrap(), addr)
+        (Session::host_on(map(id), listener, finder).unwrap(), addr)
     }
 
     /// 在另一个线程里连主机；主机这边一直 poll（安排座位、回"欢迎"），直到连上或者被拒绝。
@@ -1101,7 +1207,7 @@ mod tests {
 
     fn steps(session: &mut Session, state: PlayerState) {
         for _ in 0..SEND_EVERY {
-            session.step(state, &Mobs::new(1), &[]);
+            session.step(state, &Mobs::new(1, crate::maps::Monsters::hills()), &[]);
         }
     }
 
@@ -1109,9 +1215,9 @@ mod tests {
 
     #[test]
     fn the_host_sends_mob_frames_to_guests() {
-        let (mut host, addr) = host_for_test(5);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
-        let mut mobs = Mobs::new(1);
+        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         let lit = Event::Lit(Vec3::new(1.0, 65.0, 2.0));
         let hurt = Event::Hurt {
@@ -1151,9 +1257,9 @@ mod tests {
     /// 主机有一只 0 号泥巴人（脚在 (3, 70, 5)），加入的人已经画着它了：
     /// (主机, 主机的怪物, 加入的人, 画它的时刻)。
     fn guest_sees_a_mudling() -> (Session, Mobs, Session, Instant) {
-        let (mut host, addr) = host_for_test(5);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
-        let mut mobs = Mobs::new(1);
+        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         for _ in 0..3 {
             host.step(state_at(0.0), &mobs, &[]);
@@ -1167,7 +1273,7 @@ mod tests {
 
     /// 加入的人自己的 `Mobs`：从来不走、一直是空的（怪物在主机上），挥剑、射箭都不碰它。
     fn not_run() -> Mobs {
-        Mobs::new(1)
+        Mobs::new(1, crate::maps::Monsters::hills())
     }
 
     /// 主机等到收到第一个"打中了"，返回这一次收到的全部。
@@ -1303,14 +1409,14 @@ mod tests {
     /// 记在自己（还是 1 号）名下，什么也不发。
     #[test]
     fn a_guest_that_lost_the_host_fights_its_own_mobs() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         drop(host);
         until(|| {
             guest.poll(&no_edits());
             matches!(guest.role, Role::Alone)
         });
-        let mut own = Mobs::new(1);
+        let mut own = Mobs::new(1, crate::maps::Monsters::hills());
         own.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         let now = Instant::now();
         let mut sword = Sword::default();
@@ -1332,8 +1438,8 @@ mod tests {
 
     #[test]
     fn only_the_host_and_alone_run_mobs() {
-        assert!(Session::alone(1).runs_mobs());
-        let (mut host, addr) = host_for_test(5);
+        assert!(Session::alone(map("hills")).runs_mobs());
+        let (mut host, addr) = host_for_test("hills");
         assert!(host.runs_mobs());
         let mut guest = join_test(&mut host, addr).unwrap();
         assert!(!guest.runs_mobs());
@@ -1347,7 +1453,7 @@ mod tests {
 
     #[test]
     fn remote_players_are_the_guests_latest_states() {
-        let (mut host, addr) = host_for_test(5);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         let dead = PlayerState {
             alive: false,
@@ -1360,21 +1466,22 @@ mod tests {
             host.remote_players() == [(1, dead)]
         });
         assert!(guest.remote_players().is_empty());
-        assert!(Session::alone(1).remote_players().is_empty());
+        assert!(Session::alone(map("hills")).remote_players().is_empty());
     }
 
     #[test]
-    fn a_guest_gets_the_next_id_and_the_seed() {
-        let (mut host, addr) = host_for_test(77);
+    fn a_guest_gets_the_next_id_and_the_hosts_map() {
+        let (mut host, addr) = host_for_test("arena");
         let first = join_test(&mut host, addr).unwrap();
-        assert_eq!((first.me, first.seed()), (1, 77));
+        assert_eq!((first.me, first.map().id), (1, "arena"));
+        assert_eq!(first.map().revision, host.map().revision);
         let second = join_test(&mut host, addr).unwrap();
         assert_eq!(second.me, 2);
     }
 
     #[test]
     fn a_fifth_player_is_turned_away() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let _guests: Vec<_> = (0..MAX_PLAYERS - 1)
             .map(|_| join_test(&mut host, addr).unwrap())
             .collect();
@@ -1388,7 +1495,7 @@ mod tests {
 
     #[test]
     fn a_wrong_version_is_turned_away() {
-        let (_host, addr) = host_for_test(77);
+        let (_host, addr) = host_for_test("hills");
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1410,7 +1517,7 @@ mod tests {
 
     #[test]
     fn the_guest_sees_the_host_walk() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         // 加入的一方还没报过状态：主机这边没人可画。
         let mut out = Vec::new();
@@ -1425,7 +1532,7 @@ mod tests {
 
     /// 主机和两个加入的人：1 号报了一次样子，主机转了一次"大家的样子"，2 号看见了 0 号和 1 号。
     fn two_guests() -> (Session, SocketAddr, Session, Session) {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut first = join_test(&mut host, addr).unwrap();
         let mut second = join_test(&mut host, addr).unwrap();
         steps(&mut first, state_at(1.0));
@@ -1485,7 +1592,7 @@ mod tests {
 
     #[test]
     fn acting_alone_does_nothing() {
-        let mut alone = Session::alone(1);
+        let mut alone = Session::alone(map("hills"));
         alone.act(swing_at(0.0));
         assert_eq!(alone.take_acts(Instant::now() + DELAY), []);
     }
@@ -1540,7 +1647,7 @@ mod tests {
 
     #[test]
     fn a_hidden_host_still_seats_a_new_player() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let joining = thread::spawn(move || Session::connect(addr));
         until(|| {
             hidden(&mut host);
@@ -1551,7 +1658,7 @@ mod tests {
 
     #[test]
     fn losing_the_host_leaves_the_guest_alone() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         steps(&mut host, state_at(0.0));
         sees(&mut guest, &[0]);
@@ -1572,16 +1679,16 @@ mod tests {
     fn alone_and_the_host_decide_blocks_themselves() {
         let edits = Edits::one(dig(1));
         assert_eq!(
-            Session::alone(5).propose(edits.clone()),
+            Session::alone(map("hills")).propose(edits.clone()),
             Some(edits.clone())
         );
-        let (host, _) = host_for_test(77);
+        let (host, _) = host_for_test("hills");
         assert_eq!(host.propose(edits.clone()), Some(edits));
     }
 
     #[test]
     fn a_guest_asks_the_host_instead_of_changing_blocks() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let guest = join_test(&mut host, addr).unwrap();
         let (first, second) = (Edits::one(dig(1)), Edits::quiet(vec![dig(2), dig(3)]));
         assert_eq!(guest.propose(first.clone()), None);
@@ -1618,7 +1725,7 @@ mod tests {
         let mut world = no_edits();
         world.set_block(IVec3::new(1, 60, 0), Block::Air);
         world.set_block(IVec3::new(-40, 61, 9), Block::Planks);
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_into(&mut host, addr, &world).unwrap();
         let got = edits_from(&mut guest, 1);
         assert_eq!(got.len(), 1);
@@ -1633,7 +1740,7 @@ mod tests {
         for x in 0..5000 {
             world.set_block(IVec3::new(x, 60, 0), Block::Stone);
         }
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_into(&mut host, addr, &world).unwrap();
         let got = edits_from(&mut guest, 2);
         let sizes: Vec<usize> = got.iter().map(|edits| edits.changes.len()).collect();
@@ -1643,7 +1750,7 @@ mod tests {
 
     #[test]
     fn a_guest_that_lost_the_host_decides_blocks_itself() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         drop(host);
         until(|| {
@@ -1657,7 +1764,7 @@ mod tests {
     /// 放方块时挡路的别人：按这一帧画他的位置（晚 0.1 秒的那个）。
     #[test]
     fn others_feet_are_where_they_are_drawn() {
-        let (mut host, addr) = host_for_test(77);
+        let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
         assert!(guest.others_feet(Instant::now()).is_empty());
         steps(&mut host, state_at(5.0));
@@ -1704,7 +1811,8 @@ mod tests {
             vec![
                 ToGuest::Welcome {
                     id: 1,
-                    seed: 1,
+                    map: "hills".into(),
+                    revision: 1,
                     earlier: 2,
                 },
                 ToGuest::Blocks(Edits::quiet(vec![dig(1)])),
@@ -1724,7 +1832,8 @@ mod tests {
     fn a_catch_up_that_never_finishes_fails_the_join() {
         let addr = fake_host(vec![ToGuest::Welcome {
             id: 1,
-            seed: 1,
+            map: "hills".into(),
+            revision: 1,
             earlier: 3,
         }]);
         let joined = Session::connect(addr);
@@ -1739,7 +1848,8 @@ mod tests {
     fn a_welcome_with_an_impossible_id_is_unexpected() {
         let addr = fake_host(vec![ToGuest::Welcome {
             id: 9,
-            seed: 1,
+            map: "hills".into(),
+            revision: 1,
             earlier: 0,
         }]);
         let joined = Session::connect(addr);
@@ -1755,7 +1865,8 @@ mod tests {
         let addr = fake_host(vec![
             ToGuest::Welcome {
                 id: 1,
-                seed: 1,
+                map: "hills".into(),
+                revision: 1,
                 earlier: 0,
             },
             ToGuest::Players(vec![(9, state_at(0.0)), (0, state_at(1.0))]),
@@ -1765,5 +1876,32 @@ mod tests {
         let mut out = Vec::new();
         guest.figures(Instant::now() + Duration::from_secs(1), &mut out);
         assert!(!out.is_empty());
+    }
+
+    /// 主机的地图这边没有（`id` 不认识，或者 `revision` 不一样：两边的游戏版本不一样）：加入失败。
+    #[test]
+    fn joining_a_host_with_an_unknown_map_fails() {
+        for (id, revision) in [("nosuch", 1), ("arena", 99)] {
+            let addr = fake_host(vec![ToGuest::Welcome {
+                id: 1,
+                map: id.into(),
+                revision,
+                earlier: 0,
+            }]);
+            let joined = Session::connect(addr);
+            assert!(
+                matches!(&joined, Err(JoinError::UnknownMap { id: got, revision: r }) if got == id && *r == revision),
+                "{:?}",
+                joined.err()
+            );
+        }
+        let err = JoinError::UnknownMap {
+            id: "arena".into(),
+            revision: 99,
+        };
+        assert!(
+            err.to_string().contains("map 'arena' (revision 99)"),
+            "{err}"
+        );
     }
 }

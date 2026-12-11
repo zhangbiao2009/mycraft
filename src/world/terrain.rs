@@ -105,7 +105,18 @@ fn tree_height(seed: u32, x: i32, z: i32) -> Option<i32> {
         .then(|| 4 + (h / TREE_CHANCE % 3) as i32)
 }
 
-/// 种一棵树。`ground` 是树下那格草（区块内坐标）。
+/// 种一棵树。`ground` 是树下那格草（区块内坐标）。树叶只放进空气，不会盖掉树干和地面。
+fn place_tree(chunk: &mut Chunk, ground: IVec3, trunk_height: i32) {
+    for (pos, block) in tree_blocks(ground, trunk_height) {
+        if block == Block::Wood || chunk.get(pos) == Block::Air {
+            chunk.set(pos, block);
+        }
+    }
+}
+
+/// 一棵树的每一格：先是树干（从 `ground` 上面一格往上 `trunk_height` 格），再是树冠。
+/// 树冠不包括树干占着的格子。地形种树（`place_tree`）和地图上种树（`maps::Builder::tree`）
+/// 都用它，两边的树长得一样。
 ///
 /// ```text
 ///  顶上一层（十字）      树干顶端和下面一层（5×5 去掉四个角）
@@ -115,11 +126,11 @@ fn tree_height(seed: u32, x: i32, z: i32) -> Option<i32> {
 ///                            L L L L L
 ///                            . L L L .
 /// ```
-fn place_tree(chunk: &mut Chunk, ground: IVec3, trunk_height: i32) {
+pub(crate) fn tree_blocks(ground: IVec3, trunk_height: i32) -> Vec<(IVec3, Block)> {
     let top = ground.y + trunk_height;
-    for y in ground.y + 1..=top {
-        chunk.set(IVec3::new(ground.x, y, ground.z), Block::Wood);
-    }
+    let mut blocks: Vec<(IVec3, Block)> = (ground.y + 1..=top)
+        .map(|y| (IVec3::new(ground.x, y, ground.z), Block::Wood))
+        .collect();
     for y in top - 1..=top + 1 {
         for dz in -2..=2_i32 {
             for dx in -2..=2_i32 {
@@ -128,14 +139,25 @@ fn place_tree(chunk: &mut Chunk, ground: IVec3, trunk_height: i32) {
                 } else {
                     dx.abs() + dz.abs() <= 1
                 };
-                let pos = IVec3::new(ground.x + dx, y, ground.z + dz);
-                // 树叶只放进空气，不会盖掉树干。
-                if in_crown && chunk.get(pos) == Block::Air {
-                    chunk.set(pos, Block::Leaves);
+                let trunk = dx == 0 && dz == 0 && y <= top;
+                if in_crown && !trunk {
+                    blocks.push((IVec3::new(ground.x + dx, y, ground.z + dz), Block::Leaves));
                 }
             }
         }
     }
+    blocks
+}
+
+/// 平地（M12a 的 `Terrain::Flat`）的一个区块：每一列的地面都在 `height`，分层和山地一样（见 `fill_column`），不长树。
+pub fn flat_chunk(height: i32) -> Chunk {
+    let mut chunk = Chunk::new();
+    for z in 0..CHUNK_SIZE {
+        for x in 0..CHUNK_SIZE {
+            fill_column(&mut chunk, x, z, height);
+        }
+    }
+    chunk
 }
 
 #[cfg(test)]

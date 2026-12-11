@@ -24,10 +24,13 @@ pub enum Block {
     Wood,
     Leaves,
     Planks,
+    /// 硬石（M12a）：挖不动、炸不掉，不在快捷栏里，只给地图用（竞技场的墙、刷怪点的柱子）。
+    /// "改不了"这条规则见 `is_changeable`。
+    Hardstone,
 }
 
 impl Block {
-    /// 快捷栏：数字键 1–7 依次选这些方块。就是除了空气以外的所有方块，按编号排列。
+    /// 快捷栏：数字键 1–7 依次选这些方块。除了空气和硬石（M12a，只给地图用）以外的所有方块，按编号排列。
     pub const HOTBAR: [Block; 7] = [
         Block::Grass,
         Block::Dirt,
@@ -37,6 +40,14 @@ impl Block {
         Block::Leaves,
         Block::Planks,
     ];
+
+    /// 能不能改：挖掉、炸掉、换成别的方块。只有硬石不能（M12a）。
+    ///
+    /// 世界里改方块的地方都看它（`World::set_block`、区块生成时补改动），
+    /// 这样别人发来的、存档里读出来的改动也碰不了硬石，不用在挖、炸、联机各写一遍。
+    pub fn is_changeable(self) -> bool {
+        self != Block::Hardstone
+    }
 
     /// 透明的方块挡不住视线，所以紧挨着它的面要画出来（见 `mesher.rs` 的面剔除）。
     ///
@@ -71,6 +82,7 @@ impl Block {
             },
             Block::Leaves => TextureLayer::Leaves,
             Block::Planks => TextureLayer::Planks,
+            Block::Hardstone => TextureLayer::Hardstone,
             Block::Air => unreachable!("air has no faces"),
         }
     }
@@ -127,11 +139,13 @@ pub enum TextureLayer {
     Leaves = 7,
     /// 木板，横向的木纹。
     Planks = 8,
+    /// 硬石（M12a）：深蓝灰色，带浅色斑点。
+    Hardstone = 9,
 }
 
 impl TextureLayer {
     /// 所有贴图层，按层号排列。
-    pub const ALL: [TextureLayer; 9] = [
+    pub const ALL: [TextureLayer; 10] = [
         TextureLayer::GrassTop,
         TextureLayer::GrassSide,
         TextureLayer::Dirt,
@@ -141,6 +155,7 @@ impl TextureLayer {
         TextureLayer::WoodTop,
         TextureLayer::Leaves,
         TextureLayer::Planks,
+        TextureLayer::Hardstone,
     ];
 }
 
@@ -154,6 +169,24 @@ mod tests {
         assert!(!Block::Air.is_solid());
         assert!(Block::HOTBAR.iter().all(|block| block.is_solid()));
         assert!(Block::Leaves.is_solid() && Block::Leaves.is_transparent());
+    }
+
+    /// 硬石（M12a）：实心、不透明、不在快捷栏里，每个面都是硬石的贴图；只有它改不了。
+    #[test]
+    fn hardstone_is_solid_opaque_and_not_in_the_hotbar() {
+        assert!(Block::Hardstone.is_solid());
+        assert!(!Block::Hardstone.is_transparent());
+        assert!(!Block::HOTBAR.contains(&Block::Hardstone));
+        for face in Face::ALL {
+            assert_eq!(
+                Block::Hardstone.face_texture(face),
+                TextureLayer::Hardstone,
+                "{face:?}"
+            );
+        }
+        assert!(!Block::Hardstone.is_changeable());
+        assert!(Block::Air.is_changeable());
+        assert!(Block::HOTBAR.iter().all(|block| block.is_changeable()));
     }
 
     #[test]

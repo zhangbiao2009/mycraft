@@ -36,6 +36,9 @@ const PLANKS: [[u8; 3]; 4] = [
     [194, 158, 104],
     [168, 134, 82],
 ];
+/// 硬石（M12a）：比石头暗、偏蓝的灰色，大约 1/8 的像素是浅色的斑点（见 `generate`）。
+const HARDSTONE: [[u8; 3]; 4] = [[58, 62, 78], [52, 56, 71], [64, 68, 85], [47, 50, 64]];
+const HARDSTONE_FLECK: [u8; 3] = [120, 126, 140];
 /// 木板之间的缝，比木板本身暗。
 const PLANKS_SEAM: [u8; 3] = [128, 98, 60];
 
@@ -49,6 +52,8 @@ const BARK_SEED: u32 = 6;
 const LEAVES_SEED: u32 = 7;
 const LEAVES_HOLE_SEED: u32 = 8;
 const PLANKS_SEED: u32 = 9;
+const HARDSTONE_SEED: u32 = 10;
+const HARDSTONE_FLECK_SEED: u32 = 11;
 
 /// 年轮贴图上，离中心超过这个距离（像素）的地方是树皮。
 const RING_RADIUS: f32 = 6.5;
@@ -87,6 +92,12 @@ fn generate(layer: TextureLayer) -> Vec<u8> {
                 // 木板：横着的 4 块板，每块高 4 个像素，最下面一行是深色的缝。
                 TextureLayer::Planks if y % 4 == 3 => PLANKS_SEAM,
                 TextureLayer::Planks => pick(&PLANKS, PLANKS_SEED, x, y),
+                TextureLayer::Hardstone
+                    if hash(HARDSTONE_FLECK_SEED, x as i32, y as i32).is_multiple_of(8) =>
+                {
+                    HARDSTONE_FLECK
+                }
+                TextureLayer::Hardstone => pick(&HARDSTONE, HARDSTONE_SEED, x, y),
             };
             // 树叶：大约 1/4 的像素是洞（alpha = 0），shader 里会把它们 discard 掉。
             // 洞的位置照样用上面挑好的绿色：生成 mipmap 时洞会和旁边的像素一起平均，
@@ -401,6 +412,25 @@ mod tests {
             assert!(top[1] > top[0], "column {x}: top should be green");
             assert!(bottom[0] > bottom[1], "column {x}: bottom should be brown");
         }
+    }
+
+    /// 硬石（M12a）比石头暗，偏蓝：一眼和普通石头分得开。
+    #[test]
+    fn hardstone_is_dark_and_bluish() {
+        let total = |layer| {
+            generate(layer).chunks(4).fold([0u32; 3], |sum, p| {
+                [0, 1, 2].map(|i| sum[i] + u32::from(p[i]))
+            })
+        };
+        let hard = total(TextureLayer::Hardstone);
+        let stone = total(TextureLayer::Stone);
+        assert!(hard.iter().sum::<u32>() < stone.iter().sum::<u32>());
+        assert!(
+            hard[2] > hard[0],
+            "blue {} should beat red {}",
+            hard[2],
+            hard[0]
+        );
     }
 
     #[test]

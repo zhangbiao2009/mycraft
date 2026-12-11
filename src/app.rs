@@ -21,6 +21,7 @@ use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
+use crate::maps::Map;
 use crate::mobs::{self, Event, Mobs, Strike, Swing, Target, model};
 use crate::net::Session;
 use crate::net::protocol::{Act, Edits, PlayerState};
@@ -38,6 +39,11 @@ use crate::world::loader::{
 use crate::world::{BlockChange, RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
+
+/// 窗口标题的前一半："mycraft · Arena"，一眼看出在玩哪张地图（M12a）；后面跟着帧率那些。
+fn window_title(map: &Map) -> String {
+    format!("{WINDOW_TITLE} · {}", map.name)
+}
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
@@ -114,12 +120,16 @@ impl App {
     /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载，
     /// 慢的活交给工作线程（见 `load_chunks`）。
     ///
-    /// 世界种子来自 `session`：一个人玩和当主机用自己的，加入的一方用主机给的，地形才一样。
+    /// 地图来自 `session`：一个人玩和当主机用自己选的，加入的一方用主机的，地形、建筑才一样。
     /// 加入的一方加入时已经收齐了以前的改动（见 `Session::connect`）：先改进世界再算出生点，
     /// 别人在出生点挖了坑、盖了房子，新来的人站在改过的地面上。
     pub fn new(heartbeat: Arc<Heartbeat>, mut session: Session) -> App {
         let start = Instant::now();
-        let mut world = World::generate(session.seed(), IVec2::ZERO, RENDER_DISTANCE);
+        let map = Arc::clone(session.map());
+        log::info!("Map: {} ({})", map.name, map.id);
+        let spawn = map.spawn;
+        let start_chunk = chunk_containing(Vec3::new(spawn.x as f32, 0.0, spawn.y as f32));
+        let mut world = World::generate(map, start_chunk, RENDER_DISTANCE);
         log::info!(
             "World: generated {} chunks in {} ms",
             world.chunk_count(),
@@ -143,6 +153,8 @@ impl App {
         let workers = Workers::new(worker_count(cores), run_job);
         log::info!("Chunk workers: {}", workers.count());
         audio.set_listener(player.eye(), START_YAW);
+        // 怪物怎么出由地图定；随机数用地图的种子：同一张地图，怪物出现的位置每次都一样，方便复现问题。
+        let mobs = Mobs::new(world.map().seed as u64, world.map().monsters.clone());
         App {
             renderer: None,
             camera: Camera::new(player.eye(), START_YAW, START_PITCH),
@@ -150,8 +162,7 @@ impl App {
             loader: Loader::new(RENDER_DISTANCE, IN_FLIGHT_PER_WORKER * workers.count()),
             workers,
             player,
-            // 怪物的随机数用世界种子：同一个世界，怪物出现的位置每次都一样，方便复现问题。
-            mobs: Mobs::new(session.seed() as u64),
+            mobs,
             kills: 0,
             sword: Sword::default(),
             weapon: Weapon::default(),
@@ -182,7 +193,7 @@ impl ApplicationHandler for App {
         }
 
         let attributes = Window::default_attributes()
-            .with_title(WINDOW_TITLE)
+            .with_title(window_title(self.world.map()))
             .with_inner_size(WINDOW_SIZE);
         let window = Arc::new(
             event_loop
@@ -458,7 +469,7 @@ impl ApplicationHandler for App {
                         renderer.drawn(),
                         &self.debug,
                     );
-                    let title = format!("{WINDOW_TITLE} | {stats}");
+                    let title = format!("{} | {stats}", window_title(self.world.map()));
                     self.heartbeat
                         .calling_window_system(|| renderer.window().set_title(&title));
                 }
@@ -1037,9 +1048,16 @@ mod tests {
     }
 
     /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）。
+    /// 标题上写着地图的名字。
+    #[test]
+    fn the_title_names_the_map() {
+        let arena = (crate::maps::find("arena").unwrap().build)();
+        assert_eq!(window_title(&arena), "mycraft · Arena");
+    }
+
     #[test]
     fn strikes_are_checked_from_the_striker_s_latest_eye() {
-        let mut mobs = Mobs::new(1);
+        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 64.0, 0.5));
         mobs.add(MobKind::Mudling, Vec3::new(-3.0, 64.0, 0.5));
         // 1 号站在第一只旁边；3 号离两只都有 40 多格；2 号还没报过样子，不知道在哪。

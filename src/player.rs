@@ -48,9 +48,6 @@ const REACH: f32 = 6.0;
 const WALK_SPEED: f32 = 4.3;
 /// 飞行速度，单位：格/秒。
 const FLY_SPEED: f32 = 11.0;
-/// 出生点所在的那一列的中心（x, z）：出生和复活都在这里。
-const SPAWN_X: f32 = 0.5;
-const SPAWN_Z: f32 = 0.5;
 
 /// 什么键都没按。死了以后用它代替真正的输入。
 const STILL: MoveInput = MoveInput {
@@ -272,12 +269,20 @@ pub(crate) fn eye_above_feet(feet: Vec3) -> Vec3 {
     feet + Vec3::new(0.0, EYE_HEIGHT, 0.0)
 }
 
-/// 出生点：x = 0.5、z = 0.5，脚站在这一列最高的实心方块上面。
+/// 出生点所在那一列的中心，高度是 `y`。是哪一列由地图定（M12a，原来固定是 (0.5, 0.5)）：
+/// 出生和复活都在这里。
+fn spawn_column(world: &World, y: f32) -> Vec3 {
+    let column = world.map().spawn.as_vec2() + 0.5;
+    Vec3::new(column.x, y, column.y)
+}
+
+/// 出生点：地图定的那一列（见 `spawn_column`），脚站在这一列最高的实心方块上面。
 /// 这一列还没加载，或者整列都被挖空了时返回 `None`。
 pub fn spawn_point(world: &World) -> Option<Vec3> {
+    let spawn = world.map().spawn;
     world
-        .highest_solid(SPAWN_X.floor() as i32, SPAWN_Z.floor() as i32)
-        .map(|y| Vec3::new(SPAWN_X, (y + 1) as f32, SPAWN_Z))
+        .highest_solid(spawn.x, spawn.y)
+        .map(|y| spawn_column(world, (y + 1) as f32))
 }
 
 /// 开局的玩家：站在出生点上（见 `spawn_point`）。出生点那一列被挖空了（联机时后加入的人，
@@ -286,7 +291,7 @@ pub fn arrive(world: &World) -> Player {
     match spawn_point(world) {
         Some(spawn) => Player::new(spawn),
         None => {
-            let mut player = Player::new(Vec3::new(SPAWN_X, CHUNK_HEIGHT as f32, SPAWN_Z));
+            let mut player = Player::new(spawn_column(world, CHUNK_HEIGHT as f32));
             player.mode = Mode::Fly;
             player
         }
@@ -318,7 +323,7 @@ pub fn update(player: &mut Player, world: &World, input: &MoveInput, yaw: f32, d
         player.respawn_requested = false;
         player.health = Health::default();
         player.respawning = true;
-        player.teleport(Vec3::new(SPAWN_X, player.body.feet().y, SPAWN_Z));
+        player.teleport(spawn_column(world, player.body.feet().y));
     }
     if player.respawning {
         // 人已经在出生点那一列上了：这一列还没加载就等着（物理也一起暂停）。
@@ -416,7 +421,7 @@ mod tests {
 
     #[test]
     fn chunks_without_a_mesh_count_as_air_when_aiming() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         // 眼睛在最外一圈的区块 (2, 0) 里、地下深处。往 -X 看：先穿过那一圈看不见的石头，
         // 打中区块 (1, 0) 最东边的那一格。
         let eye = Vec3::new(33.5, DEEP as f32 + 0.5, 5.5);
@@ -433,7 +438,7 @@ mod tests {
 
     /// 在区块 (0, 0) 地下深处挖出一格空气 `hole`，瞄准它下面那一格的顶面。
     fn world_with_a_hole() -> (World, RayHit, IVec3) {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let hole = IVec3::new(5, DEEP, 7);
         world.set_block(hole, Block::Air);
         let hit = RayHit {
@@ -465,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_block_cannot_replace_another_block_or_leave_the_world() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let far_away = Player::new(Vec3::splat(100.0)).aabb();
         // 相机在石头里面时，射线忽略起始格，瞄准的面外面就是相机所在的那块石头。
         let into_stone = RayHit {
@@ -657,7 +662,7 @@ mod tests {
     #[test]
     fn the_rendered_eye_is_between_the_last_two_steps() {
         // 在空中往下掉，每一步的位置都不一样。走两步，插值的是第 1 步和第 2 步之间。
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut p = Player::new(Vec3::new(0.5, 90.0, 0.5));
         update(&mut p, &world, &STILL, 0.0, DT);
         let before = p.eye();
@@ -775,7 +780,7 @@ mod tests {
 
     #[test]
     fn outside_the_world_is_solid_for_collision_except_above_the_sky() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         assert!(is_solid_for_collision(&world, IVec3::new(0, -1, 0)));
         assert!(!is_solid_for_collision(&world, IVec3::new(0, 128, 0)));
         assert!(is_solid_for_collision(&world, IVec3::new(1000, 64, 0))); // 没加载
@@ -786,7 +791,7 @@ mod tests {
     /// y = 0 那一层是世界里最低的方块，挖掉以后就是空气；再往下（y < 0）才一律是实心。
     #[test]
     fn a_block_dug_out_at_the_bottom_of_the_world_is_air_for_collision() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(IVec3::new(0, 0, 0), Block::Air);
         assert!(!is_solid_for_collision(&world, IVec3::new(0, 0, 0)));
         assert!(is_solid_for_collision(&world, IVec3::new(0, -1, 0)));
@@ -794,7 +799,7 @@ mod tests {
 
     #[test]
     fn the_player_spawns_on_the_highest_solid_block_and_stays_there() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(IVec3::new(0, 120, 0), Block::Planks);
         let spawn = spawn_point(&world).unwrap();
         assert_eq!(spawn, Vec3::new(0.5, 121.0, 0.5));
@@ -808,7 +813,7 @@ mod tests {
 
     #[test]
     fn walking_waits_until_the_ground_around_the_player_is_loaded() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let far = Vec3::new(800.5, 100.0, 0.5);
         let mut p = Player::new(far);
         for _ in 0..30 {
@@ -821,7 +826,7 @@ mod tests {
     /// 站在区块 (1, 0) 的东边上往 +X 走，要能走到墙跟前，而不是在最外一圈有网格的区块里卡住不动。
     #[test]
     fn walking_to_the_edge_of_the_loaded_area_stops_at_an_invisible_wall() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let top = world
             .highest_solid(30, 8)
             .max(world.highest_solid(31, 8))
@@ -845,7 +850,7 @@ mod tests {
 
     #[test]
     fn flying_is_not_paused_outside_the_loaded_area() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut p = Player::new(Vec3::new(800.5, 100.0, 0.5));
         toggle_mode(&mut p, &world);
         for _ in 0..30 {
@@ -869,7 +874,7 @@ mod tests {
     /// 世界半径 1：区块 (2, 0) 只有数据、没有网格。
     #[test]
     fn a_paused_player_holds_still_on_screen() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut p = Player::new(Vec3::new(40.5, 80.0, 8.5));
         p.mode = Mode::Fly;
         update(
@@ -1016,7 +1021,7 @@ mod tests {
 
     #[test]
     fn health_comes_back_after_a_fall() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let spawn = spawn_point(&world).unwrap();
         let mut p = Player::new(spawn + Vec3::new(0.0, 10.0, 0.0));
         for _ in 0..60 {
@@ -1031,7 +1036,7 @@ mod tests {
 
     #[test]
     fn a_dead_player_stays_dead_until_a_respawn_is_requested() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let spawn = spawn_point(&world).unwrap();
         let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
         p.health.damage(20);
@@ -1060,7 +1065,7 @@ mod tests {
 
     #[test]
     fn a_requested_respawn_waits_for_the_next_physics_step() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let spawn = spawn_point(&world).unwrap();
         let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
         p.health.damage(20);
@@ -1087,7 +1092,7 @@ mod tests {
 
     #[test]
     fn respawn_requests_in_the_first_second_are_ignored() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut p = Player::new(Vec3::new(8.5, 100.0, 8.5));
         p.health.damage(20);
         for _ in 0..54 {
@@ -1104,7 +1109,7 @@ mod tests {
 
     #[test]
     fn respawning_on_ground_lower_than_the_death_spot_costs_no_fall_damage() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let spawn = spawn_point(&world).unwrap();
         // 在 (5, 5) 竖一根比出生点高 20 格的木板柱，人站在柱顶上死掉
         let top = spawn.y as i32 + 20;
@@ -1125,7 +1130,7 @@ mod tests {
     #[test]
     fn respawning_waits_until_the_spawn_column_is_loaded() {
         // 什么区块都没有的世界：死在这里的人不会往下掉，物理一直暂停
-        let empty = World::new(SEED);
+        let empty = World::new(crate::maps::hills_with_seed(SEED));
         let mut p = Player::new(Vec3::new(800.5, 90.0, 0.5));
         die_and_click(&mut p, &empty);
         for _ in 0..140 {
@@ -1133,14 +1138,14 @@ mod tests {
         }
         assert_eq!(p.health().points(), 20);
         assert_eq!(p.feet(), Vec3::new(0.5, 90.0, 0.5));
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         update(&mut p, &world, &STILL, 0.0, DT);
         assert!((p.feet().y - spawn_point(&world).unwrap().y).abs() <= SKIN + 1e-4);
     }
 
     #[test]
     fn a_new_player_stands_on_the_spawn_point() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let p = arrive(&world);
         assert_eq!(p.feet(), spawn_point(&world).unwrap());
         assert_eq!(p.mode(), Mode::Walk);
@@ -1149,18 +1154,42 @@ mod tests {
     /// 联机时后加入的人：别人把出生点那一列挖穿了。不能 panic，在世界最高处飞着出现。
     #[test]
     fn a_new_player_over_a_dug_out_spawn_column_starts_flying_at_the_top() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         for y in 0..CHUNK_HEIGHT {
             world.set_block(IVec3::new(0, y, 0), Block::Air);
         }
         let p = arrive(&world);
         assert_eq!(p.mode(), Mode::Fly);
-        assert_eq!(p.feet(), Vec3::new(SPAWN_X, CHUNK_HEIGHT as f32, SPAWN_Z));
+        assert_eq!(p.feet(), Vec3::new(0.5, CHUNK_HEIGHT as f32, 0.5));
+    }
+
+    /// 出生点是地图定的那一列（M12a）：站在这一列最高的方块上面、这一格的中心；
+    /// 复活也回到这一列。
+    #[test]
+    fn the_spawn_point_is_the_maps_column() {
+        let spawn = IVec2::new(20, -7);
+        let map = crate::maps::Map::new(
+            "test",
+            "Test",
+            "A test map.",
+            1,
+            spawn,
+            crate::maps::Monsters::none(),
+            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+        );
+        let world = World::generate(std::sync::Arc::new(map), IVec2::new(1, -1), 1);
+        assert_eq!(spawn_point(&world), Some(Vec3::new(20.5, 61.0, -6.5)));
+        assert_eq!(arrive(&world).feet(), Vec3::new(20.5, 61.0, -6.5));
+
+        let mut p = Player::new(Vec3::new(8.5, 61.0, 8.5));
+        die_and_click(&mut p, &world);
+        update(&mut p, &world, &STILL, 0.0, DT);
+        assert_eq!(p.feet(), Vec3::new(20.5, 61.0, -6.5));
     }
 
     #[test]
     fn a_dug_out_spawn_column_respawns_the_player_flying_instead_of_waiting_forever() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         // 出生点那一列从上到下全挖空，连 y = 0 都挖掉
         for y in 0..CHUNK_HEIGHT {
             world.set_block(IVec3::new(0, y, 0), Block::Air);

@@ -47,12 +47,13 @@
 //! "记为加载了"（`mark_meshed`）要等网格送回来、通过检查才记，调用方紧接着上传它。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use glam::IVec2;
 
+use crate::maps::Map;
 use crate::world::chunk::Chunk;
 use crate::world::mesher::Vertex;
-use crate::world::terrain::generate_chunk;
 use crate::world::{Snapshot, World, chunk_distance, chunks_in_radius};
 
 /// 主线程每帧最多上传几个网格。上传一个不算慢，但一帧里收到很多时也要分几帧做，免得卡一下。
@@ -68,8 +69,8 @@ const UNLOAD_MARGIN: i32 = 2;
 
 /// 交给工作线程的一件活。
 pub enum Job {
-    /// 按种子生成一个区块的方块数据。
-    Generate { pos: IVec2, seed: u32 },
+    /// 按地图生成一个区块的方块数据（M12a 以前带的是种子）。地图在 `Arc` 里，只克隆指针。
+    Generate { pos: IVec2, map: Arc<Map> },
     /// 用 3×3 的数据给中间的区块建网格。
     Mesh(Snapshot),
 }
@@ -92,9 +93,9 @@ pub enum JobResult {
 /// 做一件活。纯函数：不碰 `World`，只用 `job` 里带的东西，在工作线程上跑。
 pub fn run_job(job: Job) -> JobResult {
     match job {
-        Job::Generate { pos, seed } => JobResult::Generated {
+        Job::Generate { pos, map } => JobResult::Generated {
             pos,
-            chunk: generate_chunk(seed, pos),
+            chunk: map.generate_chunk(pos),
         },
         Job::Mesh(snapshot) => {
             let (vertices, indices) = snapshot.mesh();
@@ -203,7 +204,7 @@ impl Loader {
                 if !world.has_data(neighbor) && self.generating.insert(neighbor) {
                     jobs.push(Job::Generate {
                         pos: neighbor,
-                        seed: world.seed(),
+                        map: Arc::clone(world.map()),
                     });
                 }
             }
@@ -350,7 +351,7 @@ mod tests {
     /// 网格 x = -1..=1、数据 x = -2..=2 的世界，中心挪到 (1, 0)，它要的数据（x = 3 那一列）已经送到：
     /// 下一次请求就是给 x = 2 那一列建网格。
     fn east_column_data_ready() -> (World, Loader) {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut loader = Loader::new(1, usize::MAX);
         let center = IVec2::new(1, 0);
         let data = loader.requests(&world, &[center]);
@@ -374,7 +375,7 @@ mod tests {
 
     #[test]
     fn data_and_meshes_are_requested_nearest_first() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, usize::MAX);
         let jobs = loader.requests(&world, &[IVec2::ZERO]);
         assert!(jobs.iter().all(|job| matches!(job, Job::Generate { .. })));
@@ -406,7 +407,7 @@ mod tests {
     /// 主机给两个离得很远的人加载（M11c）：两个人周围都有网格，中间的不加载。
     #[test]
     fn two_centers_load_both_squares() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, usize::MAX);
         let centers = [IVec2::ZERO, IVec2::new(40, 0)];
         for _ in 0..4 {
@@ -423,7 +424,7 @@ mod tests {
     /// 离哪个中心近都算：离第一个人远、离第二个人近的区块不卸载。
     #[test]
     fn a_chunk_is_kept_while_any_center_is_near() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, usize::MAX);
         let both = [IVec2::ZERO, IVec2::new(6, 0)];
         for _ in 0..4 {
@@ -441,7 +442,7 @@ mod tests {
     /// 两个人脚下的数据最先要：从近到远按离得最近的那个人算。
     #[test]
     fn chunks_near_either_center_come_first() {
-        let world = World::new(SEED);
+        let world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, usize::MAX);
         let centers = [IVec2::ZERO, IVec2::new(40, 0)];
         let first: Vec<IVec2> = loader
@@ -459,7 +460,7 @@ mod tests {
 
     #[test]
     fn never_more_than_max_in_flight_requests() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, 6);
         let mut jobs = loader.requests(&world, &[IVec2::ZERO]);
         assert_eq!((jobs.len(), loader.in_flight()), (6, 6));
@@ -472,7 +473,7 @@ mod tests {
 
     #[test]
     fn loading_meshes_the_square_and_keeps_one_more_ring_of_data() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         let mut loader = Loader::new(2, 4);
         for _ in 0..30 {
             round(&mut loader, &mut world, IVec2::ZERO);
@@ -484,7 +485,7 @@ mod tests {
 
     #[test]
     fn crossing_a_chunk_border_back_and_forth_does_nothing() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 2);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 2);
         load_now(&mut world, IVec2::new(1, 0), 2);
         let counts = (world.meshed_count(), world.chunk_count());
         let mut loader = Loader::new(2, usize::MAX);
@@ -501,7 +502,7 @@ mod tests {
     #[test]
     fn meshes_go_just_beyond_r_plus_2_and_data_just_beyond_r_plus_3() {
         let r = 3;
-        let mut world = World::generate(SEED, IVec2::ZERO, r); // 网格 x = -3..=3，数据 x = -4..=4
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, r); // 网格 x = -3..=3，数据 x = -4..=4
         let loader = Loader::new(r, usize::MAX);
         assert!(loader.unload(&mut world, &[IVec2::new(2, 0)]).is_empty()); // x = -3 离 2 正好 5 = R + 2
         assert!(world.has_data(IVec2::new(-4, 0))); // 离 2 正好 6 = R + 3
@@ -515,7 +516,7 @@ mod tests {
     #[test]
     fn walking_in_one_direction_keeps_the_loaded_count_bounded() {
         let r = 2;
-        let mut world = World::generate(SEED, IVec2::ZERO, r);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, r);
         let mut loader = Loader::new(r, 8);
         for x in 0..40 {
             let center = IVec2::new(x, 0);
@@ -535,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_far_jump_unloads_the_old_area_and_starts_from_the_new_center() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 2);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 2);
         let mut loader = Loader::new(2, usize::MAX);
         let far = IVec2::new(50, -30);
         assert_eq!(loader.unload(&mut world, &[far]).len(), 25);
@@ -571,7 +572,7 @@ mod tests {
         let again = loader.requests(&world, &[center]);
         assert_eq!(sorted(again.iter().map(job_pos).collect()), column);
         let received = deliver(&mut loader, &mut world, &[center], again);
-        let untouched = World::generate(SEED, center, 1);
+        let untouched = World::generate(crate::maps::hills_with_seed(SEED), center, 1);
         let east = IVec2::new(2, 0);
         // 洞的东侧壁是区块 (2, 0) 的一个面：送回来的网格比没挖过时正好多 1 个
         assert_eq!(
@@ -602,7 +603,7 @@ mod tests {
     /// 结果送回来时正好踩在门槛上：数据离中心正好 R + 3、网格正好 R + 2，都还要收下（和 `unload` 留下的一样）。
     #[test]
     fn results_exactly_at_r_plus_3_for_data_and_r_plus_2_for_meshes_are_kept() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let mut loader = Loader::new(1, usize::MAX);
         let asked_from = IVec2::new(1, 0);
         let back = IVec2::new(-1, 0); // 送回来时玩家已经往回走了两个区块

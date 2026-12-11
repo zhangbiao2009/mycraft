@@ -16,10 +16,10 @@ use std::sync::Arc;
 use glam::{IVec2, IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::maps::Map;
 use crate::world::block::{Block, Face};
 use crate::world::chunk::{CHUNK_HEIGHT, Chunk, chunk_origin, split_block_pos};
 use crate::world::mesher::{Vertex, mesh_chunk, neighbor_index};
-use crate::world::terrain::generate_chunk;
 
 /// 渲染距离 R：以相机所在的区块为中心，画 (2R + 1)² 个区块。R = 8 时是 17 × 17 = 289 个。
 pub const RENDER_DISTANCE: i32 = 8;
@@ -55,7 +55,7 @@ pub struct Edited {
 /// 世界：方块数据、哪些区块已经加载了，还有玩家改过的方块。
 ///
 /// 一个区块要走两步才算"加载了"：
-/// 1. 方块数据：按种子生成出来，存进来（`insert_chunk`）；
+/// 1. 方块数据：按地图生成出来（M12a 以前按种子），存进来（`insert_chunk`）；
 /// 2. 网格：它和周围 8 个邻居的数据都齐了，才能建网格；建好以后记下来（`mark_meshed`）。
 ///
 /// 只有走完第 2 步的区块算加载了：看得见、选得中、改得了，碰撞时按里面的方块算。
@@ -67,7 +67,8 @@ pub struct Edited {
 /// 方块数据放在 `Arc` 里、带版本号（见 `ChunkEntry`）：建网格的后台线程拿走的是 `snapshot`，
 /// 主线程照样能改方块；送回的网格用 `is_current` 检查是不是按最新的数据建的。
 pub struct World {
-    seed: u32,
+    /// 这个世界是哪张地图（M12a）：区块按它生成，卸载以后再生成也一样。
+    map: Arc<Map>,
     /// 已经生成的方块数据和它们的版本号，按区块坐标存放。
     chunks: HashMap<IVec2, ChunkEntry>,
     /// 网格已经建好的区块：只有它们算"加载了"。
@@ -120,9 +121,9 @@ impl Snapshot {
 
 impl World {
     /// 什么都还没加载的空世界。
-    pub fn new(seed: u32) -> World {
+    pub fn new(map: Arc<Map>) -> World {
         World {
-            seed,
+            map,
             chunks: HashMap::new(),
             meshed: HashSet::new(),
             edits: HashMap::new(),
@@ -139,10 +140,11 @@ impl World {
     ///
     /// 启动时用：在主线程上一次做完，不经过后台线程（出生点要先有地面）。
     /// "记为加载了"在这里先记，网格由调用方紧接着建（见 `app.rs` 的 `resumed`）。
-    pub fn generate(seed: u32, center: IVec2, render_distance: i32) -> World {
-        let mut world = World::new(seed);
+    pub fn generate(map: Arc<Map>, center: IVec2, render_distance: i32) -> World {
+        let mut world = World::new(map);
         for pos in chunks_in_radius(center, render_distance + 1) {
-            world.insert_chunk(pos, generate_chunk(seed, pos));
+            let chunk = world.map.generate_chunk(pos);
+            world.insert_chunk(pos, chunk);
         }
         for pos in chunks_in_radius(center, render_distance) {
             world.mark_meshed(pos);
@@ -150,9 +152,9 @@ impl World {
         world
     }
 
-    /// 世界种子：区块卸载以后再生成，要用同一个种子才能得到同样的地形。
-    pub fn seed(&self) -> u32 {
-        self.seed
+    /// 这个世界是哪张地图（M12a，原来这里是世界种子）：区块卸载以后再生成，要用同一张地图才能得到同样的地形。
+    pub fn map(&self) -> &Arc<Map> {
+        &self.map
     }
 
     /// 一共有多少个区块的数据。
@@ -176,14 +178,17 @@ impl World {
     }
 
     /// 存下刚生成的区块 `chunk`，再把玩家在这个区块里改过的方块放回去：
-    /// 区块卸载以后再生成，按种子生成出来的是原来的地形，改动要从清单里补上。
+    /// 区块卸载以后再生成，按地图生成出来的是原来的样子，改动要从清单里补上。
     ///
     /// 它拿到一个新的版本号：哪怕和以前卸载掉的数据一模一样，也算一份新数据，
     /// 按旧数据建的网格送回来时就认得出来。
     pub fn insert_chunk(&mut self, chunk_pos: IVec2, mut chunk: Chunk) {
         if let Some(edits) = self.edits.get(&chunk_pos) {
             for (&local, &block) in edits {
-                chunk.set(local, block);
+                // 硬石改不了（M12a）：记下这条改动时区块还没有数据，不知道那里是硬石。
+                if chunk.get(local).is_changeable() {
+                    chunk.set(local, block);
+                }
             }
         }
         let version = self.new_version();
@@ -296,7 +301,8 @@ impl World {
     }
 
     /// 把 `pos` 那一格改成 `block`，返回原来是什么（见 `Edited`）。
-    /// y 不在 0..128 里，或者那一格本来就是 `block` 时什么也不改，返回 `None`。
+    /// y 不在 0..128 里、那一格本来就是 `block`、或者那一格是改不了的硬石（M12a，见
+    /// `Block::is_changeable`）时什么也不改，返回 `None`。
     ///
     /// 区块加没加载都能改（联机时别人可能在很远的地方挖，见 spec「方块（M11b）」）：
     /// - 改动总是记进改动清单：区块卸载以后再生成、或者第一次生成时，按清单放回去；
@@ -317,12 +323,17 @@ impl World {
     /// 对角的区块和这一格没有共用的面，现在不用重建。M7 加了环境光遮蔽（AO）以后，
     /// 角上的方块也会影响顶点的明暗，那时才需要。
     pub fn set_block(&mut self, pos: IVec3, block: Block) -> Option<Edited> {
+        // 硬石谁也放不了（M12a）：只有地图摆的才有。改动清单里也就永远没有"放硬石"。
+        if !block.is_changeable() {
+            return None;
+        }
         let (chunk_pos, local) = split_in_height(pos)?;
         let version = self.new_version();
         let old = match self.chunks.get_mut(&chunk_pos) {
             Some(entry) => {
                 let old = entry.chunk.get(local);
-                if old == block {
+                // 已经是这个方块了，或者是改不了的硬石（M12a）：什么也不改，也不记进清单。
+                if old == block || !old.is_changeable() {
                     return None;
                 }
                 // 写时复制：后台线程手里如果还拿着这份数据（正在用它建网格），先复制一份再改，
@@ -357,7 +368,7 @@ impl World {
             .collect()
     }
 
-    /// 爆炸会炸掉哪些格：方块中心离 `center` 不超过 `radius`、加载了、不是空气的格子。
+    /// 爆炸会炸掉哪些格：方块中心离 `center` 不超过 `radius`、加载了、不是空气也不是硬石（M12a）的格子。
     /// 只是列出来，不改世界：由谁来改要看联机的规矩（见 app.rs 的 `change_blocks`）。
     ///
     /// 距离用方块的**中心**量：格子 `pos` 占 `[pos, pos + 1)`，中心在 `pos + 0.5`。
@@ -372,7 +383,10 @@ impl World {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     let pos = IVec3::new(x, y, z);
-                    if (pos.as_vec3() + 0.5).distance(center) <= radius && self.is_solid(pos) {
+                    let destroyable = self
+                        .block(pos)
+                        .is_some_and(|block| block.is_solid() && block.is_changeable());
+                    if (pos.as_vec3() + 0.5).distance(center) <= radius && destroyable {
                         cells.push(pos);
                     }
                 }
@@ -410,6 +424,7 @@ mod tests {
     use crate::world::block::{Block, Face};
     use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, chunk_origin, split_block_pos};
     use crate::world::mesher::neighbor_index;
+    use crate::world::terrain::generate_chunk;
     use glam::IVec3;
     use std::collections::HashSet;
 
@@ -442,7 +457,7 @@ mod tests {
     #[test]
     fn generate_keeps_one_extra_ring_of_data() {
         let center = IVec2::new(3, -2);
-        let world = World::generate(SEED, center, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), center, 1);
         assert_eq!(world.chunk_count(), 25);
         for pos in chunks_in_radius(center, 1) {
             assert!(world.neighborhood(pos).is_some(), "{pos}");
@@ -452,7 +467,7 @@ mod tests {
 
     #[test]
     fn neighborhood_puts_each_neighbor_at_its_documented_index() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let chunks = world.neighborhood(IVec2::ZERO).unwrap();
         for offset in chunks_in_radius(IVec2::ZERO, 1) {
             assert!(
@@ -466,11 +481,77 @@ mod tests {
     /// 对照组不用 3×3 数组：每个面挨着的那一格，直接到整个世界里查。
     #[test]
     fn meshes_match_a_brute_force_face_count_across_chunk_seams() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         for pos in chunks_in_radius(IVec2::ZERO, 1) {
             let (_, indices) = world.snapshot(pos).unwrap().mesh();
             assert_eq!(indices.len() / 6, brute_force_faces(&world, pos), "{pos}");
         }
+    }
+
+    /// 硬石（M12a）改不了：挖它、放别的方块都什么也不做，改动清单也不记。
+    #[test]
+    fn hardstone_cannot_be_changed() {
+        let pos = IVec3::new(3, DEEP, 4);
+        let mut world = hardstone_at(pos);
+        world.take_dirty();
+        assert_eq!(world.set_block(pos, Block::Air), None);
+        assert_eq!(world.set_block(pos, Block::Planks), None);
+        assert_eq!(world.block(pos), Some(Block::Hardstone));
+        assert_eq!(world.edits().count(), 0);
+        assert!(world.take_dirty().is_empty());
+    }
+
+    /// 平地（地面 y = 60）上地图在 `pos` 摆了一格硬石，区块 -1..=1 都加载了。
+    fn hardstone_at(pos: IVec3) -> World {
+        let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
+        builder.set(pos, Block::Hardstone);
+        let map = crate::maps::Map::new(
+            "test",
+            "Test",
+            "A test map.",
+            1,
+            IVec2::ZERO,
+            crate::maps::Monsters::none(),
+            builder,
+        );
+        World::generate(Arc::new(map), IVec2::ZERO, 1)
+    }
+
+    /// 谁也放不了硬石（只有地图能摆）：加载了的格子、还没加载的格子都不改，也不记进改动清单。
+    /// 不然一个改过的加入的人能发一个"放硬石"，把别人永远封在里面（M12a 复查）。
+    #[test]
+    fn hardstone_cannot_be_placed() {
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
+        world.take_dirty();
+        let loaded = IVec3::new(3, DEEP, 4);
+        assert_eq!(world.set_block(loaded, Block::Hardstone), None);
+        assert_eq!(world.block(loaded), Some(Block::Stone));
+        let unloaded = IVec3::new(500, DEEP, 4);
+        assert_eq!(world.set_block(unloaded, Block::Hardstone), None);
+        assert_eq!(world.edits().count(), 0);
+        assert!(world.take_dirty().is_empty());
+    }
+
+    /// 区块还没有数据时记下的改动（比如别人在远处挖的），生成出来那一格是硬石的话不放回去。
+    #[test]
+    fn an_edit_onto_hardstone_is_not_replayed() {
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
+        let pos = IVec3::new(3, DEEP, 4);
+        world.set_block(pos, Block::Air);
+        let mut chunk = generate_chunk(SEED, IVec2::ZERO);
+        chunk.set(pos, Block::Hardstone);
+        world.insert_chunk(IVec2::ZERO, chunk);
+        assert_eq!(world.chunks[&IVec2::ZERO].chunk.get(pos), Block::Hardstone);
+    }
+
+    /// 爆炸不列硬石：炸不掉的格子不算"炸掉了"。
+    #[test]
+    fn a_blast_does_not_list_hardstone() {
+        let center = IVec3::new(8, DEEP, 8);
+        let world = hardstone_at(center);
+        let cells = world.blast(center.as_vec3() + 0.5, 2.0);
+        assert!(!cells.is_empty());
+        assert!(!cells.contains(&center));
     }
 
     /// y = 30 在任何地方都是石头：地面最低 40，表面 4 层（草和 3 层土，或 4 层沙）以下全是石头，即 y ≤ 36。
@@ -478,7 +559,7 @@ mod tests {
 
     #[test]
     fn only_chunks_inside_the_render_distance_are_meshed() {
-        let world = World::generate(SEED, IVec2::new(3, -2), 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::new(3, -2), 1);
         assert_eq!(world.meshed_chunks().count(), 9);
         assert!(world.meshed_chunks().all(|pos| world.is_meshed(pos)));
         assert!(!world.is_meshed(IVec2::new(5, -2))); // 最外一圈：只有数据
@@ -487,7 +568,7 @@ mod tests {
 
     #[test]
     fn block_reads_the_right_chunk_even_at_negative_coordinates() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         for pos in [
             IVec3::new(-1, 60, -1),
             IVec3::new(-16, 45, 15),
@@ -504,7 +585,7 @@ mod tests {
 
     #[test]
     fn block_is_none_outside_the_height_range_and_the_meshed_area() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         assert_eq!(world.block(IVec3::new(0, -1, 0)), None);
         assert_eq!(world.block(IVec3::new(0, 128, 0)), None);
         assert_eq!(world.block(IVec3::new(32, 60, 0)), None); // 区块 (2, 0)：最外一圈
@@ -513,7 +594,7 @@ mod tests {
 
     #[test]
     fn set_block_changes_the_block_and_reports_its_chunk() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let pos = IVec3::new(5, DEEP, 7);
         assert_eq!(world.block(pos), Some(Block::Stone));
         assert_eq!(
@@ -529,7 +610,7 @@ mod tests {
     /// 要重建网格的区块：取一次就清空；取之前卸载了的不给（以后加载时按新数据建网格）。
     #[test]
     fn taking_the_dirty_chunks_empties_them_and_skips_unloaded_ones() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(IVec3::new(5, DEEP, 7), Block::Air).unwrap();
         world
             .set_block(IVec3::new(-10, DEEP, 7), Block::Air)
@@ -541,7 +622,7 @@ mod tests {
 
     #[test]
     fn editing_a_block_on_a_chunk_border_also_reports_the_neighbors() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(IVec3::new(0, DEEP, 7), Block::Air).unwrap();
         let edge = dirty(&mut world);
         assert_eq!(edge, HashSet::from([IVec2::ZERO, IVec2::new(-1, 0)]));
@@ -557,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_blast_lists_the_solid_cells_within_3_of_its_centre() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let center = Vec3::new(8.5, DEEP as f32 + 0.5, 8.5);
         // 离一个方块中心不超过 3 的格点有 123 个，这一带全是石头。
         let cells = world.blast(center, 3.0);
@@ -574,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_blast_skips_unloaded_chunks_and_rows_outside_the_world() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         // 区块 (1, 0) 的最东边一列：东边的区块 (2, 0) 在最外一圈，没有网格。
         let cells = world.blast(Vec3::new(31.5, DEEP as f32 + 0.5, 8.5), 3.0);
         assert!(cells.contains(&IVec3::new(31, DEEP, 8)));
@@ -587,13 +668,13 @@ mod tests {
 
     #[test]
     fn a_blast_where_everything_is_air_lists_nothing() {
-        let world = World::generate(SEED, IVec2::ZERO, 1);
+        let world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         assert!(world.blast(Vec3::new(8.5, 120.5, 8.5), 3.0).is_empty());
     }
 
     #[test]
     fn neighbors_without_a_mesh_are_not_reported() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         // 区块 (1, 0) 的最东边一列，东边的区块 (2, 0) 在最外一圈，没有网格。
         world
             .set_block(IVec3::new(31, DEEP, 5), Block::Air)
@@ -603,7 +684,7 @@ mod tests {
 
     #[test]
     fn blocks_outside_the_height_range_cannot_be_set() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         assert_eq!(world.set_block(IVec3::new(0, 128, 0), Block::Stone), None);
         assert_eq!(world.set_block(IVec3::new(0, -1, 0), Block::Stone), None);
         assert_eq!(world.edits().count(), 0);
@@ -613,7 +694,7 @@ mod tests {
     /// 它自己没有网格不用重建，挨着的区块 (1, 0) 有网格，要重建。
     #[test]
     fn a_chunk_with_data_but_no_mesh_has_its_data_changed() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let ring = IVec3::new(32, DEEP, 0);
         let (chunk, local) = split_block_pos(ring);
         let before = version(&world, chunk);
@@ -632,7 +713,7 @@ mod tests {
     /// 以后生成这个区块时放进去。
     #[test]
     fn an_edit_in_a_chunk_without_data_shows_when_it_is_generated() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let far = IVec3::new(100, 60, 0);
         assert_eq!(
             world.set_block(far, Block::Planks),
@@ -646,7 +727,7 @@ mod tests {
 
     #[test]
     fn setting_a_block_to_what_it_already_is_changes_nothing() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let before = version(&world, IVec2::ZERO);
         assert_eq!(world.set_block(IVec3::new(5, DEEP, 5), Block::Stone), None);
         assert_eq!(version(&world, IVec2::ZERO), before);
@@ -656,7 +737,7 @@ mod tests {
     /// 改动清单按世界坐标列出来（后加入的人要的就是它）：负的坐标也对，同一格只有最后一次。
     #[test]
     fn edits_lists_every_change_in_world_coordinates() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let west = IVec3::new(-3, DEEP, 20);
         world.set_block(west, Block::Air).unwrap();
         world
@@ -684,7 +765,7 @@ mod tests {
     /// spec M4 的验收："在区块边界处挖和放，两边区块的网格都能正确更新"。
     #[test]
     fn digging_on_a_chunk_border_updates_both_meshes() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let (center, west) = (IVec2::ZERO, IVec2::new(-1, 0));
         let before = (faces(&world, center), faces(&world, west));
         // 挖掉区块 (0, 0) 最西边一列地下深处的一块石头：自己区块里露出 5 个面（上、下、南、北、东），
@@ -699,18 +780,18 @@ mod tests {
 
     #[test]
     fn the_highest_solid_block_counts_anything_that_is_not_air() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(IVec3::new(0, 120, 0), Block::Planks);
         assert_eq!(world.highest_solid(0, 0), Some(120));
         assert_eq!(world.highest_solid(1000, 0), None);
     }
 
-    /// 加载时按世界自己的种子生成：区块卸载以后再生成，才是原来的地形。
+    /// 加载时按世界自己的地图生成：区块卸载以后再生成，才是原来的地形。
     #[test]
-    fn chunks_are_generated_with_the_world_seed() {
+    fn chunks_are_generated_with_the_world_map() {
         let seed = 7;
-        let world = World::generate(seed, IVec2::ZERO, 1);
-        assert_eq!(world.seed(), seed);
+        let world = World::generate(crate::maps::hills_with_seed(seed), IVec2::ZERO, 1);
+        assert_eq!(world.map().seed, seed);
         for pos in chunks_in_radius(IVec2::ZERO, 2) {
             assert!(
                 *world.chunks[&pos].chunk == generate_chunk(seed, pos),
@@ -721,7 +802,7 @@ mod tests {
 
     #[test]
     fn a_chunk_with_all_its_data_but_no_mesh_is_not_loaded() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         assert_eq!((world.chunk_count(), world.meshed_count()), (0, 0));
         for pos in chunks_in_radius(IVec2::ZERO, 1) {
             world.insert_chunk(pos, generate_chunk(SEED, pos));
@@ -738,7 +819,7 @@ mod tests {
 
     #[test]
     fn unmarking_a_mesh_unloads_the_chunk_but_keeps_its_data() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.unmark_meshed(IVec2::ZERO);
         assert!(!world.is_meshed(IVec2::ZERO));
         assert_eq!(world.block(IVec3::new(5, DEEP, 5)), None);
@@ -749,7 +830,7 @@ mod tests {
 
     #[test]
     fn edits_are_put_back_when_a_chunk_is_generated_again() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let dug = IVec3::new(5, DEEP, 5);
         let placed = IVec3::new(6, 120, 6);
         world.set_block(dug, Block::Air).unwrap();
@@ -769,7 +850,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn a_chunk_without_all_its_neighbors_data_cannot_be_meshed() {
-        let mut world = World::new(SEED);
+        let mut world = World::new(crate::maps::hills_with_seed(SEED));
         world.insert_chunk(IVec2::ZERO, generate_chunk(SEED, IVec2::ZERO));
         world.mark_meshed(IVec2::ZERO);
     }
@@ -777,7 +858,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn data_next_to_a_meshed_chunk_cannot_be_removed() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.remove_chunk(IVec2::new(2, 0)); // 区块 (1, 0) 有网格，它要用 (2, 0) 的数据
     }
 
@@ -788,19 +869,19 @@ mod tests {
         let hole = IVec3::new(31, DEEP, 7); // 区块 (1, 0) 最东边一列
         let east = IVec2::new(2, 0);
         // 有网格的是 x 方向的区块 -1..=1；区块 (2, 0) 只有数据。
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         world.set_block(hole, Block::Air).unwrap();
         loader::load_now(&mut world, IVec2::new(1, 0), 1);
         assert!(world.is_meshed(east));
         assert_eq!(world.block(hole), Some(Block::Air));
-        let untouched = World::generate(SEED, IVec2::new(1, 0), 1);
+        let untouched = World::generate(crate::maps::hills_with_seed(SEED), IVec2::new(1, 0), 1);
         assert_eq!(faces(&world, east), faces(&untouched, east) + 1);
         assert_eq!(faces(&world, east), brute_force_faces(&world, east));
     }
 
     #[test]
     fn a_border_edit_still_shows_on_both_sides_after_walking_away_and_back() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let border = IVec3::new(0, DEEP, 7); // 区块 (0, 0) 最西边一列，挨着区块 (-1, 0)
         world.set_block(border, Block::Air).unwrap();
         let sides = [IVec2::ZERO, IVec2::new(-1, 0)];
@@ -824,7 +905,7 @@ mod tests {
 
     #[test]
     fn every_change_to_a_chunk_gets_a_version_never_used_before() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1); // 数据 5 × 5，网格 3 × 3
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1); // 数据 5 × 5，网格 3 × 3
         let mut seen: HashSet<u64> = world
             .data_chunks()
             .map(|pos| version(&world, pos))
@@ -848,7 +929,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_keeps_the_data_it_was_taken_with() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let snapshot = world.snapshot(IVec2::ZERO).unwrap();
         let faces_before = snapshot.mesh().1.len() / 6;
         world.set_block(IVec3::new(5, DEEP, 5), Block::Air).unwrap();
@@ -859,7 +940,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_current_until_any_of_its_9_chunks_changes() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let center = world.snapshot(IVec2::ZERO).unwrap();
         let corner = world.snapshot(IVec2::new(-1, -1)).unwrap(); // 它的 3 × 3：x、z 都在 -2..=0
         assert!(world.is_current(IVec2::ZERO, &center.versions()));
@@ -873,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_stays_out_of_date_after_a_neighbor_is_removed_and_generated_again() {
-        let mut world = World::generate(SEED, IVec2::ZERO, 1);
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
         let east = IVec2::new(1, 0);
         let snapshot = world.snapshot(east).unwrap();
         for z in -1..=1 {

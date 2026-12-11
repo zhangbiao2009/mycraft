@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_single_frame_draws_what_the_host_draws() {
-        let mut mobs = Mobs::new(1);
+        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(2.5, 64.0, 0.5));
         mobs.add(MobKind::Mushroom, Vec3::new(-4.5, 64.0, 3.5));
         let mut remote = Remote::default();

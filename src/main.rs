@@ -15,6 +15,7 @@ mod hash;
 mod health;
 mod input;
 mod logging;
+mod maps;
 mod mobs;
 mod net;
 mod player;
@@ -35,16 +36,13 @@ use winit::event_loop::EventLoop;
 use crate::net::{Mode, Session};
 use crate::watchdog::Heartbeat;
 
-/// 世界种子：同一个种子永远生成同一个世界。一个人玩和当主机都用它；加入的一方用主机给的。
-const WORLD_SEED: u32 = 2026;
-
 fn main() -> Result<(), winit::error::EventLoopError> {
     // 日志同时写到终端和 mycraft.log（见 logging.rs）。
     let log_file = logging::init();
     // 看门狗：主线程锁着鼠标卡住时结束进程，免得整个桌面跟着卡死（见 watchdog.rs）。
     let heartbeat = Arc::new(Heartbeat::default());
     watchdog::spawn(heartbeat.clone(), log_file);
-    // 联机（M11）：加入的一方要先连上主机、拿到世界种子，才能生成世界，所以在打开窗口之前做。
+    // 联机（M11）：加入的一方要先连上主机、知道玩哪张地图，才能生成世界，所以在打开窗口之前做。
     // 参数写错退出码是 2，当不了主机、加入不了是 1（原因写在日志里）。
     let session = match start_session() {
         Ok(session) => session,
@@ -58,14 +56,16 @@ fn main() -> Result<(), winit::error::EventLoopError> {
 }
 
 /// 按启动参数开始：一个人玩、当主机，或者找到主机加入。失败时日志写明原因，返回退出码。
+/// 一个人玩和当主机用 `--map` 选的地图，没选就是清单里的第一张（`hills`，原来的世界）。
 fn start_session() -> Result<Session, i32> {
-    let mode = net::parse_args(std::env::args().skip(1)).map_err(|usage| {
+    let start = net::parse_args(std::env::args().skip(1)).map_err(|usage| {
         log::error!("{usage}");
         2
     })?;
-    match mode {
-        Mode::Alone => Ok(Session::alone(WORLD_SEED)),
-        Mode::Host => Session::host(WORLD_SEED).map_err(|err| {
+    let map = || Arc::new((start.map.unwrap_or(&maps::MAPS[0]).build)());
+    match start.mode {
+        Mode::Alone => Ok(Session::alone(map())),
+        Mode::Host => Session::host(map()).map_err(|err| {
             log::error!("Could not host a game on port {}: {err}", net::PORT);
             1
         }),
