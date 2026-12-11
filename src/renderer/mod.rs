@@ -18,7 +18,10 @@ mod entity;
 mod hud;
 mod overlay;
 mod pipeline;
+mod text;
 mod texture;
+
+pub use text::{GOLD, GREY, Line, WHITE};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,6 +51,14 @@ const SKY_COLOR: wgpu::Color = wgpu::Color {
     r: 0.242,
     g: 0.617,
     b: 0.831,
+    a: 1.0,
+};
+
+/// 选地图的画面（M12c）的底色：深蓝灰，sRGB (24, 28, 36) 的线性值。白字、金字在上面看得清。
+const MENU_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.009,
+    g: 0.012,
+    b: 0.018,
     a: 1.0,
 };
 
@@ -289,6 +300,11 @@ impl Renderer {
         self.hud.set_charge(&self.queue, draw);
     }
 
+    /// 换上屏幕正中要写的几行字（M12c，排法见 text.rs）；空的就不写。
+    pub fn set_text(&mut self, lines: Vec<text::Line>) {
+        self.hud.set_text(&self.device, &self.queue, lines);
+    }
+
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。
     ///
     /// 网格是空的（整个区块没有一个看得见的面，比如全是空气）时，只删掉旧网格：
@@ -364,22 +380,19 @@ impl Renderer {
         self.surface_needs_configure = true;
     }
 
-    /// 画一帧。`settings` 是调试开关：用哪个管线变体、开不开 VSync。
+    /// 准备画一帧：需要时先重新配置 surface（窗口改了大小、`vsync` 变了），再取一张交换链纹理来画。
+    /// 画游戏和画选地图的画面都从这里开始。
     ///
-    /// 返回 false 表示窗口现在看不见（尺寸为 0，或者被完全挡住），这一帧没画，
-    /// 调用方先别急着请求下一帧；等窗口重新可见时会收到事件，到时候再继续。
-    ///
-    /// 每进入一步（配置、取纹理、绘制、交画面）都记进 `heartbeat`：卡住时看门狗能报出卡在哪一步。
-    pub fn render(
+    /// 取不到时返回 `Err`：里面是 `render` 该返回什么（false 表示窗口现在看不见，先别请求下一帧）。
+    fn acquire(
         &mut self,
-        camera: &Camera,
-        settings: &DebugSettings,
+        vsync: bool,
         heartbeat: &Heartbeat,
-    ) -> bool {
+    ) -> Result<wgpu::SurfaceTexture, bool> {
         // 尺寸为 0（比如 Windows 上最小化时）：用 0 去 configure 会 panic，而且也没有东西可画。
         // 等窗口恢复后会收到 Resized，到时候再画。
         if self.config.width == 0 || self.config.height == 0 {
-            return false;
+            return Err(false);
         }
         // VSync 开关（F4）：
         // - Fifo：画好的画面排队，等显示器下一次刷新才换上去。不会撕裂，但帧率被锁在刷新率上；
@@ -387,7 +400,7 @@ impl Renderer {
         //   帧率能跑多高就多高，这时的帧时间才是一帧真正花的时间。
         //   Immediate 可能会撕裂：显示器刷到一半时换了画面，上下两半来自不同的帧。
         // 换 present mode 要重新 configure surface，和窗口改大小一样，标记一下，下面统一处理。
-        let present_mode = if settings.vsync {
+        let present_mode = if vsync {
             wgpu::PresentMode::Fifo
         } else {
             wgpu::PresentMode::AutoNoVsync
@@ -408,7 +421,8 @@ impl Renderer {
             let scale = self.window.scale_factor() as f32;
             let (width, height) = (self.config.width, self.config.height);
             self.overlay.resize(&self.queue, width, height, scale);
-            self.hud.resize(&self.queue, width, height, scale);
+            self.hud
+                .resize(&self.device, &self.queue, width, height, scale);
             self.surface_needs_configure = false;
         }
 
@@ -423,14 +437,14 @@ impl Renderer {
                 frame
             }
             // 取纹理超时：这一帧不画了，下一帧再试。
-            wgpu::CurrentSurfaceTexture::Timeout => return true,
+            wgpu::CurrentSurfaceTexture::Timeout => return Err(true),
             // 窗口被完全挡住或最小化（macOS 的 Metal 会这样返回）：先停下，等窗口重新可见。
             // 如果这里也马上请求下一帧，就会不停地空转，占满一个 CPU 核。
-            wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Occluded => return Err(false),
             // surface 的属性变了（比如尺寸），配置已经过期：下一帧重新配置后再画。
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface_needs_configure = true;
-                return true;
+                return Err(true);
             }
             // surface 丢失了：重新创建 surface，下一帧配置后再画。
             wgpu::CurrentSurfaceTexture::Lost => {
@@ -439,16 +453,34 @@ impl Renderer {
                     .create_surface(self.window.clone())
                     .expect("Failed to recreate the GPU surface");
                 self.surface_needs_configure = true;
-                return true;
+                return Err(true);
             }
             // 只有装了自定义的错误处理时才会走到这里；默认情况下，wgpu 遇到 validation
             // 错误会直接 panic。
             wgpu::CurrentSurfaceTexture::Validation => {
                 log::error!("Validation error while acquiring the surface texture");
-                return true;
+                return Err(true);
             }
         };
+        Ok(frame)
+    }
 
+    /// 画一帧。`settings` 是调试开关：用哪个管线变体、开不开 VSync。
+    ///
+    /// 返回 false 表示窗口现在看不见（尺寸为 0，或者被完全挡住），这一帧没画，
+    /// 调用方先别急着请求下一帧；等窗口重新可见时会收到事件，到时候再继续。
+    ///
+    /// 每进入一步（配置、取纹理、绘制、交画面）都记进 `heartbeat`：卡住时看门狗能报出卡在哪一步。
+    pub fn render(
+        &mut self,
+        camera: &Camera,
+        settings: &DebugSettings,
+        heartbeat: &Heartbeat,
+    ) -> bool {
+        let frame = match self.acquire(settings.vsync, heartbeat) {
+            Ok(frame) => frame,
+            Err(keep_going) => return keep_going,
+        };
         heartbeat.enter(Stage::Draw);
         let view = frame
             .texture
@@ -541,6 +573,42 @@ impl Renderer {
         if settings.vsync {
             self.window.pre_present_notify();
         }
+        self.queue.present(frame);
+        true
+    }
+}
+
+impl Renderer {
+    /// 画选地图的画面（M12c）：底色上只有字（`set_text`），没有世界、心和准星。VSync 开着：
+    /// 菜单不用跑得比显示器快。返回值和 `render` 一样。
+    pub fn render_menu(&mut self, heartbeat: &Heartbeat) -> bool {
+        let frame = match self.acquire(true, heartbeat) {
+            Ok(frame) => frame,
+            Err(keep_going) => return keep_going,
+        };
+        heartbeat.enter(Stage::Draw);
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("menu encoder"),
+            });
+        {
+            let mut pass = begin_pass(
+                &mut encoder,
+                "menu pass",
+                &view,
+                &self.depth_view,
+                wgpu::LoadOp::Clear(MENU_COLOR),
+            );
+            self.hud.draw_text(&mut pass);
+        }
+        self.queue.submit([encoder.finish()]);
+        heartbeat.enter(Stage::Present);
+        // 见 `render` 里同一个地方。
+        self.window.pre_present_notify();
         self.queue.present(frame);
         true
     }

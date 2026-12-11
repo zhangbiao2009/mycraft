@@ -2,7 +2,8 @@
 //!
 //! winit 0.30 通过 `ApplicationHandler` trait 把事件交给我们：事件循环每拿到一个事件，
 //! 就调用这里对应的方法。窗口和渲染器在 `resumed` 里创建，因为有些平台（如 Android）
-//! 只有在应用进入"可见"状态之后，才允许创建窗口和图形 surface。
+//! 只有在应用进入"可见"状态之后，才允许创建窗口和图形 surface。从选地图的画面过来时（M12c），
+//! 窗口和渲染器已经有了，由 `Launcher` 交给 `show`。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -132,7 +133,7 @@ pub struct App {
 
 impl App {
     /// 开局先把以原点为中心的区块在主线程上一次加载齐（见 `World::generate`），再算出生点。
-    /// 网格等窗口和 GPU 准备好以后在 `resumed` 里生成；之后每帧跟着玩家加载、卸载，
+    /// 网格等窗口和 GPU 准备好以后在 `show` 里生成；之后每帧跟着玩家加载、卸载，
     /// 慢的活交给工作线程（见 `load_chunks`）。
     ///
     /// 地图来自 `session`：一个人玩和当主机用自己选的，加入的一方用主机的，地形、建筑才一样。
@@ -152,7 +153,7 @@ impl App {
         );
         let mut audio = Audio::start();
         receive(&mut session, &mut world, &mut audio);
-        // 网格还一个都没上传（`resumed` 里一起建），不用重建。
+        // 网格还一个都没上传（`show` 里一起建），不用重建。
         world.take_dirty();
         // 自动存档在放好存档里的改动以后再建：读进来的不用再存一遍。
         let autosave = saves.map(|saves| Autosave::new(saves, &world, Instant::now()));
@@ -203,32 +204,46 @@ impl App {
     }
 }
 
+impl App {
+    /// 开始画：把网格都传到 GPU 上，标题栏写上地图的名字，然后开始连续渲染。
+    /// 窗口可能是自己刚开的（`resumed`），也可能是选地图的画面用过的（M12c，见 launch.rs）。
+    pub fn show(&mut self, mut renderer: Renderer) {
+        upload_meshes(&self.world, &mut renderer);
+        let title = window_title(self.world.map());
+        self.heartbeat
+            .calling_window_system(|| renderer.window().set_title(&title));
+        // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
+        renderer.window().request_redraw();
+        self.renderer = Some(renderer);
+        // 从现在开始计时：上面创建 GPU 设备、编译管线、生成世界要花不少时间，不能算进第一帧的帧时间，
+        // 否则标题栏的第一次统计会显示偏低的 FPS。
+        self.last_frame = Instant::now();
+        // 渲染循环从这里开始：算一次心跳。
+        self.heartbeat.resume();
+    }
+}
+
+/// 开窗口（标题是 `title`），建好画它的渲染器。
+pub fn open_window(event_loop: &ActiveEventLoop, title: &str) -> Renderer {
+    let attributes = Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(WINDOW_SIZE);
+    let window = Arc::new(
+        event_loop
+            .create_window(attributes)
+            .expect("Failed to create window"),
+    );
+    Renderer::new(window, event_loop.owned_display_handle())
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // 有些平台会多次调用 resumed，窗口只创建一次。
         if self.renderer.is_some() {
             return;
         }
-
-        let attributes = Window::default_attributes()
-            .with_title(window_title(self.world.map()))
-            .with_inner_size(WINDOW_SIZE);
-        let window = Arc::new(
-            event_loop
-                .create_window(attributes)
-                .expect("Failed to create window"),
-        );
-        let mut renderer = Renderer::new(window, event_loop.owned_display_handle());
-        upload_meshes(&self.world, &mut renderer);
-
-        // 请求第一帧，启动下面 RedrawRequested 里的连续渲染。
-        renderer.window().request_redraw();
-        self.renderer = Some(renderer);
-        // 从现在开始计时：上面创建 GPU 设备、编译管线要花不少时间，不能算进第一帧的帧时间，
-        // 否则标题栏的第一次统计会显示偏低的 FPS。
-        self.last_frame = Instant::now();
-        // 渲染循环从这里开始：算一次心跳。
-        self.heartbeat.resume();
+        let renderer = open_window(event_loop, &window_title(self.world.map()));
+        self.show(renderer);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

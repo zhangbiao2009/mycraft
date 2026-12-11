@@ -1,11 +1,13 @@
 //! 屏幕上的心（生命值）、闪屏（受伤闪红、死了以后一直是红的；爆炸时闪白）、死亡画面
-//! （碎掉的心、提示点击的鼠标）和拉弓时准星下面的蓄力条。不写字，全是像素画和矩形。
+//! （碎掉的心、提示点击的鼠标）和拉弓时准星下面的蓄力条，全是像素画和矩形。
+//! 字（M12c）也走这条管线：每个点一个小方块，怎么排见 text.rs。
 //!
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
 use crate::health::{DeathScreen, HEART_COUNT, Health, Heart};
 use crate::renderer::overlay::CROSSHAIR_HALF_LENGTH;
 use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline, vertex_buffer};
+use crate::renderer::text::{Line, text_vertices};
 
 /// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
 ///
@@ -95,6 +97,9 @@ const CHARGE_BELOW_MIDDLE: f32 = CROSSHAIR_HALF_LENGTH + 6.0;
 /// 蓄力条的顶点数：外框、槽、填的部分，3 个矩形。GPU 的顶点缓冲按这个大小建。
 const MAX_CHARGE_VERTICES: usize = 3 * 6;
 
+/// 字的缓冲一开始放得下多少个顶点（放不下时自动换大的，见 `Batch::set`）：大约 100 个字。
+const TEXT_START_VERTICES: usize = 100 * 16 * 6;
+
 /// 描边：接近黑色。
 const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
 /// 满的部分：sRGB (220, 30, 30) 的线性值。
@@ -102,9 +107,9 @@ const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
 /// 空的部分：sRGB (70, 70, 70) 的线性值。
 const GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
 /// 鼠标的身体、没拉满的蓄力条：sRGB (231, 231, 231) 的线性值。
-const WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
+pub const WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
 /// 亮着的左键、拉满的蓄力条（金黄色）：sRGB (255, 220, 60) 的线性值。暗着时左键和身体一样白。
-const GOLD: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
+pub const GOLD: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
 
 /// 一排 10 颗心的顶点，屏幕下方居中。每个不透明的图案像素一个矩形（6 个顶点，颜色相同）。
 ///
@@ -253,7 +258,7 @@ pub fn charge_bar_vertices(
 /// 从 `lo`（左下）到 `hi`（右上）的矩形，单位是物理像素（从窗口左下角数起）。
 /// 四条边先取整到最近的物理像素（为什么见 `heart_row_vertices`），再换成 NDC：
 /// `x_ndc = x × 2 / width − 1`，`y_ndc = y × 2 / height − 1`。
-fn pixel_rect(
+pub(super) fn pixel_rect(
     (x0, y0): (f32, f32),
     (x1, y1): (f32, f32),
     (width, height): (f32, f32),
@@ -398,6 +403,9 @@ pub struct Hud {
     /// 受伤闪红（纯红）、爆炸闪白（纯白）。
     red: Tint,
     white: Tint,
+    /// 现在要写的几行字（M12c，见 text.rs）和它们的小方块。字有多少不一定，缓冲放不下时换大的。
+    text: Vec<Line>,
+    text_batch: Batch,
 }
 
 impl Hud {
@@ -453,12 +461,21 @@ impl Hud {
             charge_bar: Batch::new::<HudVertex>(device, "charge bar vertices", MAX_CHARGE_VERTICES),
             red: Tint::new(device, "red tint vertices", [1.0, 0.0, 0.0]),
             white: Tint::new(device, "white flash vertices", [1.0, 1.0, 1.0]),
+            text: Vec::new(),
+            text_batch: Batch::new::<HudVertex>(device, "text vertices", TEXT_START_VERTICES),
         }
     }
 
-    /// 窗口大小或缩放比例变了：按新的尺寸重画心、死亡画面和蓄力条。surface 重新配置但尺寸没变时
+    /// 窗口大小或缩放比例变了：按新的尺寸重画心、死亡画面、蓄力条和字。surface 重新配置但尺寸没变时
     /// （比如 F4 切换 VSync）什么也不做。
-    pub fn resize(&mut self, queue: &wgpu::Queue, width: u32, height: u32, scale: f32) {
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) {
         if self.size == Some((width, height, scale)) {
             return;
         }
@@ -466,6 +483,30 @@ impl Hud {
         self.write_hearts(queue);
         self.write_death(queue);
         self.write_charge(queue);
+        self.write_text(device, queue);
+    }
+
+    /// 换上要写的字（M12c）；空的就什么也不写。
+    pub fn set_text(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: Vec<Line>) {
+        if self.text != lines {
+            self.text = lines;
+            self.write_text(device, queue);
+        }
+    }
+
+    /// 按现在的字和窗口尺寸重写字的缓冲。窗口尺寸还不知道时先不写（`resize` 时会补上）。
+    fn write_text(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some((width, height, _)) = self.size else {
+            return;
+        };
+        let vertices = text_vertices(&self.text, width, height);
+        self.text_batch.set(device, queue, &vertices);
+    }
+
+    /// 只画字（选地图的画面，见 `Renderer::render_menu`）。
+    pub fn draw_text(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_pipeline(&self.pipeline);
+        self.text_batch.draw(pass);
     }
 
     /// 生命值变了（心的满 / 半 / 空、闪屏的不透明度、死亡画面），才重写对应的缓冲。
@@ -523,8 +564,8 @@ impl Hud {
         self.charge_bar.write(queue, &vertices);
     }
 
-    /// 在所有东西都画完以后调用：先画闪红、再画闪白，然后是死亡画面、心，最后是蓄力条：
-    /// 死亡画面、心和蓄力条都不会被染色。
+    /// 在所有东西都画完以后调用：先画闪红、再画闪白，然后是死亡画面、心、蓄力条，最后是字：
+    /// 死亡画面、心、蓄力条和字都不会被染色。
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
         self.red.draw(pass);
@@ -532,6 +573,7 @@ impl Hud {
         self.death_screen.draw(pass);
         self.heart_row.draw(pass);
         self.charge_bar.draw(pass);
+        self.text_batch.draw(pass);
     }
 }
 

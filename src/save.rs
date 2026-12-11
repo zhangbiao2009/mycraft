@@ -103,7 +103,6 @@ impl Saves {
     }
 
     /// 这张地图有存档（M12c 的菜单上写 `saved`）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "the M12c menu shows it"))]
     pub fn exists(&self, id: &str) -> bool {
         self.file(id, "save").is_file()
     }

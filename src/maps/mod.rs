@@ -163,7 +163,6 @@ pub struct Map {
     /// 菜单和标题栏上显示的名字。
     pub name: &'static str,
     /// 一句英文介绍（M12c 的菜单上显示）。
-    #[expect(dead_code, reason = "the M12c menu shows it")]
     pub about: &'static str,
     /// 地图的样子改了就加 1（见模块注释）。
     pub revision: u32,

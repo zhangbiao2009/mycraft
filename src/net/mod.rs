@@ -122,7 +122,7 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 启动参数写错时日志里的那一行。
 pub const USAGE: &str =
-    "usage: mycraft [--map ID] [--new] [--host] | mycraft --join [ADDRESS[:PORT]]";
+    "usage: mycraft [--map ID [--new]] [--host] | mycraft --join [ADDRESS[:PORT]]";
 
 /// 怎么玩：启动参数决定。
 #[derive(Debug, PartialEq)]
@@ -135,12 +135,19 @@ pub enum Mode {
     Join(Option<SocketAddr>),
 }
 
-/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`，用 `hills`；加入的人一定是 `None`），
-/// 要不要从头开始（`--new`，M12b：不读存档，原来的存档留成 `.old`；加入的人一定是 `false`）。
+/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`：先出选地图的画面，M12c；加入的人一定是 `None`），
+/// 要不要从头开始（`--new`，M12b：不读存档，原来的存档留成 `.old`；只能和 `--map` 一起）。
 pub struct Start {
     pub mode: Mode,
     pub map: Option<&'static MapInfo>,
     pub new: bool,
+}
+
+impl Start {
+    /// 要不要先出选地图的画面（M12c）：没带 `--map`、又不是加入（加入的人玩主机的地图）。
+    pub fn needs_menu(&self) -> bool {
+        self.map.is_none() && !matches!(self.mode, Mode::Join(_))
+    }
 }
 
 /// 看启动参数（不含程序名）：`--host`、`--join`、`--join 地址[:端口]`，或者什么都不加；
@@ -191,6 +198,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, Strin
     if new && matches!(mode, Mode::Join(_)) {
         return Err(format!(
             "--new does not go with --join: a guest plays the host's world; {USAGE}"
+        ));
+    }
+    // 不带 `--map` 时先出选地图的画面，那里自己会问接着玩还是从头开始（M12c）。
+    if new && map.is_none() {
+        return Err(format!(
+            "--new goes with --map: it starts that map over (without --map the menu asks); {USAGE}"
         ));
     }
     Ok(Start { mode, map, new })
@@ -1081,9 +1094,9 @@ mod tests {
     #[test]
     fn new_starts_over() {
         for list in [
-            &["--new"][..],
-            &["--map", "arena", "--new"],
-            &["--new", "--host"],
+            &["--map", "arena", "--new"][..],
+            &["--new", "--map", "castle", "--host"],
+            &["--host", "--new", "--map", "meadow"],
         ] {
             let start = parse_args(list.iter().map(|arg| arg.to_string())).unwrap();
             assert!(start.new, "{list:?}");
@@ -1100,6 +1113,32 @@ mod tests {
             &["--new", "--new"],
         ] {
             assert!(args(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// 没有 `--map`、不是加入时先选地图（M12c）。
+    #[test]
+    fn the_menu_shows_without_a_map_and_not_when_joining() {
+        let start = |list: &[&str]| parse_args(list.iter().map(|arg| arg.to_string())).unwrap();
+        for list in [&[][..], &["--host"]] {
+            assert!(start(list).needs_menu(), "{list:?}");
+        }
+        for list in [
+            &["--map", "arena"][..],
+            &["--host", "--map", "castle"],
+            &["--join"],
+            &["--join", "1.2.3.4"],
+        ] {
+            assert!(!start(list).needs_menu(), "{list:?}");
+        }
+    }
+
+    /// `--new` 要和 `--map` 一起：不选地图时，菜单自己会问接着玩还是从头开始（M12c）。
+    #[test]
+    fn new_needs_a_map() {
+        for wrong in [&["--new"][..], &["--new", "--host"]] {
+            let err = args(wrong).unwrap_err();
+            assert!(err.contains("--new goes with --map"), "{err}");
         }
     }
 
