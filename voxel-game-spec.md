@@ -154,63 +154,10 @@ Mac 笔记本上 F1–F5 默认是系统功能键，需要按住 `fn`。
 - **F3 冻结视锥**：冻结后，视锥剔除一直用冻结那一刻的视锥，相机可以自由飞出去，从外面看哪些区块没有被画。
 - **F4 VSync**：在 `PresentMode::Fifo` 和 `PresentMode::AutoNoVsync` 之间切换，并重新配置 surface。
 
-## 5. 模块划分（建议）
+## 5. 模块划分
 
-```
-src/
-  main.rs            // 入口，创建 event loop
-  app.rs             // winit 应用状态、事件分发、主循环
-  input.rs           // 按键和鼠标状态、鼠标锁定
-  debug.rs           // 调试开关、标题栏统计信息
-  goal.rs            // M12d：地图的目标：数进度、判断输赢、要写的字（纯逻辑）
-  camera.rs          // 相机：位置、yaw/pitch、view/projection 矩阵、视锥
-  player.rs          // 玩家 AABB、移动、重力、碰撞、飞行模式
-  raycast.rs         // 体素射线遍历（DDA）
-  health.rs          // M9a：生命值、无敌时间、摔伤、回血、死亡和复活的计时
-  body.rs            // M9b：玩家和怪物共用的身体物理（重力、碰撞、跳跃、击退）
-  rng.rs             // M9b：怪物用的小随机数生成器（xorshift）
-  combat.rs          // M9c、M9d、M9f：射线和 AABB 求交、爆炸的范围和伤害、拉弓的计时和箭的数值
-  projectile.rs      // M9f：抛出去的东西（箭、M9h 的孢子球）：重力下飞行、扫过的路上碰到哪个方块
-  arrows.rs          // M9f：所有的箭：射出、飞、射中怪物、插在方块上、消失
-  mobs/              // M9b 起
-    mod.rs           // 所有怪物：生成、消失、每一步更新
-    spore.rs         // M9h：紫蘑菇吐的孢子球：瞄准、飞、打中玩家或者碰到方块
-    model/           // 长方体模型 → 顶点（纯函数）：mod.rs 怪物、剑、弓、箭；figure.rs（M9g）玩家的手和整个人
-  sound/             // M10：声音
-    mod.rs           // Sound 枚举；Audio：主线程这一头（听的人在哪、放哪个声音、静音）
-    synth.rs         // 用代码合成每个声音（纯函数；脚步有 4 个版本）
-    mixer.rs         // 位置 → 左右音量；把正在放的声音加起来；挑脚步的版本（纯逻辑，音频线程用）
-    output.rs        // cpal：打开声卡、音频线程的回调
-  net/               // M11：局域网联机
-    mod.rs           // 启动参数（--host / --join）；Session：主线程这一头（发自己的状态、收别人的）
-    protocol.rs      // 消息类型、版本号；一条消息 = 4 字节长度 + postcard 编码
-    link.rs          // 一条 TCP 连接：收信线程、发信线程、报平安、超时
-    find.rs          // 用 UDP 找主机：加入的一方问，主机答
-    track.rs         // 别人的样子：收到的状态，晚 0.1 秒插值
-  maps/              // M12a：地图（一张一个文件）和做地图用的 Builder
-  save.rs            // M12b：存档的读、写、改名
-  menu.rs            // M12c：选地图的画面（按键 → 选中哪张、要写的字，纯逻辑）
-  launch.rs          // M12c：先出选地图的画面，选好了再生成世界、交给 App
-  renderer/
-    mod.rs           // wgpu 设备、surface、每帧绘制流程
-    pipeline.rs      // 渲染管线（含调试用的变体）、bind group
-    texture.rs       // 方块贴图（程序生成，含 mipmap）、深度纹理
-    hud.rs           // M9a：屏幕下方的心、屏幕闪红闪白
-    text.rs          // M12c：8 × 8 点阵的英文字：排版、每个点一个小方块
-    entity.rs        // M9b 起：怪物和剑的管线
-    shaders/
-      voxel.wgsl     // 方块着色器
-      overlay.wgsl   // 准星、选中框
-      hud.wgsl       // 心和闪屏
-      entity.wgsl    // 怪物和剑
-  world/
-    mod.rs           // World：管理所有区块、按世界坐标读写方块
-    block.rs         // Block 枚举、属性（是否实心、是否透明、各面贴图编号）
-    chunk.rs         // Chunk 数据结构、版本号
-    terrain.rs       // 地形生成（噪声、树）
-    mesher.rs        // 3×3 区块数据 → 中间区块的网格（面剔除），纯函数
-    loader.rs        // 后台线程生成区块和网格、加载和卸载
-```
+模块怎么分、新东西放哪儿、谁不能用谁，见仓库根目录的 `ARCHITECTURE.md`（代码结构图），以那里为准。
+里程碑要加新文件时，同时在结构图里登记。
 
 ### 主循环
 
