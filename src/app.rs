@@ -310,7 +310,7 @@ impl ApplicationHandler for App {
                     MouseButton::Left if self.weapon == Weapon::Bow => self.bow.start(),
                     MouseButton::Left => {
                         // 每次按下都挥一下剑（"嗖"）；砍不砍得到怪物，看下面。
-                        self.sword.swing();
+                        self.sword.swing(self.player.falling());
                         self.audio.play(Sound::Swing);
                         // 别人那里在我眼睛那儿"嗖"一声（M11e）。
                         self.session.act(Act::Swing { eye });
@@ -344,15 +344,16 @@ impl ApplicationHandler for App {
                             // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
                             // 只挥剑，不扣血，也不挖它身后的方块。
                             Swing::Cooldown | Swing::Falling => {}
-                            // 砍中了（剑的冷却已经开始了，见 `mobs::swing_on`）："啪"马上响。
+                            // 砍中了（剑的冷却已经开始了，见 `mobs::swing_on`）："啪"马上响，
+                            // 跳劈是"咔啪"（M14b，`sword_hit_sound`）。
                             // 怪物就在 3.5 格以内，声音直接放在玩家身上。还剩多少血、砍没砍死
                             // 在 `Event::Struck` 里报（见下面放怪物的声音那里）。
-                            Swing::Hit { .. } => self.audio.play(Sound::Hit),
+                            Swing::Hit { .. } => self.audio.play(sword_hit_sound(&self.sword)),
                             // 砍中了别人（M13）："啪"马上响，不挖他身后的方块。他掉没掉血、
                             // "哎"不"哎"，由主机算好、他那台电脑扣（见 `Session::take_hurts`）。
                             Swing::HitPlayer { id } => {
                                 log::info!("Hit player {id}");
-                                self.audio.play(Sound::Hit);
+                                self.audio.play(sword_hit_sound(&self.sword));
                             }
                         }
                     }
@@ -412,7 +413,8 @@ impl ApplicationHandler for App {
                     return;
                 };
                 let pressed = event.state.is_pressed();
-                self.keys.set(code, pressed);
+                // 带上按下的时刻：连按两下 W 就跑（M14b，见 input.rs）。
+                self.keys.set(code, pressed, Instant::now());
                 if !pressed {
                     return;
                 }
@@ -576,6 +578,7 @@ impl ApplicationHandler for App {
                 // 窗口最小化或被挡住后恢复，第一帧可能隔了好几秒，最多补 5 步，玩家不会一下子瞬移出去。
                 let input = self.keys.move_input();
                 let before = *self.player.health();
+                let was_running = self.player.running();
                 let mut mob_events = Vec::new();
                 for _ in 0..self.timestep.advance(frame_time) {
                     let stride_before = stride(&self.player);
@@ -684,6 +687,18 @@ impl ApplicationHandler for App {
                     self.bow.cancel();
                 }
                 log_health_change(&before, self.player.health());
+                // 跑（M14b）：开始跑、不跑了各记一行；视野跟着慢慢变宽、变回来。
+                if self.player.running() != was_running {
+                    log::info!(
+                        "{}",
+                        if self.player.running() {
+                            "Running"
+                        } else {
+                            "Stopped running"
+                        }
+                    );
+                }
+                self.camera.ease_fov(self.player.running(), frame_time);
                 // 这一帧受了伤（怪打、摔、炸、孢子球都算）就"哎"一声，死了换成更长的那声。
                 if let Some(sound) =
                     sound::hurt_sound(before.points(), self.player.health().points())
@@ -1109,6 +1124,17 @@ fn held(weapon: Weapon, sword: &Sword, bow: &Bow) -> model::Held {
     }
 }
 
+/// 剑砍中了（怪物或者人）响哪个声音：平常是"啪"；这一下是跳劈（M14b，往下落的时候挥的）时
+/// 是更脆、更响的"咔啪"，并记一行日志。
+fn sword_hit_sound(sword: &Sword) -> Sound {
+    if sword.falling() {
+        log::info!("Critical hit");
+        Sound::Crit
+    } else {
+        Sound::Hit
+    }
+}
+
 /// 方块 `pos` 的中心（挖、放方块的声音从这里发出来）。
 fn block_center(pos: IVec3) -> Vec3 {
     pos.as_vec3() + Vec3::splat(0.5)
@@ -1264,7 +1290,7 @@ mod tests {
         ];
         let sword = |id| Strike {
             id,
-            hit: Hit::Sword,
+            hit: Hit::Sword { crit: false },
             dir: Vec3::X,
         };
         apply_strikes(

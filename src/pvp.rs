@@ -13,17 +13,20 @@
 //!   aim 画着的 B ──"我打了 B"──→ check（够得着？B 能挨打？）
 //!                               hurt → Event::Hurt ──跟着怪物──→ 扣 1 点，最少剩 1 点，往后推
 //! ```
+//!
+//! 跳劈（M14b，往下落的时候挥剑砍中）扣 2 点、一颗心；"最少剩 1 点"照旧，所以还是打不死。
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Aabb;
-use crate::combat::{SWORD_REACH, draw_from_net, ray_aabb};
+use crate::combat::{SWORD_REACH, crit_damage, draw_from_net, ray_aabb};
 use crate::mobs::{Event, Hit, STRIKE_SLACK};
 use crate::net::protocol::PlayerState;
 use crate::player::{aabb_at, eye_above_feet};
 
 /// 挨一下掉几点血：半颗心。剑和箭一样，不管箭拉了多少（泥巴人打一下是 2 点，剑砍怪物是 5 点）。
+/// 跳劈的剑是它的 1.5 倍，四舍五入成 2 点（M14b，见 `hurt`）。
 pub const DAMAGE: u32 = 1;
 /// 击退：水平速度（格/秒），沿打的方向的水平分量（泥巴人打人是 6）。
 pub const PUSH: f32 = 5.0;
@@ -57,13 +60,18 @@ pub fn aim(bodies: &[(u8, Aabb)], origin: Vec3, dir: Vec3, reach: f32) -> Option
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// 打中了 `victim` 号、往 `dir` 打的那一下：掉 `DAMAGE` 点，沿 `dir` 的水平方向推开（往下砍也是
-/// 水平推开）、往上抛。`dir` 不是有限的数、或者长度是 0 时是 `None`（网络上来的数不可信）。
-pub fn hurt(victim: u8, dir: Vec3) -> Option<Event> {
+/// 用 `hit` 打中了 `victim` 号、往 `dir` 打的那一下：掉 `DAMAGE` 点，跳劈（M14b）是 1.5 倍
+/// （`crit_damage`，1 点变 2 点，一颗心）；沿 `dir` 的水平方向推开（往下砍也是水平推开）、往上抛。
+/// `dir` 不是有限的数、或者长度是 0 时是 `None`（网络上来的数不可信）。
+pub fn hurt(victim: u8, hit: Hit, dir: Vec3) -> Option<Event> {
     let dir = dir.try_normalize()?;
+    let amount = match hit {
+        Hit::Sword { crit: true } => crit_damage(DAMAGE),
+        Hit::Sword { crit: false } | Hit::Arrow { .. } => DAMAGE,
+    };
     Some(Event::Hurt {
         id: victim,
-        amount: DAMAGE,
+        amount,
         push: dir.with_y(0.0).normalize_or_zero() * PUSH,
         up: UP,
         by_player: true,
@@ -89,7 +97,7 @@ pub fn check(
         return false;
     }
     match hit.hit {
-        Hit::Sword => striker.is_some_and(|striker| {
+        Hit::Sword { .. } => striker.is_some_and(|striker| {
             let eye = eye_above_feet(striker.feet);
             let body = aabb_at(victim.feet);
             // 眼睛到碰撞盒的距离：把眼睛夹进盒子里，就是盒子上离它最近的点。是 NaN 时比较是假的。
@@ -147,11 +155,24 @@ mod tests {
         );
     }
 
+    /// 跳劈砍人掉一颗心（2 点），平常的剑和箭半颗心（M14b）。最后半颗心照样砍不掉：
+    /// 那是挨打的人自己留的（`Player::hurt_by_player`，见它的测试）。
+    #[test]
+    fn a_falling_hit_on_a_friend_still_spares_the_last_point() {
+        let amount = |hit| match hurt(1, hit, Vec3::X) {
+            Some(Event::Hurt { amount, .. }) => amount,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(amount(Hit::Sword { crit: true }), 2);
+        assert_eq!(amount(Hit::Sword { crit: false }), 1);
+        assert_eq!(amount(Hit::Arrow { draw: 1.0 }), 1);
+    }
+
     /// 击退只沿着地面推（往下砍也是水平推开），往上抛另算；方向不对的不算数。
     #[test]
     fn a_hurt_pushes_along_the_ground() {
         assert_eq!(
-            hurt(2, Vec3::new(3.0, -4.0, 0.0)),
+            hurt(2, Hit::Sword { crit: false }, Vec3::new(3.0, -4.0, 0.0)),
             Some(Event::Hurt {
                 id: 2,
                 amount: 1,
@@ -160,8 +181,8 @@ mod tests {
                 by_player: true
             })
         );
-        assert_eq!(hurt(2, Vec3::NAN), None);
-        assert_eq!(hurt(2, Vec3::ZERO), None);
+        assert_eq!(hurt(2, Hit::Sword { crit: false }, Vec3::NAN), None);
+        assert_eq!(hurt(2, Hit::Sword { crit: false }, Vec3::ZERO), None);
     }
 
     /// 主机检查加入的人说的"我打了几号人"：不可能的不算。
@@ -171,7 +192,7 @@ mod tests {
         let victim = Some(state(Vec3::new(2.0, 70.0, 0.0), true));
         let sword = PlayerHit {
             id: 2,
-            hit: Hit::Sword,
+            hit: Hit::Sword { crit: false },
             dir: Vec3::X,
         };
         let arrow = PlayerHit {

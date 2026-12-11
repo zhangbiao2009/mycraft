@@ -63,11 +63,13 @@ pub enum Sound {
     Explosion,
     /// 紫蘑菇吐孢子球："噗"。
     Spit,
+    /// 跳劈砍中（M14b）：比"啪"更脆、更响的"咔啪"，一听就知道这一下更重。
+    Crit,
 }
 
 impl Sound {
     /// 所有的声音，按声明的顺序。合成好的声音按这个顺序放在一个数组里（见 `index`）。
-    pub const ALL: [Sound; 15] = [
+    pub const ALL: [Sound; 16] = [
         Sound::Step,
         Sound::DigSoft,
         Sound::DigStone,
@@ -83,6 +85,7 @@ impl Sound {
         Sound::Fuse,
         Sound::Explosion,
         Sound::Spit,
+        Sound::Crit,
     ];
 
     /// 在 `ALL` 里排第几：枚举没有手写数值，按声明的顺序从 0 数，正好和 `ALL` 一样。

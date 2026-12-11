@@ -46,6 +46,8 @@ const REACH: f32 = 6.0;
 
 /// 行走速度，单位：格/秒。
 const WALK_SPEED: f32 = 4.3;
+/// 跑的速度（连按两下 W，M14b），单位：格/秒：比走快三成。
+const RUN_SPEED: f32 = 5.6;
 /// 飞行速度，单位：格/秒。
 const FLY_SPEED: f32 = 11.0;
 
@@ -54,6 +56,7 @@ const STILL: MoveInput = MoveInput {
     forward: 0.0,
     right: 0.0,
     up: 0.0,
+    run: false,
 };
 
 /// 这一步想往哪个方向走（或飞）。每个分量取 -1、0 或 1。
@@ -64,6 +67,8 @@ pub struct MoveInput {
     pub right: f32,
     /// 空格为 1，Shift 为 -1。行走时空格是跳，Shift 没用。
     pub up: f32,
+    /// 连按了两下 W、W 还按着（M14b）：想跑。真的跑还要在往前走（`forward` > 0）、在行走、活着。
+    pub run: bool,
 }
 
 /// 移动模式。
@@ -99,6 +104,8 @@ pub struct Player {
     respawning: bool,
     /// 我是几号（M13）：复活回到这个号自己的位置（见 `spot`）。加入的人和主机断了以后号也不变。
     home: u8,
+    /// 上一个物理步在跑（M14b，见 `running`）。
+    running: bool,
 }
 
 impl Player {
@@ -112,6 +119,7 @@ impl Player {
             respawn_requested: false,
             respawning: false,
             home: 0,
+            running: false,
         }
     }
 
@@ -143,16 +151,30 @@ impl Player {
         &self.health
     }
 
+    /// 上一个物理步在跑（M14b）：连按了两下 W、在往前走、在行走、活着。摄像机按它放宽视野。
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// 正往下落（M14b）：在行走、活着、身体过了最高点往下掉。这时挥剑砍中是跳劈，伤害 1.5 倍。
+    /// 飞着的时候没有重力，不算。
+    pub fn falling(&self) -> bool {
+        self.mode == Mode::Walk && !self.health.is_dead() && self.body.falling()
+    }
+
     /// 走一步物理：`yaw` 是相机的水平转角，`dt` 是这一步的时长（秒）。
     fn step(&mut self, input: &MoveInput, yaw: f32, dt: f32, is_solid: impl Fn(IVec3) -> bool) {
         // 死了：当作什么键都没按，身体照样受重力往下掉。
         let input = if self.health.is_dead() { &STILL } else { input };
         let wish = horizontal_direction(input, yaw);
+        // 跑（M14b）：连按了两下 W、在往前走、在行走。死了的时候 `input` 是 `STILL`，也就不跑。
+        self.running = self.mode == Mode::Walk && input.run && input.forward > 0.0;
         match self.mode {
             Mode::Walk => {
                 // 水平速度直接等于"方向 × 速度"：没有加速、没有惯性，空中也能转向。
                 // 同时按 W 和 D 时方向的长度是 √2，限制成 1，斜着走就不会更快。
-                let horizontal = wish.clamp_length_max(1.0) * WALK_SPEED;
+                let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
+                let horizontal = wish.clamp_length_max(1.0) * speed;
                 // 按着空格就跳：着地时才能起跳，所以按住空格会落地后再跳。
                 self.body.walk(horizontal, input.up > 0.0, dt, is_solid);
                 // 摔伤（见模块注释）：着地时按落差扣血，再从脚下重新算起；在空中时记住最高点。
@@ -585,7 +607,20 @@ mod tests {
     }
 
     fn input(forward: f32, right: f32, up: f32) -> MoveInput {
-        MoveInput { forward, right, up }
+        MoveInput {
+            forward,
+            right,
+            up,
+            run: false,
+        }
+    }
+
+    /// 连按了两下 W（`run`），往前 `forward`。
+    fn running(forward: f32) -> MoveInput {
+        MoveInput {
+            run: true,
+            ..input(forward, 0.0, 0.0)
+        }
     }
 
     fn run(
@@ -640,6 +675,71 @@ mod tests {
         run(&mut q, 60, &input(1.0, 1.0, 0.0), 0.0, ground);
         let moved = (q.feet() - Vec3::new(0.5, q.feet().y, 0.5)).length();
         assert!((moved - WALK_SPEED).abs() < 0.01);
+    }
+
+    #[test]
+    fn running_is_faster_than_walking() {
+        assert_eq!(RUN_SPEED, 5.6);
+        let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        run(&mut p, 60, &running(1.0), 0.0, ground);
+        assert!((p.feet().z - (0.5 - RUN_SPEED)).abs() < 0.01);
+        assert!(p.running());
+    }
+
+    /// 跑要真的往前走：按着 W 又按着 S 不算；飞着、死了不跑。
+    #[test]
+    fn running_needs_forward() {
+        let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        p.step(&running(0.0), 0.0, DT, ground);
+        assert!(!p.running());
+        p.step(&running(1.0), 0.0, DT, ground);
+        assert!(p.running());
+        p.step(&input(1.0, 0.0, 0.0), 0.0, DT, ground);
+        assert!(!p.running());
+
+        let mut flying = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        flying.toggle_mode(ground);
+        let before = flying.feet();
+        flying.step(&running(1.0), 0.0, DT, ground);
+        assert!(!flying.running());
+        assert!((before.z - flying.feet().z - FLY_SPEED * DT).abs() < 1e-4);
+
+        let mut dead = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        dead.health.damage(20);
+        dead.step(&running(1.0), 0.0, DT, ground);
+        assert!(!dead.running());
+    }
+
+    /// 跳劈只算往下掉的时候（M14b）：站着、往上跳不算，过了最高点往下落才算；落地、飞着、死了都不算。
+    #[test]
+    fn only_coming_down_is_falling() {
+        let mut p = Player::new(Vec3::new(0.5, 64.0, 0.5));
+        p.step(&STILL, 0.0, DT, ground);
+        assert!(!p.falling(), "standing");
+        p.step(&input(0.0, 0.0, 1.0), 0.0, DT, ground);
+        assert!(!p.falling(), "rising");
+        let mut steps = 0;
+        while !p.falling() {
+            p.step(&STILL, 0.0, DT, ground);
+            steps += 1;
+            assert!(steps < 60, "never came down");
+        }
+        assert!(!p.body.on_ground());
+        run(&mut p, 120, &STILL, 0.0, ground);
+        assert!(!p.falling(), "landed");
+
+        let mut flying = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        flying.toggle_mode(ground);
+        flying.step(&STILL, 0.0, DT, ground);
+        assert!(!flying.falling());
+
+        let mut alive = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        let mut dead = Player::new(Vec3::new(0.5, 70.0, 0.5));
+        dead.health.damage(20);
+        run(&mut alive, 10, &STILL, 0.0, ground);
+        run(&mut dead, 10, &STILL, 0.0, ground);
+        assert!(alive.falling());
+        assert!(!dead.falling());
     }
 
     /// 起跳能升到 1 格以上、2 格以下。

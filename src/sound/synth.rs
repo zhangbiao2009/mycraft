@@ -41,6 +41,7 @@ pub fn duration(sound: Sound) -> f32 {
         Sound::Fuse => 0.40,
         Sound::Explosion => 1.20,
         Sound::Spit => 0.10,
+        Sound::Crit => 0.18,
     }
 }
 
@@ -54,6 +55,7 @@ fn loudness(sound: Sound) -> f32 {
         Sound::Place | Sound::ArrowStick | Sound::Spit | Sound::MobDeath => 0.5,
         Sound::DigSoft | Sound::DigStone | Sound::DigWood | Sound::Shoot | Sound::Hurt => 0.6,
         Sound::Hit | Sound::Death => 0.7,
+        Sound::Crit => 0.8,
         Sound::Explosion => 0.9,
     }
 }
@@ -145,6 +147,15 @@ pub fn render(sound: Sound, take: usize, rate: u32) -> Vec<f32> {
         Sound::Spit => mix(
             tone(700.0, 350.0, len, 0.03, rate),
             [(burst(len, seed, 2_000.0, 0.01, rate), 0.5)],
+        ),
+        // 跳劈的"咔啪"（M14b）：和"啪"一样往下滑，但起得高一点；再加一下更亮的噪声（截止频率高），
+        // 听着更脆。
+        Sound::Crit => mix(
+            tone(220.0, 90.0, len, 0.06, rate),
+            [
+                (burst(len, seed, 1_500.0, 0.015, rate), 0.8),
+                (burst(len, seed + 100, 4_000.0, 0.01, rate), 0.6),
+            ],
         ),
     };
     scale_to(&mut out, loudness(sound));

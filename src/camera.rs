@@ -50,6 +50,11 @@ use crate::raycast::raycast_with_distance;
 const MOUSE_SENSITIVITY: f32 = 0.002;
 /// 垂直视角。
 const FOV_Y: f32 = 70f32.to_radians();
+/// 跑的时候视野放宽到几倍（M14b）：70° → 77°。
+const RUN_FOV: f32 = 1.1;
+/// 视野变宽、变回来有多快：时间常数（秒）。每过这么久，离目标还差的剩下 1/e（约 37%），
+/// 0.15 秒（三个时间常数）以后只差 5%，看起来是"一下子慢慢变过去"。
+const FOV_EASE: f32 = 0.05;
 /// 近裁剪面和远裁剪面：比 near 更近、比 far 更远的东西都不画。
 const Z_NEAR: f32 = 0.1;
 const Z_FAR: f32 = 1000.0;
@@ -135,6 +140,8 @@ pub struct Camera {
     pitch: f32,
     /// 画画面时相机在眼睛后面多远（格）：第一人称是 0。
     back: f32,
+    /// 视野是平常的几倍：平常 1，跑的时候慢慢变到 `RUN_FOV`（M14b，见 `ease_fov`）。
+    fov_scale: f32,
 }
 
 impl Camera {
@@ -144,6 +151,7 @@ impl Camera {
             yaw,
             pitch: pitch.clamp(-MAX_PITCH, MAX_PITCH),
             back: 0.0,
+            fov_scale: 1.0,
         }
     }
 
@@ -151,6 +159,20 @@ impl Camera {
     pub fn rotate(&mut self, dx: f32, dy: f32) {
         self.yaw += dx * MOUSE_SENSITIVITY;
         self.pitch = (self.pitch - dy * MOUSE_SENSITIVITY).clamp(-MAX_PITCH, MAX_PITCH);
+    }
+
+    /// 过了 `dt` 秒：视野往"跑的时候宽、不跑时平常"慢慢变过去（M14b）。
+    ///
+    /// 每次走掉还差的 `1 − e^(−dt/τ)`：这样不管一帧是长是短，变得一样快（帧率高时每帧走得少、帧数多），
+    /// 而且永远不会冲过头。`τ` 是 `FOV_EASE`。
+    pub fn ease_fov(&mut self, running: bool, dt: f32) {
+        let target = if running { RUN_FOV } else { 1.0 };
+        self.fov_scale += (target - self.fov_scale) * (1.0 - (-dt / FOV_EASE).exp());
+    }
+
+    /// 现在的垂直视角（弧度）。
+    pub fn fov_y(&self) -> f32 {
+        FOV_Y * self.fov_scale
     }
 
     /// 相机（眼睛）的位置。
@@ -216,7 +238,7 @@ impl Camera {
         // - `vulkan`：深度 0..1，但 Y 向下。wgpu 已经在内部替 Vulkan 翻转了 Y，再用它画面会上下颠倒；
         // - `directx`：深度 0..1，Y 向上，正好是 wgpu 要的（等同于旧版 glam 的 `Mat4::perspective_rh`）。
         // 所以即使在 Vulkan 或 Metal 上运行，这里也用 `directx`。
-        let projection = rh::proj::directx::perspective(FOV_Y, aspect, Z_NEAR, Z_FAR);
+        let projection = rh::proj::directx::perspective(self.fov_y(), aspect, Z_NEAR, Z_FAR);
         projection * view
     }
 }
@@ -288,7 +310,7 @@ mod tests {
     /// 第三人称时近裁剪面的四个角（世界坐标），窗口的宽 / 高是 `aspect`。
     /// 眼睛的相机坐标里，真正的相机在 (0, 0, back)，近裁剪面在它前面 Z_NEAR 格。
     fn near_corners(cam: &Camera, aspect: f32) -> [Vec3; 4] {
-        let half_height = Z_NEAR * (FOV_Y / 2.0).tan();
+        let half_height = Z_NEAR * (cam.fov_y() / 2.0).tan();
         let half_width = half_height * aspect;
         [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].map(|(sx, sy)| {
             cam.to_world().transform_point3(Vec3::new(
@@ -428,5 +450,27 @@ mod tests {
         let m = Camera::new(Vec3::ZERO, 0.0, 0.0).view_proj(1.0);
         let top_edge = Vec3::new(0.0, 35f32.to_radians().tan() * 5.0, -5.0);
         assert!((m.project_point3(top_edge).y - 1.0).abs() < 1e-4);
+    }
+
+    /// 跑的时候视野慢慢变宽到 77°，不跑了慢慢变回 70°（M14b）。
+    /// 最宽的时候，21:9 的宽屏上近裁剪面的四个角也还在相机周围空出来的范围里（见模块注释"第三人称"）。
+    #[test]
+    fn the_view_widens_while_running() {
+        let mut cam = Camera::new(Vec3::new(0.5, 70.0, 0.5), 0.0, 0.0);
+        assert!((cam.fov_y().to_degrees() - 70.0).abs() < 1e-3);
+        cam.ease_fov(true, 1.0 / 60.0);
+        let first = cam.fov_y().to_degrees();
+        assert!(first > 70.0 && first < 77.0, "{first}");
+        for _ in 0..60 {
+            cam.ease_fov(true, 1.0 / 60.0);
+        }
+        assert!((cam.fov_y().to_degrees() - 77.0).abs() < 0.1);
+        for corner in near_corners(&cam, 21.0 / 9.0) {
+            assert!(corner.distance(cam.position()) < CLEARANCE, "{corner}");
+        }
+        for _ in 0..60 {
+            cam.ease_fov(false, 1.0 / 60.0);
+        }
+        assert!((cam.fov_y().to_degrees() - 70.0).abs() < 0.1);
     }
 }

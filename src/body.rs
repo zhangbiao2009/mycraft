@@ -100,6 +100,11 @@ impl Body {
         self.on_ground
     }
 
+    /// 不在地上、正往下落（竖直速度向下）。刚起跳往上升、站在地上都不算（M14b 跳劈）。
+    pub fn falling(&self) -> bool {
+        !self.on_ground && self.vertical_speed < 0.0
+    }
+
     /// 脚底所在的区块。区块只按 x、z 分，y 是多少都一样（跳到 128 以上也行）。
     pub fn chunk(&self) -> IVec2 {
         chunk_containing(self.feet)

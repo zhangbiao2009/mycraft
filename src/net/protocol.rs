@@ -62,7 +62,8 @@ use crate::world::BlockChange;
 /// 7：M12d 加了目标的进度和结果（`ToGuest::Goal`）。
 /// 8：M13 加了"我打中了几号人"（`ToHost::HitPlayer`），挨打的事里加了是不是玩家打的（`Event::Hurt` 的 `by_player`）。
 /// 9：M14a 输了以后有人活着就重新开始。消息没变，规则变了：新旧版本混着玩时旧的一边会一直停在 `YOU LOST`。
-pub const NET_VERSION: u32 = 9;
+/// 10：M14b 剑砍中时带上"是不是跳劈"（`Hit::Sword { crit }`）。
+pub const NET_VERSION: u32 = 10;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -274,11 +275,12 @@ mod tests {
     use crate::world::block::Block;
     use glam::IVec3;
 
-    /// M14a 改了联机的规则（输了以后谁复活都重新开始），消息没变也要加 1：
-    /// 新旧版本混着玩时，旧的一边会一直停在 `YOU LOST`，不如一开始就连不上、日志说清楚。
+    /// 联机的规则或者消息改了就加 1（M14a 规则变了：输了以后谁复活都重新开始；M14b 消息变了：
+    /// 剑砍中时带上是不是跳劈）。新旧版本混着玩时，旧的一边会一直停在 `YOU LOST`、解不开新的剑，
+    /// 不如一开始就连不上、日志说清楚。
     #[test]
-    fn the_net_version_changes_with_the_play_again_rule() {
-        assert_eq!(NET_VERSION, 9);
+    fn the_net_version_changes_with_the_rules() {
+        assert_eq!(NET_VERSION, 10);
     }
 
     fn state(held: Held) -> PlayerState {
@@ -347,7 +349,7 @@ mod tests {
             ToHost::Blocks(Edits::one(place)),
             ToHost::Strike(Strike {
                 id: 7,
-                hit: Hit::Sword,
+                hit: Hit::Sword { crit: false },
                 dir: Vec3::new(0.6, -0.8, 0.0),
             }),
             ToHost::Strike(Strike {

@@ -72,6 +72,8 @@ pub const SWORD_REACH: f32 = 3.5;
 const SWING_TIME: f32 = 0.25;
 /// 砍中以后多久（秒）才能再造成伤害。
 const ATTACK_COOLDOWN: f32 = 0.4;
+/// 跳劈（M14b）：跳起来往下落的时候砍中，伤害乘这么多。
+pub const CRIT: f32 = 1.5;
 /// 爆炸把方块炸成空气的半径（格）：方块中心离爆炸中心不超过它的都炸掉。
 pub const BLAST_RADIUS: f32 = 3.0;
 /// 爆炸中心的伤害，离得越远越小。
@@ -144,12 +146,20 @@ pub struct Sword {
     swing_left: f32,
     /// 还要冷却多久（秒）才能再造成伤害。
     cooldown: f32,
+    /// 最近这一下是不是往下落的时候挥的（M14b 跳劈）：砍中了伤害乘 `CRIT`。
+    falling: bool,
 }
 
 impl Sword {
-    /// 按下左键：挥一下，动画从头开始。
-    pub fn swing(&mut self) {
+    /// 按下左键：挥一下，动画从头开始。`falling`：挥的时候人正往下落（`Player::falling`）。
+    pub fn swing(&mut self, falling: bool) {
         self.swing_left = SWING_TIME;
+        self.falling = falling;
+    }
+
+    /// 最近这一下是跳劈（往下落的时候挥的）。
+    pub fn falling(&self) -> bool {
+        self.falling
     }
 
     /// 挥砍进度：刚按下是 0，挥完是 1；没在挥时是 `None`。
@@ -242,6 +252,11 @@ impl Bow {
 /// 拉得比满还满的按拉满算，比 0 还小的按 0 算。
 pub fn draw_from_net(draw: f32) -> Option<f32> {
     draw.is_finite().then(|| draw.clamp(0.0, 1.0))
+}
+
+/// 跳劈的伤害（M14b）：平常的 `damage` 乘 1.5，四舍五入成整数点（5 → 8，1 → 2）。
+pub fn crit_damage(damage: u32) -> u32 {
+    (damage as f32 * CRIT).round() as u32
 }
 
 /// 力度 d 的一箭扣多少血：round(6 × d)，至少 1 点（点一下的箭射中了也扣血）。
@@ -385,11 +400,31 @@ mod tests {
         assert_eq!(far, SWORD_REACH);
     }
 
+    /// 跳劈（M14b）：伤害 1.5 倍，四舍五入成整数点。
+    #[test]
+    fn a_falling_hit_does_half_as_much_again() {
+        assert_eq!(CRIT, 1.5);
+        assert_eq!(crit_damage(5), 8);
+        assert_eq!(crit_damage(1), 2);
+        assert_eq!(crit_damage(0), 0);
+    }
+
+    /// 剑记着这一下是不是往下掉的时候挥的（M14b）。
+    #[test]
+    fn the_sword_remembers_a_falling_swing() {
+        let mut sword = Sword::default();
+        assert!(!sword.falling());
+        sword.swing(true);
+        assert!(sword.falling());
+        sword.swing(false);
+        assert!(!sword.falling());
+    }
+
     #[test]
     fn a_swing_lasts_a_quarter_second() {
         let mut sword = Sword::default();
         assert_eq!(sword.progress(), None);
-        sword.swing();
+        sword.swing(false);
         assert_eq!(sword.progress(), Some(0.0));
         sword.update(0.125);
         assert!(close(sword.progress(), 0.5, 1e-5), "{:?}", sword.progress());
@@ -400,16 +435,16 @@ mod tests {
     #[test]
     fn clicking_again_mid_swing_restarts_the_swing() {
         let mut sword = Sword::default();
-        sword.swing();
+        sword.swing(false);
         sword.update(0.2);
-        sword.swing();
+        sword.swing(false);
         assert_eq!(sword.progress(), Some(0.0));
     }
 
     #[test]
     fn swinging_at_nothing_starts_no_cooldown() {
         let mut sword = Sword::default();
-        sword.swing();
+        sword.swing(false);
         assert!(sword.ready());
     }
 
