@@ -93,6 +93,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::combat::Sword;
+use crate::goal::{Outcome, Score};
 use crate::maps::{self, Map, MapInfo};
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::remote::Remote;
@@ -311,6 +312,9 @@ struct Host {
     strikes: Vec<(u8, Strike)>,
     /// 加入的人挥剑、射箭（M11e）：晚 0.1 秒交给游戏（`take_acts`）。
     acts: Acts,
+    /// 上一次发给大家的这一局的进度和结果（M12d，`share_goal`）；`None`：还没发过
+    /// （没有目标的地图一直是 `None`）。新来的人坐下时也发它（见 `seat`）。
+    goal: Option<Score>,
 }
 
 /// 主机上一个加入的人。
@@ -336,6 +340,8 @@ struct Guest {
     mobs: Remote,
     /// 别人挥剑、射箭（M11e）：晚 0.1 秒交给游戏（`take_acts`）。
     acts: Acts,
+    /// 主机最新发来的这一局的进度和结果（M12d）。
+    goal: Score,
 }
 
 impl Session {
@@ -368,6 +374,7 @@ impl Session {
             events: Vec::new(),
             strikes: Vec::new(),
             acts: Acts::default(),
+            goal: None,
         };
         Ok(Session::with_role(0, map, Role::Host(Box::new(host))))
     }
@@ -419,6 +426,7 @@ impl Session {
                     caught_up,
                     mobs: Remote::default(),
                     acts: Acts::default(),
+                    goal: Score::default(),
                 };
                 Ok(Session::with_role(id, Arc::new(map), Role::Guest(guest)))
             }
@@ -695,6 +703,29 @@ impl Session {
         aim.is_some()
     }
 
+    /// 主机：这一局的进度和结果（M12d，每帧调一次）。和上一次发的不一样才发给每个加入的人：
+    /// 进度一秒最多变一次，不用每帧都发。新来的人坐下时 `seat` 单独发给他现在的（不等这里）。
+    /// 一个人玩、加入的一方什么也不做。
+    pub fn share_goal(&mut self, score: Score) {
+        if let Role::Host(host) = &mut self.role
+            && host.goal != Some(score)
+        {
+            for (_, seat) in host.occupied() {
+                seat.link.send(ToGuest::Goal(score));
+            }
+            host.goal = Some(score);
+        }
+    }
+
+    /// 加入的一方：主机最新发来的这一局的进度和结果（还没收到时是 0、没结束）。
+    /// 主机和一个人玩自己算（`Round`），这里总是 0。
+    pub fn goal(&self) -> Score {
+        match &self.role {
+            Role::Guest(guest) => guest.goal,
+            _ => Score::default(),
+        }
+    }
+
     /// 我挥了一下剑、射了一支箭（M11e）：告诉别人，他们那里"嗖"一声、也飞一支箭。
     /// 主机发给每个加入的人；加入的一方发给主机，主机再转给别人；一个人玩什么也不做。
     pub fn act(&self, act: Act) {
@@ -845,6 +876,12 @@ impl Host {
                 for batch in earlier.chunks(CATCH_UP_BATCH) {
                     link.send(ToGuest::Blocks(Edits::quiet(batch.to_vec())));
                 }
+                // 这一局现在的进度和结果（M12d）：坐下就发，不等下一帧的 `share_goal`——主机的窗口
+                // 藏着时游戏不走、不会调它，新来的人也要马上看到。必须排在补发的改动后面：
+                // 加入的一方收齐改动（`catch_up`）之前，只认 `Blocks`。
+                if let Some(score) = self.goal {
+                    link.send(ToGuest::Goal(score));
+                }
                 log::info!(
                     "Player {id} joined from {} ({} earlier block changes sent)",
                     link.peer(),
@@ -897,6 +934,18 @@ impl Guest {
             ToGuest::Mobs(frame) => self.mobs.push(at, frame),
             ToGuest::Act { by, act } => {
                 self.acts.push(at, by, act);
+            }
+            ToGuest::Goal(score) => {
+                // 结果变了（赢了、输了、再来一局）写一行日志；进度天天变，不写。
+                if score.outcome != self.goal.outcome {
+                    let what = match score.outcome {
+                        Some(Outcome::Won) => "YOU WIN!",
+                        Some(Outcome::Lost) => "YOU LOST",
+                        None => "started again",
+                    };
+                    log::info!("Goal from the host: {what}");
+                }
+                self.goal = score;
             }
             // 握手以后不该再有"欢迎""不行"：不理。
             ToGuest::Welcome { .. } | ToGuest::Refused(_) => {}
@@ -1992,5 +2041,73 @@ mod tests {
             err.to_string().contains("map 'arena' (revision 99)"),
             "{err}"
         );
+    }
+
+    // ---- 目标（M12d）----
+
+    #[test]
+    fn the_host_shares_the_goal_score_with_guests() {
+        let (mut host, addr) = host_for_test("arena");
+        let mut guest = join_test(&mut host, addr).unwrap();
+        let score = Score {
+            done: 3,
+            outcome: None,
+        };
+        host.share_goal(score);
+        until(|| {
+            guest.poll(&no_edits());
+            guest.goal() == score
+        });
+        let won = Score {
+            done: 30,
+            outcome: Some(Outcome::Won),
+        };
+        host.share_goal(won);
+        until(|| {
+            guest.poll(&no_edits());
+            guest.goal() == won
+        });
+        // 主机自己不收：它有自己的一局（`Round`）。
+        assert_eq!(host.goal(), Score::default());
+    }
+
+    #[test]
+    fn a_newcomer_gets_the_current_goal_score() {
+        let (mut host, addr) = host_for_test("arena");
+        let mut first = join_test(&mut host, addr).unwrap();
+        let score = Score {
+            done: 7,
+            outcome: Some(Outcome::Lost),
+        };
+        host.share_goal(score);
+        until(|| {
+            first.poll(&no_edits());
+            first.goal() == score
+        });
+        // 坐下时（主机的 `poll`）就发现在的分数，不等下一帧的 `share_goal`：主机的窗口藏着、
+        // 游戏停着时（只有 `idle` 在收人），新来的人也马上看到进度和输赢。
+        let mut second = join_test(&mut host, addr).unwrap();
+        until(|| {
+            second.poll(&no_edits());
+            second.goal() == score
+        });
+    }
+
+    #[test]
+    fn the_score_comes_after_the_earlier_changes() {
+        // 加入的一方收齐以前的改动之前只认 `Blocks`：分数要排在它们后面，加入才不会失败。
+        let mut world = no_edits();
+        world.set_block(IVec3::new(1, 60, 0), Block::Air);
+        let (mut host, addr) = host_for_test("arena");
+        let score = Score {
+            done: 4,
+            outcome: None,
+        };
+        host.share_goal(score);
+        let mut guest = join_into(&mut host, addr, &world).unwrap();
+        until(|| {
+            guest.poll(&no_edits());
+            guest.goal() == score
+        });
     }
 }

@@ -30,11 +30,19 @@
 //! 一边粗一边细（和心为什么要对齐到整像素一样，见 `hud::heart_row_vertices`）。
 //! 整数的 `dot`、整数的左上角，每条边都正好在像素的边上，一个点永远是 `dot × dot` 的正方形，
 //! 也不会被拉伸：窗口变宽变扁都一样。窗口小到放不下时 `dot` 是 1，字会超出窗口，但不会更小。
+//!
+//! ## 放在哪里（`Place`）
+//!
+//! - `Middle`：整块字放在窗口正中，`dot` 尽量大（上面说的 90%）。选地图的画面用（M12c），底色是深的。
+//! - `Top`（M12d，目标的进度和输赢）：水平居中，离窗口上边 `TOP_MARGIN` 个单位。`dot` 固定是
+//!   2 × 缩放比例（取整，至少 1），和心一样跟着屏幕的缩放走，不跟着窗口大小变；窗口窄到一行放不下
+//!   90% 的宽时才缩小。这些字画在世界上面，天是浅蓝的，白字看不清，所以每个字先在右下方错开
+//!   一个单位画一遍深色的影子，再画字本身：先画完所有影子，影子就不会盖住别的字。
 
 use font8x8::legacy::BASIC_LEGACY;
 
-pub use crate::renderer::hud::{GOLD, WHITE};
-use crate::renderer::hud::{HudVertex, pixel_rect};
+pub use crate::renderer::hud::{GOLD, RED, WHITE};
+use crate::renderer::hud::{HudVertex, OUTLINE, pixel_rect};
 
 /// 提示用的浅灰色：sRGB (160, 160, 160) 的线性值。比 HUD 里空心的灰（70）亮，深色底上看得清。
 pub const GREY: [f32; 4] = [0.352, 0.352, 0.352, 1.0];
@@ -91,6 +99,20 @@ impl Line {
     }
 }
 
+/// 一整块字放在窗口的哪里（见模块注释"放在哪里"）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// 窗口正中，字尽量大：选地图的画面。
+    Middle,
+    /// 窗口上方正中，字的大小跟着缩放比例走，带影子：玩的时候目标的进度和输赢。
+    Top,
+}
+
+/// `Top` 的字离窗口上边几个单位。
+const TOP_MARGIN: u32 = 6;
+/// `Top` 的一个单位是缩放比例的几倍（物理像素）：和心的一格一样大。
+const TOP_DOT: f32 = 2.0;
+
 /// 一个字的点阵是 8 × 8 个点。
 const GLYPH: u32 = 8;
 /// 每行字下面空几个单位（大字加倍）。
@@ -107,8 +129,9 @@ pub struct Layout {
     pub height: u32,
 }
 
-/// 把 `lines` 排在 `width × height` 的窗口正中（见模块注释）。
-pub fn layout(lines: &[Line], width: u32, height: u32) -> Layout {
+/// 把 `lines` 排在 `width × height` 的窗口里 `place` 那里（见模块注释）。`scale` 是窗口的缩放比例，
+/// 只有 `Top` 用。
+pub fn layout(lines: &[Line], place: Place, width: u32, height: u32, scale: f32) -> Layout {
     // 整块字的宽、高（单位）。最后一行下面不空。
     let units_wide = lines.iter().map(Line::width).max().unwrap_or(0);
     let units_high = lines
@@ -118,22 +141,53 @@ pub fn layout(lines: &[Line], width: u32, height: u32) -> Layout {
         .saturating_sub(lines.last().map_or(0, |line| LINE_GAP * line.size));
     // 一个单位几个像素：宽、高都放得下 90% 的最大整数，至少 1。
     let fit = |room: u32, units: u32| (room * 9 / 10).checked_div(units).unwrap_or(u32::MAX);
-    let dot = fit(width, units_wide).min(fit(height, units_high)).max(1);
+    let dot = match place {
+        Place::Middle => fit(width, units_wide).min(fit(height, units_high)),
+        // 上方的字只看宽：高度不够时往下超出去也比字小得看不清好。
+        Place::Top => ((TOP_DOT * scale).round().max(1.0) as u32).min(fit(width, units_wide)),
+    }
+    .max(1);
     let (block_width, block_height) = (units_wide * dot, units_high * dot);
     Layout {
         dot,
         left: width.saturating_sub(block_width) / 2,
-        top: height.saturating_sub(block_height) / 2,
+        top: match place {
+            Place::Middle => height.saturating_sub(block_height) / 2,
+            Place::Top => TOP_MARGIN * dot,
+        },
         width: block_width,
         height: block_height,
     }
 }
 
 /// `lines` 要画的小矩形（排法见 `layout`）：每个字的每一行里，连着的亮点一个矩形。
-pub fn text_vertices(lines: &[Line], width: u32, height: u32) -> Vec<HudVertex> {
-    let at = layout(lines, width, height);
-    let screen = (width as f32, height as f32);
+/// `Top` 的字前面先放一遍影子（见模块注释）。
+pub fn text_vertices(
+    lines: &[Line],
+    place: Place,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Vec<HudVertex> {
+    let at = layout(lines, place, width, height, scale);
     let mut out = Vec::new();
+    if place == Place::Top {
+        draw_lines(lines, at, (width, height), Some(OUTLINE), &mut out);
+    }
+    draw_lines(lines, at, (width, height), None, &mut out);
+    out
+}
+
+/// 把排好（`at`）的 `lines` 画成小矩形加到 `out` 后面。`shadow` 是影子的颜色：
+/// 有的话每个矩形往右、往下各错开一个单位，都用这个颜色；没有就是字本身。
+fn draw_lines(
+    lines: &[Line],
+    at: Layout,
+    (width, height): (u32, u32),
+    shadow: Option<[f32; 4]>,
+    out: &mut Vec<HudVertex>,
+) {
+    let screen = (width as f32, height as f32);
     // 这一行的顶边离整块的顶边几个单位。
     let mut row_top = 0;
     for line in lines {
@@ -142,12 +196,15 @@ pub fn text_vertices(lines: &[Line], width: u32, height: u32) -> Vec<HudVertex> 
             Align::Left => 0,
             Align::Center => (at.width - line.width() * at.dot) / 2,
         };
-        let line_left = at.left + indent;
+        // 影子错开一个单位：往右是 x 加，往下是"从上边数"加。
+        let shift = if shadow.is_some() { unit } else { 0 };
+        let line_left = at.left + indent + shift;
+        let color = shadow.unwrap_or(line.color);
         for (index, c) in line.text.chars().enumerate() {
             let char_left = line_left + index as u32 * GLYPH * unit;
             for (row, bits) in glyph(c).into_iter().enumerate() {
                 // 从窗口上边数的像素；`pixel_rect` 要从下边数，换一下。
-                let top = at.top + row_top * at.dot + row as u32 * unit;
+                let top = at.top + row_top * at.dot + row as u32 * unit + shift;
                 let (y_low, y_high) = (
                     height as f32 - (top + unit) as f32,
                     height as f32 - top as f32,
@@ -159,14 +216,13 @@ pub fn text_vertices(lines: &[Line], width: u32, height: u32) -> Vec<HudVertex> 
                         (lo.0 as f32, lo.1),
                         (hi.0 as f32, hi.1),
                         screen,
-                        line.color,
+                        color,
                     ));
                 }
             }
         }
         row_top += (GLYPH + LINE_GAP) * line.size;
     }
-    out
 }
 
 /// 一个字符的 8 行点阵（第 0 行在上）。不是 ASCII 的字符（比如中文、é）画成 `?`：
@@ -230,17 +286,21 @@ mod tests {
 
     #[test]
     fn no_lines_no_vertices() {
-        assert!(text_vertices(&[], 1280, 720).is_empty());
+        assert!(text_vertices(&[], Place::Middle, 1280, 720, 1.0).is_empty());
     }
 
     /// "A" 在 font8x8 里是 [0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00]，第 i 位是从左数第 i 列。
     #[test]
     fn a_letter_is_drawn_from_its_font8x8_dots() {
         let lines = [Line::new("A")];
-        let at = layout(&lines, 800, 600);
+        let at = layout(&lines, Place::Middle, 800, 600, 1.0);
         let d = at.dot as f32;
         let (left, top) = (at.left as f32, at.top as f32);
-        let found = rects(&text_vertices(&lines, 800, 600), 800, 600);
+        let found = rects(
+            &text_vertices(&lines, Place::Middle, 800, 600, 1.0),
+            800,
+            600,
+        );
         let row = |r: f32| {
             let mut spans: Vec<(f32, f32)> = found
                 .iter()
@@ -263,7 +323,11 @@ mod tests {
     #[test]
     fn every_vertex_sits_on_a_whole_physical_pixel() {
         for (width, height) in [(1280, 720), (1001, 777), (641, 479)] {
-            for q in rects(&text_vertices(&menu_like(), width, height), width, height) {
+            for q in rects(
+                &text_vertices(&menu_like(), Place::Middle, width, height, 1.0),
+                width,
+                height,
+            ) {
                 for v in [q.0, q.1, q.2, q.3] {
                     assert!(
                         (v - v.round()).abs() < 0.01,
@@ -277,7 +341,7 @@ mod tests {
     #[test]
     fn the_block_is_centred_in_any_window() {
         for (width, height) in [(1280, 720), (1001, 777), (641, 479)] {
-            let at = layout(&menu_like(), width, height);
+            let at = layout(&menu_like(), Place::Middle, width, height, 1.0);
             assert!(
                 [width, width - 1].contains(&(2 * at.left + at.width)),
                 "{at:?}"
@@ -287,7 +351,11 @@ mod tests {
                 "{at:?}"
             );
             // 画出来的点都在这一块里面。
-            for q in rects(&text_vertices(&menu_like(), width, height), width, height) {
+            for q in rects(
+                &text_vertices(&menu_like(), Place::Middle, width, height, 1.0),
+                width,
+                height,
+            ) {
                 assert!(q.0 >= at.left as f32 - 0.01 && q.2 <= (at.left + at.width) as f32 + 0.01);
                 assert!(q.1 >= at.top as f32 - 0.01 && q.3 <= (at.top + at.height) as f32 + 0.01);
             }
@@ -297,26 +365,30 @@ mod tests {
     #[test]
     fn the_text_fills_at_most_nine_tenths_of_the_window() {
         for (width, height) in [(1280, 720), (1001, 777), (641, 479), (2560, 1440)] {
-            let at = layout(&menu_like(), width, height);
+            let at = layout(&menu_like(), Place::Middle, width, height, 1.0);
             assert!(
                 at.width * 10 <= width * 9 && at.height * 10 <= height * 9,
                 "{at:?}"
             );
         }
         // 窗口大一倍，点至少大一倍（取整数：floor(2x) 可能比 2·floor(x) 多 1）。
-        let small = layout(&menu_like(), 1280, 720).dot;
-        assert!(layout(&menu_like(), 2560, 1440).dot >= 2 * small);
+        let small = layout(&menu_like(), Place::Middle, 1280, 720, 1.0).dot;
+        assert!(layout(&menu_like(), Place::Middle, 2560, 1440, 1.0).dot >= 2 * small);
     }
 
     /// 一个点是正方形：普通字的每个矩形高 1 个点、宽是点的整数倍；大字的点是 2 倍。
     #[test]
     fn dots_are_square() {
         let lines = [Line::new("MYCRAFT").big(), Line::new("Hills and Arena")];
-        let at = layout(&lines, 1280, 720);
+        let at = layout(&lines, Place::Middle, 1280, 720, 1.0);
         let d = at.dot as f32;
         // 大字那一行占上面 8 × 2 个单位。
         let big_bottom = at.top as f32 + 16.0 * d;
-        for q in rects(&text_vertices(&lines, 1280, 720), 1280, 720) {
+        for q in rects(
+            &text_vertices(&lines, Place::Middle, 1280, 720, 1.0),
+            1280,
+            720,
+        ) {
             let unit = if q.3 <= big_bottom + 0.01 { 2.0 * d } else { d };
             assert!((q.3 - q.1 - unit).abs() < 0.01, "{q:?}");
             let columns = (q.2 - q.0) / unit;
@@ -329,27 +401,81 @@ mod tests {
     #[test]
     fn a_centred_line_sits_in_the_middle_of_the_block() {
         let lines = [Line::new("A").centered(), Line::new("0123456789")];
-        let at = layout(&lines, 1280, 720);
-        let first_row = rects(&text_vertices(&lines, 1280, 720), 1280, 720)
-            .iter()
-            .filter(|q| (q.1 - at.top as f32).abs() < 0.01)
-            .map(|q| q.0)
-            .fold(f32::MAX, f32::min);
+        let at = layout(&lines, Place::Middle, 1280, 720, 1.0);
+        let first_row = rects(
+            &text_vertices(&lines, Place::Middle, 1280, 720, 1.0),
+            1280,
+            720,
+        )
+        .iter()
+        .filter(|q| (q.1 - at.top as f32).abs() < 0.01)
+        .map(|q| q.0)
+        .fold(f32::MAX, f32::min);
         assert_eq!(first_row, (at.left + (36 + 2) * at.dot) as f32);
     }
 
     #[test]
     fn a_tiny_window_still_draws_one_pixel_dots() {
         let lines = [Line::new("x".repeat(60))];
-        let at = layout(&lines, 200, 120);
+        let at = layout(&lines, Place::Middle, 200, 120, 1.0);
         assert_eq!(at.dot, 1);
-        assert!(!text_vertices(&lines, 200, 120).is_empty());
+        assert!(!text_vertices(&lines, Place::Middle, 200, 120, 1.0).is_empty());
     }
 
     #[test]
     fn a_character_outside_ascii_is_drawn_as_a_question_mark() {
-        let accented = text_vertices(&[Line::new("é")], 800, 600);
+        let accented = text_vertices(&[Line::new("é")], Place::Middle, 800, 600, 1.0);
         assert!(!accented.is_empty());
-        assert_eq!(accented, text_vertices(&[Line::new("?")], 800, 600));
+        assert_eq!(
+            accented,
+            text_vertices(&[Line::new("?")], Place::Middle, 800, 600, 1.0)
+        );
+    }
+
+    // ---- 屏幕上方的字（M12d）----
+
+    #[test]
+    fn top_text_uses_two_pixels_per_scale_under_a_margin() {
+        let lines = [Line::new("Time left: 5:00").centered()];
+        let at = layout(&lines, Place::Top, 1280, 720, 1.0);
+        assert_eq!(at.dot, 2);
+        assert_eq!(at.top, TOP_MARGIN * 2);
+        assert_eq!(at.left, (1280 - at.width) / 2);
+        assert_eq!(layout(&lines, Place::Top, 2560, 1440, 2.0).dot, 4);
+        assert_eq!(layout(&lines, Place::Top, 1920, 1080, 1.5).dot, 3);
+    }
+
+    #[test]
+    fn top_text_shrinks_to_fit_a_narrow_window() {
+        // 25 个字 × 8 = 200 单位；窗口 300 宽：90% 是 270，一个单位只能 1 像素。
+        let lines = [Line::new("Press Enter to play again")];
+        let at = layout(&lines, Place::Top, 300, 600, 2.0);
+        assert_eq!(at.dot, 1);
+        assert!(at.width <= 270);
+    }
+
+    #[test]
+    fn top_text_has_a_shadow_drawn_first() {
+        let lines = [Line::new("I")];
+        let middle = text_vertices(&lines, Place::Middle, 800, 600, 1.0);
+        let top = text_vertices(&lines, Place::Top, 800, 600, 1.0);
+        assert_eq!(top.len(), 2 * middle.len());
+        let half = top.len() / 2;
+        assert!(top[..half].iter().all(|v| v.color == OUTLINE));
+        assert!(top[half..].iter().all(|v| v.color == WHITE));
+        // 影子往右下错开一个单位（2 像素）：每个矩形都一样。
+        let (shadows, letters) = (rects(&top[..half], 800, 600), rects(&top[half..], 800, 600));
+        // 顶点是 NDC，换回像素有一点点误差，取整再比。
+        for (shadow, letter) in shadows.iter().zip(&letters) {
+            assert_eq!(shadow.0.round(), letter.0.round() + 2.0);
+            assert_eq!(shadow.1.round(), letter.1.round() + 2.0);
+        }
+    }
+
+    #[test]
+    fn the_menu_has_no_shadow() {
+        let lines = [Line::new("I")];
+        let middle = text_vertices(&lines, Place::Middle, 800, 600, 1.0);
+        assert!(middle.iter().all(|v| v.color == WHITE));
     }
 }

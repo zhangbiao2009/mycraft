@@ -20,6 +20,7 @@ use crate::arrows::{ArrowEvent, Arrows};
 use crate::camera::{Camera, View};
 use crate::combat::{self, Bow, Flash, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
+use crate::goal::{self, Round};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::maps::Map;
@@ -27,7 +28,7 @@ use crate::mobs::{self, Event, Mobs, Strike, Swing, Target, model};
 use crate::net::Session;
 use crate::net::protocol::{Act, Edits, PlayerState};
 use crate::player::{self, Player};
-use crate::renderer::Renderer;
+use crate::renderer::{Place, Renderer};
 use crate::save::{Autosave, Opened};
 use crate::sound::{self, Audio, Sound, Stride};
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
@@ -93,6 +94,9 @@ pub struct App {
     mobs: Mobs,
     /// 我一共打死了几个怪物（剑砍死的、箭射死的；炸死的不算）。联机时只数自己打死的（M11d）。
     kills: u32,
+    /// 这一局（M12d，见 goal.rs）：地图有目标、并且怪物归我算（一个人玩、主机）时才有。
+    /// 第一帧才开始（见每帧收完消息以后那里）；加入的人没有，进度从主机那里收（`Session::goal`）。
+    round: Option<Round>,
     /// 右手里的剑：挥砍动画和攻击冷却的计时（见 combat.rs）。每帧更新一次。
     sword: Sword,
     /// 右手拿的是剑还是弓，Q 切换。
@@ -182,6 +186,7 @@ impl App {
             player,
             mobs,
             kills: 0,
+            round: None,
             sword: Sword::default(),
             weapon: Weapon::default(),
             bow: Bow::default(),
@@ -427,6 +432,20 @@ impl ApplicationHandler for App {
                         self.view = self.view.toggle();
                         log::info!("View: {}", self.view.name());
                     }
+                    // 再来一局（M12d）：只有主机（和一个人玩）说了算，和 F5 一样。
+                    KeyCode::Enter | KeyCode::NumpadEnter
+                        if self.session.is_guest() && self.world.map().goal.is_some() =>
+                    {
+                        log::info!("A new round is started by the host");
+                    }
+                    // 结束了才有用（`restart` 返回 true）：进度清零，怪物也清掉，大家重新开始打。
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        if let Some(round) = &mut self.round
+                            && round.restart()
+                        {
+                            self.mobs.clear();
+                        }
+                    }
                     KeyCode::F1 if renderer.supports_wireframe() => {
                         toggle(&mut self.debug.wireframe, "Wireframe");
                     }
@@ -520,6 +539,11 @@ impl ApplicationHandler for App {
                 let others = self.session.remote_players();
                 // 我的编号（一个人玩时是 0；和主机断了也不变）。
                 let me = self.session.me();
+                // 这一局（M12d）：一个人玩、主机第一帧开始；加入的人和主机断了以后自己算怪物，
+                // 也从这时开始自己的一局（和怪物一样，见 `Session::runs_mobs`）。
+                if self.round.is_none() && self.session.runs_mobs() {
+                    self.round = self.world.map().goal.map(Round::new);
+                }
                 // 主机：加入的人说打中了的怪物，按收到的先后检查、算数（M11d）；
                 // 结果（`Event::Struck`）下一个物理步交出来，跟着怪物的样子发给大家。
                 apply_strikes(&mut self.mobs, self.session.take_strikes(), &others);
@@ -572,6 +596,13 @@ impl ApplicationHandler for App {
                     } else {
                         Vec::new()
                     };
+                    // 这一局走一步（M12d）：这一步谁打死了怪物；我和每个加入的人（按他最新报来的样子）
+                    // 是不是都死着。只有一个人玩和主机有一局。
+                    if let Some(round) = &mut self.round {
+                        let all_dead = self.player.health().is_dead()
+                            && others.iter().all(|(_, state)| !state.alive);
+                        round.step(&events, all_dead);
+                    }
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
                     // 和挥剑一样，加入的一方的箭射的是画着的主机的怪物（见 `Session::arrow_hit`）。
@@ -692,6 +723,19 @@ impl ApplicationHandler for App {
                     }
                 }
                 renderer.set_flash(self.flash.opacity());
+                // 目标的进度和输赢（M12d）：自己算的发给加入的人；加入的人写主机发来的。
+                // 没有目标的地图什么也不写。每帧都给，字没变时 HUD 不重写。
+                let score = match &self.round {
+                    Some(round) => {
+                        self.session.share_goal(round.score());
+                        round.score()
+                    }
+                    None => self.session.goal(),
+                };
+                renderer.set_text(
+                    goal::lines(self.world.map().goal, score, self.session.runs_mobs()),
+                    Place::Top,
+                );
                 // 剑的动画和冷却按这一帧的时间走（不放进物理步：动画才和帧率一样平滑）。
                 self.sword.update(frame_time);
                 self.bow.update(frame_time);

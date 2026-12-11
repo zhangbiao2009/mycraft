@@ -23,6 +23,7 @@
 
 use glam::{IVec2, IVec3};
 
+use crate::goal::Goal;
 use crate::maps::{Builder, Map, Monsters, Nest, Terrain, Weights, mark_nest};
 use crate::mobs::MobKind;
 use crate::world::block::Block;
@@ -129,10 +130,11 @@ pub fn build() -> Map {
         }
     }
 
+    // 目标（M12d）：守住 5 分钟。
     Map::new(
         ID,
         "Castle",
-        "Hold the stone castle. Monsters march in from the woods - patch the walls the kegs blow open.",
+        "Hold the stone castle for 5 minutes. Monsters march in from the woods - patch what the kegs blow open.",
         1,
         IVec2::ZERO,
         Monsters {
@@ -142,6 +144,7 @@ pub fn build() -> Map {
         },
         builder,
     )
+    .with_goal(Goal::Survive(5 * 60))
 }
 
 #[cfg(test)]

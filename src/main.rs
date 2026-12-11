@@ -12,6 +12,7 @@ mod collision;
 mod combat;
 mod debug;
 mod frustum;
+mod goal;
 mod hash;
 mod health;
 mod input;

@@ -7,7 +7,7 @@
 use crate::health::{DeathScreen, HEART_COUNT, Health, Heart};
 use crate::renderer::overlay::CROSSHAIR_HALF_LENGTH;
 use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline, vertex_buffer};
-use crate::renderer::text::{Line, text_vertices};
+use crate::renderer::text::{Line, Place, text_vertices};
 
 /// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
 ///
@@ -100,10 +100,10 @@ const MAX_CHARGE_VERTICES: usize = 3 * 6;
 /// 字的缓冲一开始放得下多少个顶点（放不下时自动换大的，见 `Batch::set`）：大约 100 个字。
 const TEXT_START_VERTICES: usize = 100 * 16 * 6;
 
-/// 描边：接近黑色。
-const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
-/// 满的部分：sRGB (220, 30, 30) 的线性值。
-const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
+/// 描边：接近黑色。上方的字的影子也用它（M12d，见 text.rs）。
+pub const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
+/// 满的部分：sRGB (220, 30, 30) 的线性值。`YOU LOST` 也是这个红（M12d）。
+pub const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
 /// 空的部分：sRGB (70, 70, 70) 的线性值。
 const GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
 /// 鼠标的身体、没拉满的蓄力条：sRGB (231, 231, 231) 的线性值。
@@ -403,8 +403,10 @@ pub struct Hud {
     /// 受伤闪红（纯红）、爆炸闪白（纯白）。
     red: Tint,
     white: Tint,
-    /// 现在要写的几行字（M12c，见 text.rs）和它们的小方块。字有多少不一定，缓冲放不下时换大的。
+    /// 现在要写的几行字（M12c，见 text.rs）、放在哪里（M12d），和它们的小方块。
+    /// 字有多少不一定，缓冲放不下时换大的。
     text: Vec<Line>,
+    text_place: Place,
     text_batch: Batch,
 }
 
@@ -462,6 +464,7 @@ impl Hud {
             red: Tint::new(device, "red tint vertices", [1.0, 0.0, 0.0]),
             white: Tint::new(device, "white flash vertices", [1.0, 1.0, 1.0]),
             text: Vec::new(),
+            text_place: Place::Middle,
             text_batch: Batch::new::<HudVertex>(device, "text vertices", TEXT_START_VERTICES),
         }
     }
@@ -486,20 +489,28 @@ impl Hud {
         self.write_text(device, queue);
     }
 
-    /// 换上要写的字（M12c）；空的就什么也不写。
-    pub fn set_text(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: Vec<Line>) {
-        if self.text != lines {
+    /// 换上要写的字（M12c），放在 `place`（M12d）；空的就什么也不写。
+    /// 玩的时候每帧都调（目标的进度），字和地方都没变就不重写缓冲。
+    pub fn set_text(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lines: Vec<Line>,
+        place: Place,
+    ) {
+        if self.text != lines || self.text_place != place {
             self.text = lines;
+            self.text_place = place;
             self.write_text(device, queue);
         }
     }
 
     /// 按现在的字和窗口尺寸重写字的缓冲。窗口尺寸还不知道时先不写（`resize` 时会补上）。
     fn write_text(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let Some((width, height, _)) = self.size else {
+        let Some((width, height, scale)) = self.size else {
             return;
         };
-        let vertices = text_vertices(&self.text, width, height);
+        let vertices = text_vertices(&self.text, self.text_place, width, height, scale);
         self.text_batch.set(device, queue, &vertices);
     }
 

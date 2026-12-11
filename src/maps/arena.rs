@@ -17,6 +17,7 @@
 
 use glam::{IVec2, IVec3};
 
+use crate::goal::Goal;
 use crate::maps::{Builder, Map, Monsters, Nest, Terrain, Weights, mark_nest};
 use crate::mobs::MobKind;
 use crate::world::block::Block;
@@ -83,10 +84,11 @@ pub fn build() -> Map {
         mark_nest(&mut builder, nest.column);
     }
 
+    // 目标（M12d）：大家一起打倒 30 个怪物。
     Map::new(
         ID,
         "Arena",
-        "A walled arena. Monsters pour out of four corner pens - fight them together.",
+        "A walled arena. Monsters pour out of four corner pens - defeat 30 of them together.",
         1,
         IVec2::ZERO,
         Monsters {
@@ -96,6 +98,7 @@ pub fn build() -> Map {
         },
         builder,
     )
+    .with_goal(Goal::Defeat(30))
 }
 
 #[cfg(test)]

@@ -1030,10 +1030,16 @@ impl Mobs {
     pub fn toggle(&mut self) {
         self.enabled = !self.enabled;
         if !self.enabled {
-            self.list.clear();
-            self.blasts.clear();
-            self.spores.clear();
+            self.clear();
         }
+    }
+
+    /// 移除所有怪物、爆炸的立方体和孢子球，开关不变：关怪物（`toggle`）和再来一局（M12d）都用它。
+    /// 刷怪点、到处乱出照常，之后再出新的。
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.blasts.clear();
+        self.spores.clear();
     }
 
     /// 所有怪物、爆炸的立方体和孢子球拼成的一个顶点数组（世界坐标），一次 draw call 画完。
@@ -1308,6 +1314,15 @@ mod tests {
     use crate::player::{MoveInput, spawn_point};
     use glam::IVec2;
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn clear_removes_every_mob_but_stays_on() {
+        let mut mobs = Mobs::new(1, Monsters::hills());
+        mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
+        mobs.clear();
+        assert_eq!(mobs.count(), 0);
+        assert!(mobs.enabled());
+    }
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
 

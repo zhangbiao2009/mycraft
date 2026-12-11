@@ -46,6 +46,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::combat::draw_from_net;
+use crate::goal::Score;
 use crate::mobs::model::Held;
 use crate::mobs::{MobsFrame, Strike};
 use crate::world::BlockChange;
@@ -57,7 +58,8 @@ use crate::world::BlockChange;
 /// 5：M11e 人的样子里加了站没站在地上、还剩多少血（别人的脚步声、"哎"一声），
 ///    加了"我挥了一下剑、射了一支箭"（`ToHost::Act`、`ToGuest::Act`）。
 /// 6：M12a 欢迎里带地图的 id 和 revision，不再带种子；加了硬石。
-pub const NET_VERSION: u32 = 6;
+/// 7：M12d 加了目标的进度和结果（`ToGuest::Goal`）。
+pub const NET_VERSION: u32 = 7;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -150,6 +152,8 @@ pub enum ToGuest {
     Mobs(MobsFrame),
     /// `by` 号挥了一下剑、射了一支箭（M11e）：主机自己的，和别的加入的人报来的（不转回给他自己）。
     Act { by: u8, act: Act },
+    /// 这一局的进度和结果（M12d，见 goal.rs）：主机这边变了才发给大家；新来的人坐下时单独发一次。
+    Goal(Score),
 }
 
 /// 离原点这么远（格）以外的位置当作坏数据（M11e）：那里的格子编号装不下 `i32`，扫方块会出错。
@@ -260,6 +264,7 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal::{Outcome, Score};
     use crate::mobs::{Event, Hit, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;
     use glam::IVec3;
@@ -404,6 +409,11 @@ mod tests {
                     draw: 1.0,
                 },
             },
+            ToGuest::Goal(Score {
+                done: 12,
+                outcome: Some(Outcome::Won),
+            }),
+            ToGuest::Goal(Score::default()),
         ] {
             assert_eq!(round_trip(&msg), msg);
         }

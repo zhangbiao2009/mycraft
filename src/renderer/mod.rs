@@ -21,7 +21,7 @@ mod pipeline;
 mod text;
 mod texture;
 
-pub use text::{GOLD, GREY, Line, WHITE};
+pub use text::{GOLD, GREY, Line, Place, RED, WHITE};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -300,9 +300,10 @@ impl Renderer {
         self.hud.set_charge(&self.queue, draw);
     }
 
-    /// 换上屏幕正中要写的几行字（M12c，排法见 text.rs）；空的就不写。
-    pub fn set_text(&mut self, lines: Vec<text::Line>) {
-        self.hud.set_text(&self.device, &self.queue, lines);
+    /// 换上要写的几行字，放在 `place`：选地图的画面在正中（M12c），玩的时候目标在上方（M12d）。
+    /// 排法见 text.rs；空的就不写。
+    pub fn set_text(&mut self, lines: Vec<text::Line>, place: Place) {
+        self.hud.set_text(&self.device, &self.queue, lines, place);
     }
 
     /// 把区块 `chunk_pos` 的网格上传到 GPU，替换掉这个区块之前的网格。

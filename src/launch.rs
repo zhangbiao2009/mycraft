@@ -27,7 +27,7 @@ use crate::app::{self, App};
 use crate::maps::{self, Map};
 use crate::menu::{Choice, Menu, Press};
 use crate::net::{self, Session};
-use crate::renderer::{Line, Renderer};
+use crate::renderer::{Line, Place, Renderer};
 use crate::save::{self, Opened, Saves};
 use crate::watchdog::Heartbeat;
 
@@ -121,15 +121,16 @@ impl Launcher {
             if choice.new { ", starting over" } else { "" }
         );
         // 生成世界要一会儿（主线程上），先写一句，免得以为卡住了。
-        renderer.set_text(vec![
-            Line::new(format!("Loading {}...", map.name)).centered(),
-        ]);
+        renderer.set_text(
+            vec![Line::new(format!("Loading {}...", map.name)).centered()],
+            Place::Middle,
+        );
         renderer.render_menu(&heartbeat);
         match begin(choice.map, host, choice.new) {
             Ok((session, opened)) => {
                 let mut app = App::new(heartbeat, session, Some(opened));
                 // 菜单的字不能留到游戏里。
-                renderer.set_text(Vec::new());
+                renderer.set_text(Vec::new(), Place::Middle);
                 app.show(*renderer);
                 self.stage = Stage::Playing(Box::new(app));
             }
@@ -149,7 +150,7 @@ impl ApplicationHandler for Launcher {
                 // 有些平台会多次调用 resumed，窗口只开一次。
                 if renderer.is_none() {
                     let mut opened = app::open_window(event_loop, "mycraft");
-                    opened.set_text(menu.lines());
+                    opened.set_text(menu.lines(), Place::Middle);
                     opened.window().request_redraw();
                     *renderer = Some(Box::new(opened));
                 }
@@ -198,7 +199,7 @@ impl ApplicationHandler for Launcher {
                 match menu.press(code) {
                     Press::Nothing => None,
                     Press::Changed => {
-                        renderer.set_text(menu.lines());
+                        renderer.set_text(menu.lines(), Place::Middle);
                         renderer.window().request_redraw();
                         None
                     }

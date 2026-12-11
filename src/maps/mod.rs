@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use glam::{IVec2, IVec3};
 
+use crate::goal::Goal;
 use crate::mobs::MobKind;
 use crate::world::block::Block;
 use crate::world::chunk::Chunk;
@@ -173,6 +174,8 @@ pub struct Map {
     pub spawn: IVec2,
     /// 怪物怎么出（见 `Monsters`）。
     pub monsters: Monsters,
+    /// 目标（M12d，见 goal.rs）：一起打倒几个怪物、守住几秒；没有就是随便玩。
+    pub goal: Option<Goal>,
     /// 摆上去的方块，按区块分好（见 `Placed`）。
     placed: Placed,
 }
@@ -198,7 +201,16 @@ impl Map {
             terrain,
             spawn,
             monsters,
+            goal: None,
             placed,
+        }
+    }
+
+    /// 给地图加上目标（M12d）。`Map::new` 做出来的地图没有目标。
+    pub fn with_goal(self, goal: Goal) -> Map {
+        Map {
+            goal: Some(goal),
+            ..self
         }
     }
 
@@ -317,6 +329,16 @@ impl<'a> Probe<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goal::Goal;
+
+    #[test]
+    fn arena_and_castle_have_goals_and_the_others_do_not() {
+        let goal = |id| (find(id).unwrap().build)().goal;
+        assert_eq!(goal("arena"), Some(Goal::Defeat(30)));
+        assert_eq!(goal("castle"), Some(Goal::Survive(300)));
+        assert_eq!(goal("hills"), None);
+        assert_eq!(goal("meadow"), None);
+    }
     use crate::world::block::Block;
     use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, split_block_pos};
     use crate::world::terrain;
