@@ -1,5 +1,6 @@
 //! 地图的目标（M12d）：有的地图带一个目标（`arena` 一起打倒 30 个怪物，`castle` 守住 5 分钟），
 //! 一局一局地玩：数进度，到了就赢；所有人都死了就输；结束以后按回车再来一局。
+//! 输了以后不用按回车：只要又有人活着（有人复活了、有新的人加入），这一局自己重新开始（M14a）。
 //!
 //! ## 谁来算
 //!
@@ -103,12 +104,19 @@ impl Round {
     }
 
     /// 走了一个物理步：`events` 是怪物这一步发生的事，`all_dead` 是这一步走完时是不是所有人都死着。
-    /// 先数打倒的怪物，再看是不是输了，最后数时间。结束了以后什么都不变（`all_dead` 还是记着）。
-    pub fn step(&mut self, events: &[Event], all_dead: bool) {
+    /// 先数打倒的怪物，再看是不是输了，最后数时间。结束了以后进度不变（`all_dead` 还是记着）。
+    ///
+    /// 输了以后又有人活着了（有人点左键复活了，或者有新的人加入，M14a）：这一局自己重新开始，
+    /// 和按回车一样，返回 `true`，调用的一方把怪物清掉。别的时候返回 `false`。
+    /// 赢了不会自己重新开始：赢的时候大家本来就活着，要按回车。
+    pub fn step(&mut self, events: &[Event], all_dead: bool) -> bool {
         let became_all_dead = all_dead && !self.all_dead;
         self.all_dead = all_dead;
+        if self.score.outcome == Some(Outcome::Lost) && !all_dead {
+            return self.restart();
+        }
         if self.score.outcome.is_some() {
-            return;
+            return false;
         }
         let target = self.goal.target();
         if let Goal::Defeat(_) = self.goal {
@@ -130,6 +138,7 @@ impl Round {
                 self.end(Outcome::Won);
             }
         }
+        false
     }
 
     /// 再来一局：只有结束了才行（返回 `true`），进度从 0 开始。还没结束时什么也不做（返回 `false`），
@@ -152,7 +161,8 @@ impl Round {
 
 /// 屏幕上方要写的字（放法见 `renderer::Place::Top`）：没有目标时什么也不写；
 /// 一行进度，结束了再空一行、大字写输赢、一行小字说怎么再来一局。
-/// `decides`：是不是自己说了算（一个人玩、主机）——加入的人等主机。
+/// `decides`：是不是自己说了算（一个人玩、主机）——赢了以后加入的人等主机按回车；
+/// 输了以后谁复活都算，每个人看到的都一样。
 /// 进度超过目标（比如别的版本的主机发来的）按目标写，"还剩几秒"不会变成负的。
 pub fn lines(goal: Option<Goal>, score: Score, decides: bool) -> Vec<Line> {
     let Some(goal) = goal else {
@@ -166,10 +176,11 @@ pub fn lines(goal: Option<Goal>, score: Score, decides: bool) -> Vec<Line> {
     let mut lines = vec![Line::new(progress).centered()];
     if let Some(outcome) = score.outcome {
         let (banner, color) = outcome.banner();
-        let hint = if decides {
-            "Press Enter to play again"
-        } else {
-            "Waiting for the host"
+        // 输了：谁点左键复活都重新开始（见 `Round::step`），加入的人也一样；赢了：主机按回车。
+        let hint = match outcome {
+            Outcome::Lost => "Click to play again",
+            Outcome::Won if decides => "Press Enter to play again",
+            Outcome::Won => "Waiting for the host",
         };
         lines.push(Line::new(""));
         lines.push(Line {
@@ -424,6 +435,49 @@ mod tests {
         );
         assert_eq!(lost[2].text, "YOU LOST");
         assert_eq!(lost[2].color, RED);
-        assert_eq!(lost[3].text, "Waiting for the host");
+        // 输了：谁点左键复活都算（M14a），加入的人也一样，不用等主机。
+        assert_eq!(lost[3].text, "Click to play again");
+        let lost_here = lines(
+            Some(Goal::Survive(300)),
+            Score {
+                done: 12,
+                outcome: Some(Outcome::Lost),
+            },
+            true,
+        );
+        assert_eq!(lost_here[3].text, "Click to play again");
+    }
+
+    /// 输了以后，又有人活着了（有人复活了、有新的人加入）：这一局自己重新开始（M14a）。
+    /// 一个人先当主机、等朋友加入时死了，复活以后不会一直停在 `YOU LOST`、时间也不走。
+    #[test]
+    fn a_lost_round_starts_again_when_someone_is_alive() {
+        let mut round = Round::new(Goal::Survive(300));
+        assert!(!round.step(&[], false));
+        assert!(!round.step(&[], true));
+        assert_eq!(round.score().outcome, Some(Outcome::Lost));
+        // 大家还死着：还是输着。
+        assert!(!round.step(&[], true));
+        assert_eq!(round.score().outcome, Some(Outcome::Lost));
+        // 有人活过来了：重新开始，时间又从 5:00 往下数。
+        assert!(round.step(&[], false));
+        assert_eq!(round.score(), Score::default());
+        for _ in 0..STEPS_PER_SECOND {
+            assert!(!round.step(&[], false));
+        }
+        assert_eq!(round.score().done, 1);
+        // 新的一局里大家又都死了：又输一次。
+        round.step(&[], true);
+        assert_eq!(round.score().outcome, Some(Outcome::Lost));
+    }
+
+    /// 赢了不会自己重新开始：大家都活着，等按回车。
+    #[test]
+    fn a_won_round_waits_for_enter() {
+        let mut round = Round::new(Goal::Defeat(1));
+        round.step(&[kill(0)], false);
+        assert_eq!(round.score().outcome, Some(Outcome::Won));
+        assert!(!round.step(&[], false));
+        assert_eq!(round.score().outcome, Some(Outcome::Won));
     }
 }

@@ -608,11 +608,14 @@ impl ApplicationHandler for App {
                         Vec::new()
                     };
                     // 这一局走一步（M12d）：这一步谁打死了怪物；我和每个加入的人（按他最新报来的样子）
-                    // 是不是都死着。只有一个人玩和主机有一局。
+                    // 是不是都死着。只有一个人玩和主机有一局。输了以后有人活过来了，
+                    // 这一局自己重新开始（M14a）：和按回车一样把怪物清掉。
                     if let Some(round) = &mut self.round {
                         let all_dead = self.player.health().is_dead()
                             && others.iter().all(|(_, state)| !state.alive);
-                        round.step(&events, all_dead);
+                        if round.step(&events, all_dead) {
+                            self.mobs.clear();
+                        }
                     }
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。

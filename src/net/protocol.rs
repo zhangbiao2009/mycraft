@@ -61,7 +61,8 @@ use crate::world::BlockChange;
 /// 6：M12a 欢迎里带地图的 id 和 revision，不再带种子；加了硬石。
 /// 7：M12d 加了目标的进度和结果（`ToGuest::Goal`）。
 /// 8：M13 加了"我打中了几号人"（`ToHost::HitPlayer`），挨打的事里加了是不是玩家打的（`Event::Hurt` 的 `by_player`）。
-pub const NET_VERSION: u32 = 8;
+/// 9：M14a 输了以后有人活着就重新开始。消息没变，规则变了：新旧版本混着玩时旧的一边会一直停在 `YOU LOST`。
+pub const NET_VERSION: u32 = 9;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -272,6 +273,13 @@ mod tests {
     use crate::mobs::{Event, Hit, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;
     use glam::IVec3;
+
+    /// M14a 改了联机的规则（输了以后谁复活都重新开始），消息没变也要加 1：
+    /// 新旧版本混着玩时，旧的一边会一直停在 `YOU LOST`，不如一开始就连不上、日志说清楚。
+    #[test]
+    fn the_net_version_changes_with_the_play_again_rule() {
+        assert_eq!(NET_VERSION, 9);
+    }
 
     fn state(held: Held) -> PlayerState {
         PlayerState {
