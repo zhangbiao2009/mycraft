@@ -79,6 +79,8 @@ pub struct World {
     dirty: HashSet<IVec2>,
     /// 下一个要发出去的版本号。只增不减，所以一个号永远只代表一份数据。
     next_version: u64,
+    /// 一共往改动清单里记过几次（M12b：自动存档拿它和上次存的时候比，就知道有没有新的改动）。
+    edit_count: u64,
 }
 
 /// 一个区块的方块数据，和它现在的版本号。
@@ -129,6 +131,7 @@ impl World {
             edits: HashMap::new(),
             dirty: HashSet::new(),
             next_version: 0,
+            edit_count: 0,
         }
     }
 
@@ -349,6 +352,7 @@ impl World {
             .entry(chunk_pos)
             .or_default()
             .insert(local, block);
+        self.edit_count += 1;
         // 这一格的区块，和 6 个面挨着的格子所在的区块（上下两面总在同一个区块里，
         // 区块在 y 方向不分块）。有没有网格等取走时再看（`take_dirty`）。
         self.dirty.insert(chunk_pos);
@@ -393,6 +397,11 @@ impl World {
             }
         }
         cells
+    }
+
+    /// 一共往改动清单里记过几次（不是清单里有几格：同一格改两次算两次）。
+    pub fn edit_count(&self) -> u64 {
+        self.edit_count
     }
 
     /// 改动清单里的每一格（世界坐标，每格是最后一次改成的方块）。后加入的人先收到这些。
@@ -530,6 +539,22 @@ mod tests {
         assert_eq!(world.set_block(unloaded, Block::Hardstone), None);
         assert_eq!(world.edits().count(), 0);
         assert!(world.take_dirty().is_empty());
+    }
+
+    /// 记进改动清单一次，计数加 1（M12b：自动存档看它知道有没有新的改动）；
+    /// 没改（已经是这个方块了、放硬石）不算，改在还没加载的区块里也算。
+    #[test]
+    fn edit_count_counts_recorded_edits() {
+        let mut world = World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 1);
+        assert_eq!(world.edit_count(), 0);
+        let pos = IVec3::new(3, DEEP, 4);
+        world.set_block(pos, Block::Air).unwrap();
+        assert_eq!(world.edit_count(), 1);
+        assert_eq!(world.set_block(pos, Block::Air), None);
+        assert_eq!(world.set_block(pos, Block::Hardstone), None);
+        assert_eq!(world.edit_count(), 1);
+        world.set_block(IVec3::new(500, DEEP, 4), Block::Air);
+        assert_eq!(world.edit_count(), 2);
     }
 
     /// 区块还没有数据时记下的改动（比如别人在远处挖的），生成出来那一格是硬石的话不放回去。

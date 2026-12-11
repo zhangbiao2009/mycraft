@@ -27,6 +27,7 @@ use crate::net::Session;
 use crate::net::protocol::{Act, Edits, PlayerState};
 use crate::player::{self, Player};
 use crate::renderer::Renderer;
+use crate::save::{Autosave, Opened};
 use crate::sound::{self, Audio, Sound, Stride};
 use crate::timestep::{FixedTimestep, PHYSICS_DT};
 use crate::watchdog::{Heartbeat, Stage};
@@ -39,6 +40,18 @@ use crate::world::loader::{
 use crate::world::{BlockChange, RENDER_DISTANCE, World};
 
 const WINDOW_TITLE: &str = "mycraft";
+
+/// 开局的世界：以地图的出生点为中心把区块一次加载齐（见 `World::generate`），
+/// 再放进存档里的改动（M12b）。改不了的（落在硬石上的、高度超出范围的）不算数。
+fn start_world(map: Arc<Map>, saved: Vec<BlockChange>) -> World {
+    let spawn = map.spawn;
+    let start_chunk = chunk_containing(Vec3::new(spawn.x as f32, 0.0, spawn.y as f32));
+    let mut world = World::generate(map, start_chunk, RENDER_DISTANCE);
+    for change in saved {
+        world.set_block(change.pos, change.block);
+    }
+    world
+}
 
 /// 窗口标题的前一半："mycraft · Arena"，一眼看出在玩哪张地图（M12a）；后面跟着帧率那些。
 fn window_title(map: &Map) -> String {
@@ -113,6 +126,8 @@ pub struct App {
     audio: Audio,
     /// 联机（M11）：一个人玩、当主机或者加入。每个物理步把自己的样子交给它，每帧从它那儿收别人的样子。
     session: Session,
+    /// 自动存档（M12b）：一个人玩和主机有，加入的人没有（他玩的是主机的世界）。
+    autosave: Option<Autosave>,
 }
 
 impl App {
@@ -122,14 +137,14 @@ impl App {
     ///
     /// 地图来自 `session`：一个人玩和当主机用自己选的，加入的一方用主机的，地形、建筑才一样。
     /// 加入的一方加入时已经收齐了以前的改动（见 `Session::connect`）：先改进世界再算出生点，
-    /// 别人在出生点挖了坑、盖了房子，新来的人站在改过的地面上。
-    pub fn new(heartbeat: Arc<Heartbeat>, mut session: Session) -> App {
+    /// 别人在出生点挖了坑、盖了房子，新来的人站在改过的地面上。存档里的改动也一样（M12b，`save`：
+    /// 存档在哪、读出来的改动；加入的人是 `None`）。
+    pub fn new(heartbeat: Arc<Heartbeat>, mut session: Session, save: Option<Opened>) -> App {
         let start = Instant::now();
         let map = Arc::clone(session.map());
         log::info!("Map: {} ({})", map.name, map.id);
-        let spawn = map.spawn;
-        let start_chunk = chunk_containing(Vec3::new(spawn.x as f32, 0.0, spawn.y as f32));
-        let mut world = World::generate(map, start_chunk, RENDER_DISTANCE);
+        let (saves, saved) = save.unzip();
+        let mut world = start_world(map, saved.unwrap_or_default());
         log::info!(
             "World: generated {} chunks in {} ms",
             world.chunk_count(),
@@ -139,6 +154,8 @@ impl App {
         receive(&mut session, &mut world, &mut audio);
         // 网格还一个都没上传（`resumed` 里一起建），不用重建。
         world.take_dirty();
+        // 自动存档在放好存档里的改动以后再建：读进来的不用再存一遍。
+        let autosave = saves.map(|saves| Autosave::new(saves, &world, Instant::now()));
         let player = player::arrive(&world);
         let feet = player.feet();
         log::info!(
@@ -181,6 +198,7 @@ impl App {
             heartbeat,
             audio,
             session,
+            autosave,
         }
     }
 }
@@ -218,7 +236,13 @@ impl ApplicationHandler for App {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // 关窗口时在主线程上再存一次，存完再退出（M12b）。
+                if let Some(autosave) = &mut self.autosave {
+                    autosave.close(&self.world);
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 renderer.resize(size);
                 renderer.window().request_redraw();
@@ -591,6 +615,10 @@ impl ApplicationHandler for App {
                 // 加入的一方：主机那边发生的事（晚 0.1 秒，和画的怪物同一个时刻）。打在我身上的在这里打，
                 // 和自己算的一样走 `Player::hurt`，下面"哎"一声、记掉血的日志都照常（M11d）。
                 let from_host = self.session.mob_events(now);
+                // 每 30 秒看一次要不要存档（M12b）：只编码，写文件在后台线程上，不等磁盘。
+                if let Some(autosave) = &mut self.autosave {
+                    autosave.tick(&self.world, now);
+                }
                 mobs::apply_hurts(&from_host, me, &mut self.player);
                 // 不能再拉弓了（死了、鼠标没锁、换成了剑）：拉到一半的弓直接松掉，不射。
                 if !can_draw(self.weapon, self.cursor_grabbed, self.player.health()) {
@@ -743,13 +771,18 @@ impl ApplicationHandler for App {
 
     /// 一批事件处理完、要睡觉之前。渲染在跑时什么都不用做：每帧都会收消息、`step`。
     /// 窗口看不见、渲染停了的时候，联机还得接着收发（见 `Session::idle`）：收消息、改方块
-    /// （网格等窗口重新可见时再重建），再定个闹钟，到时候醒来再收发一次。
+    /// （网格等窗口重新可见时再重建）、到时候自动存档，再定个闹钟，到时候醒来再收发一次。
     /// 一个人玩就一直睡到有事件来。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let paused = self.renderer.is_some() && !self.heartbeat.snapshot().rendering;
         let wake = if paused {
-            receive(&mut self.session, &mut self.world, &mut self.audio);
-            self.session.idle(Instant::now())
+            idle_turn(
+                &mut self.session,
+                &mut self.world,
+                &mut self.audio,
+                self.autosave.as_mut(),
+                Instant::now(),
+            )
         } else {
             None
         };
@@ -768,6 +801,25 @@ impl ApplicationHandler for App {
             self.camera.rotate(dx as f32, dy as f32);
         }
     }
+}
+
+/// 窗口看不见、渲染停了的时候醒来一次（见 `about_to_wait`）：收消息、改方块，
+/// 返回下一次什么时候再醒（见 `Session::idle`）。
+///
+/// 自动存档也要在这里看一眼（M12b）：主机最小化了，别人还在挖、在盖，改动照样进世界，
+/// 不存的话这时候断电、程序被杀掉，最小化以后的改动就全丢了。
+fn idle_turn(
+    session: &mut Session,
+    world: &mut World,
+    audio: &mut Audio,
+    autosave: Option<&mut Autosave>,
+    now: Instant,
+) -> Option<Instant> {
+    receive(session, world, audio);
+    if let Some(autosave) = autosave {
+        autosave.tick(world, now);
+    }
+    session.idle(now)
 }
 
 /// 给每个有网格的区块生成网格并上传到 GPU，日志里记下花了多久。
@@ -1048,6 +1100,79 @@ mod tests {
     }
 
     /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）。
+    /// 存档里的改动先放进世界，再算出生点（M12b）：存档在出生点那一列盖了两格木板，人站在木板上面。
+    #[test]
+    fn saved_edits_are_in_the_world_before_the_spawn() {
+        let map = crate::maps::Map::new(
+            "test",
+            "Test",
+            "A test map.",
+            1,
+            glam::IVec2::ZERO,
+            crate::maps::Monsters::none(),
+            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+        );
+        let pillar = [61, 62].map(|y| BlockChange {
+            pos: IVec3::new(0, y, 0),
+            block: Block::Planks,
+        });
+        let world = start_world(Arc::new(map), pillar.to_vec());
+        assert_eq!(player::arrive(&world).feet().y, 63.0);
+    }
+
+    /// 存档里落在硬石上的改动（比如地图新的样子在那里盖了墙）不算数。
+    #[test]
+    fn saved_edits_on_hardstone_are_ignored() {
+        let arena = Arc::new((crate::maps::find("arena").unwrap().build)());
+        let wall = IVec3::new(25, 62, 0);
+        let world = start_world(
+            arena,
+            vec![BlockChange {
+                pos: wall,
+                block: Block::Air,
+            }],
+        );
+        assert_eq!(world.block(wall), Some(Block::Hardstone));
+    }
+
+    /// 窗口看不见时（主机最小化了，别人还在盖房子）也照样每 30 秒存档（M12b）。
+    #[test]
+    fn autosave_runs_while_the_window_is_hidden() {
+        let dir = std::env::temp_dir().join(format!("mycraft-app-idle-{}", std::process::id()));
+        let saves = crate::save::Saves::new(dir.clone());
+        let map = Arc::new(crate::maps::Map::new(
+            "test",
+            "Test",
+            "A test map.",
+            1,
+            glam::IVec2::ZERO,
+            crate::maps::Monsters::none(),
+            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+        ));
+        let mut world = start_world(Arc::clone(&map), Vec::new());
+        let start = Instant::now();
+        let mut autosave = Autosave::new(saves.clone(), &world, start);
+        // 别人挖了一格（主机收到以后改进了世界）。
+        world.set_block(IVec3::new(0, 60, 0), Block::Air);
+        let mut session = Session::alone(map);
+        idle_turn(
+            &mut session,
+            &mut world,
+            &mut Audio::default(),
+            Some(&mut autosave),
+            start + crate::save::AUTOSAVE_EVERY,
+        );
+        // 写文件在后台线程上：等它写完（最多 5 秒）。
+        let waited = Instant::now();
+        while !saves.exists("test") && waited.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let saved = saves.exists("test");
+        drop(autosave);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved, "no save was written while the window was hidden");
+    }
+
     /// 标题上写着地图的名字。
     #[test]
     fn the_title_names_the_map() {

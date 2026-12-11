@@ -121,7 +121,8 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 连主机、握手最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 启动参数写错时日志里的那一行。
-pub const USAGE: &str = "usage: mycraft [--map ID] [--host] | mycraft --join [ADDRESS[:PORT]]";
+pub const USAGE: &str =
+    "usage: mycraft [--map ID] [--new] [--host] | mycraft --join [ADDRESS[:PORT]]";
 
 /// 怎么玩：启动参数决定。
 #[derive(Debug, PartialEq)]
@@ -134,14 +135,16 @@ pub enum Mode {
     Join(Option<SocketAddr>),
 }
 
-/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`，用 `hills`；加入的人一定是 `None`）。
+/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`，用 `hills`；加入的人一定是 `None`），
+/// 要不要从头开始（`--new`，M12b：不读存档，原来的存档留成 `.old`；加入的人一定是 `false`）。
 pub struct Start {
     pub mode: Mode,
     pub map: Option<&'static MapInfo>,
+    pub new: bool,
 }
 
 /// 看启动参数（不含程序名）：`--host`、`--join`、`--join 地址[:端口]`，或者什么都不加；
-/// 一个人玩和当主机还可以加一个 `--map ID`，写在前面、后面都行。
+/// 一个人玩和当主机还可以加一个 `--map ID`、一个 `--new`，写在前面、后面都行。
 /// 写错了是 `Err`，里面是给日志的一行话。
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, String> {
     let args: Vec<String> = args.into_iter().collect();
@@ -160,6 +163,17 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, Strin
             Some(info)
         }
     };
+    // 再把 `--new` 拿出来（也只能有一个）。
+    let new = match rest.iter().position(|&arg| arg == "--new") {
+        None => false,
+        Some(i) => {
+            rest.remove(i);
+            if rest.contains(&"--new") {
+                return Err(USAGE.to_string());
+            }
+            true
+        }
+    };
     let mode = match rest[..] {
         [] => Mode::Alone,
         ["--host"] => Mode::Host,
@@ -174,7 +188,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, Strin
             "--map does not go with --join: a guest plays the host's map; {USAGE}"
         ));
     }
-    Ok(Start { mode, map })
+    if new && matches!(mode, Mode::Join(_)) {
+        return Err(format!(
+            "--new does not go with --join: a guest plays the host's world; {USAGE}"
+        ));
+    }
+    Ok(Start { mode, map, new })
 }
 
 /// `192.168.1.5`（用游戏的端口）或者 `192.168.1.5:5000`。
@@ -444,7 +463,12 @@ impl Session {
     /// 怪物在这台电脑上算不算（M11c）：一个人玩和主机算；加入的一方不算，只画主机发来的
     /// （和主机断了就变回一个人玩，又自己算了）。
     pub fn runs_mobs(&self) -> bool {
-        !matches!(self.role, Role::Guest(_))
+        !self.is_guest()
+    }
+
+    /// 我是加入的一方：玩的是主机的世界，不读、不写存档（M12b）。
+    pub fn is_guest(&self) -> bool {
+        matches!(self.role, Role::Guest(_))
     }
 
     /// 别人最新报来的样子（编号, 样子）：主机上的怪物也追他们、在他们身边刷出来（M11c）。
@@ -1051,6 +1075,32 @@ mod tests {
             args(&["--map", "castle", "--host"]),
             Ok((Mode::Host, Some("castle")))
         );
+    }
+
+    /// `--new`（M12b）：一个人玩、当主机都能加，写在哪儿都行；不加就是接着玩。
+    #[test]
+    fn new_starts_over() {
+        for list in [
+            &["--new"][..],
+            &["--map", "arena", "--new"],
+            &["--new", "--host"],
+        ] {
+            let start = parse_args(list.iter().map(|arg| arg.to_string())).unwrap();
+            assert!(start.new, "{list:?}");
+        }
+        assert!(!parse_args(Vec::<String>::new()).unwrap().new);
+    }
+
+    /// 加入的人玩的是主机的世界，不能 `--new`；`--new` 写两次也不行。
+    #[test]
+    fn new_does_not_go_with_join() {
+        for wrong in [
+            &["--join", "--new"][..],
+            &["--new", "--join", "1.2.3.4"],
+            &["--new", "--new"],
+        ] {
+            assert!(args(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     /// 没有的地图：说清楚有哪些。
