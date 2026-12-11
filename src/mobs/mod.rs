@@ -304,11 +304,14 @@ pub enum Event {
     KilledByBlast(Vec3),
     /// `id` 号挨了打（泥巴人贴身打、孢子球、爆炸，M11c）：掉 `amount` 点血，
     /// 水平击退 `push`（格/秒）、向上 `up`（格/秒）。打在谁身上由调用方去做（`apply_hurts`）。
+    ///
+    /// `by_player`（M13）：是别人打的（剑、箭）。挨打的那台电脑扣血时最少留 1 点（`Player::hurt_by_player`）。
     Hurt {
         id: u8,
         amount: u32,
         push: Vec3,
         up: f32,
+        by_player: bool,
     },
     /// `by` 号用剑砍中、用箭射中了一个怪物（M11d）：`at` 是它挨打时身体的中心，还剩 `health` 点血
     /// （0 就是打死了）。每台电脑都拿它放声音、记日志；`by` 是自己时还算一个击杀。
@@ -353,10 +356,15 @@ pub fn apply_hurts(events: &[Event], id: u8, player: &mut Player) {
             amount,
             push,
             up,
+            by_player,
         } = *event
             && who == id
         {
-            player.hurt(amount, push, up);
+            if by_player {
+                player.hurt_by_player(amount, push, up);
+            } else {
+                player.hurt(amount, push, up);
+            }
         }
     }
 }
@@ -373,6 +381,8 @@ pub enum Swing {
     /// 砍中了 `id` 号。还剩多少血、砍没砍死，在下一步的 `Event::Struck` 里报（M11d：加入的一方砍的，
     /// 要等主机说）。
     Hit { id: u32 },
+    /// 砍中了 `id` 号人（M13，见 `Session::swing`）：不是怪物，调用方只放"啪"，不挖方块。
+    HitPlayer { id: u8 },
 }
 
 /// 挥剑、箭飞的时候对着什么（见 `aim_at`）。
@@ -447,7 +457,7 @@ pub struct Strike {
 
 /// 主机检查别人的剑时，眼睛离怪物碰撞盒最远可以比剑的攻击距离多这么多（格）：
 /// 他的位置是最近报来的，最多晚 0.05 秒，再加上怪物在主机上又走了一点。
-const STRIKE_SLACK: f32 = 1.5;
+pub(crate) const STRIKE_SLACK: f32 = 1.5;
 
 /// 怪物现在在干什么。
 enum Behavior {
@@ -1167,6 +1177,7 @@ impl Mobs {
                         amount: SPORE_DAMAGE,
                         push: horizontal(dir).normalize_or_zero() * SPORE_PUSH,
                         up: SPORE_UP,
+                        by_player: false,
                     });
                     false
                 }
@@ -1193,6 +1204,7 @@ impl Mobs {
                         amount: HIT_DAMAGE,
                         push: away * HIT_PUSH,
                         up: HIT_UP,
+                        by_player: false,
                     });
                 }
                 (Some(Act::Explode), _) => centers.push(mob.center()),
@@ -1223,6 +1235,7 @@ impl Mobs {
                         amount: damage,
                         push,
                         up,
+                        by_player: false,
                     });
                 }
             }
@@ -1340,6 +1353,25 @@ mod tests {
             .into_iter()
             .filter(|event| !matches!(event, Event::Hurt { .. }))
             .collect()
+    }
+
+    /// 别人打的（M13）最多打到剩 1 点；怪物打的照旧能打死人。
+    #[test]
+    fn hurts_by_players_spare_the_last_point() {
+        let hurt = |by_player| Event::Hurt {
+            id: 0,
+            amount: 30,
+            push: Vec3::X,
+            up: 4.0,
+            by_player,
+        };
+        let mut player = Player::new(Vec3::new(0.5, 65.0, 0.5));
+        apply_hurts(&[hurt(true)], 0, &mut player);
+        assert_eq!(player.health().points(), 1);
+
+        let mut player = Player::new(Vec3::new(0.5, 65.0, 0.5));
+        apply_hurts(&[hurt(false)], 0, &mut player);
+        assert!(player.health().is_dead());
     }
 
     /// 脚底在 `feet` 的一个人：活着、在行走（能被打）。
@@ -2373,7 +2405,7 @@ mod tests {
     }
 
     fn player_at_spawn(world: &World) -> Player {
-        Player::new(spawn_point(world).unwrap())
+        Player::new(spawn_point(world, 0).unwrap())
     }
 
     fn flying_player(world: &World) -> Player {
@@ -2625,7 +2657,7 @@ mod tests {
     #[test]
     fn a_spawn_column_needs_natural_ground_and_room_for_the_body() {
         let mut world = world();
-        let spawn = spawn_point(&world).unwrap();
+        let spawn = spawn_point(&world, 0).unwrap();
         assert_eq!(spawn_feet(&world, 0, 0), Some(spawn));
 
         // 玩家盖的木板上不生成。
@@ -2667,7 +2699,7 @@ mod tests {
     #[test]
     fn spawn_spots_are_20_to_36_blocks_away() {
         let world = world();
-        let around = spawn_point(&world).unwrap();
+        let around = spawn_point(&world, 0).unwrap();
         let mut rng = Rng::new(7);
         let spots: Vec<Vec3> = (0..200)
             .filter_map(|_| spawn_spot(&world, around, &mut rng))
@@ -2788,7 +2820,7 @@ mod tests {
     #[test]
     fn a_mob_chases_the_nearest_walking_player() {
         let world = world();
-        let spawn = spawn_point(&world).unwrap();
+        let spawn = spawn_point(&world, 0).unwrap();
         let mut mobs = mobs_with(vec![Mob::new(MobKind::Mudling, spawn)]);
         let far = walker(1, spawn + Vec3::X * 10.0);
         // 离得近的那个在飞：不追他。
@@ -2806,7 +2838,7 @@ mod tests {
     #[test]
     fn a_mudling_hitting_another_player_reports_their_id() {
         let world = world();
-        let spawn = spawn_point(&world).unwrap();
+        let spawn = spawn_point(&world, 0).unwrap();
         let host = walker(0, spawn + Vec3::Z * 30.0);
         let guest = walker(2, spawn);
         let mut mobs = mobs_with(vec![Mob::new(MobKind::Mudling, spawn + Vec3::X * 0.9)]);
@@ -2822,7 +2854,7 @@ mod tests {
     #[test]
     fn a_blast_hurts_every_player_in_range() {
         let world = world();
-        let spawn = spawn_point(&world).unwrap();
+        let spawn = spawn_point(&world, 0).unwrap();
         let keg = keg_about_to_blow(&Player::new(spawn), Vec3::X * 2.0);
         let center = keg.center();
         let mut mobs = mobs_with(vec![keg]);
@@ -2905,7 +2937,7 @@ mod tests {
     #[test]
     fn a_respawning_player_clears_mobs_near_them_only() {
         let world = world();
-        let spawn = spawn_point(&world).unwrap();
+        let spawn = spawn_point(&world, 0).unwrap();
         let host = walker(0, spawn);
         let guest_feet = Vec3::new(-39.5, 80.0, 0.5);
         let mut guest = Target {

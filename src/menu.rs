@@ -166,6 +166,10 @@ impl Menu {
             ))
             .color(GREY),
         );
+        // 当主机：选好地图才开端口（M12c），这之前别人 `--join` 找不到（M13）。
+        if self.host {
+            lines.push(Line::new("Others can join after you choose a map").color(GREY));
+        }
         lines
     }
 }
@@ -410,6 +414,22 @@ mod tests {
     fn the_host_is_asked_to_choose_a_map_to_host() {
         assert!(texts(&menu(true)).contains(&"Choose a map to host".to_string()));
         assert!(texts(&menu(false)).contains(&"Choose a map".to_string()));
+    }
+
+    /// 当主机时，地图列表最下面提醒：选好地图别人才能加入（M13）。问 Continue / Start over 的
+    /// 那一屏不写；不当主机时不写。
+    #[test]
+    fn the_host_is_told_others_join_after_choosing() {
+        const HINT: &str = "Others can join after you choose a map";
+        let hosting = menu(true);
+        let shown = texts(&hosting);
+        assert_eq!(shown.last().map(String::as_str), Some(HINT), "{shown:?}");
+        assert!(!texts(&menu(false)).contains(&HINT.to_string()));
+
+        let mut asking = menu(true);
+        asking.press(KeyCode::Digit2);
+        assert!(matches!(asking.press(KeyCode::Enter), Press::Changed));
+        assert!(!texts(&asking).contains(&HINT.to_string()));
     }
 
     /// 介绍太长就折到下一行（接在介绍下面），每一行都不超过菜单的宽度；真的地图也是。

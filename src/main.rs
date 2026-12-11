@@ -24,6 +24,7 @@ mod mobs;
 mod net;
 mod player;
 mod projectile;
+mod pvp;
 mod raycast;
 mod renderer;
 mod rng;

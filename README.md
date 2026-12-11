@@ -25,7 +25,7 @@ It is a learning project. It was built in small milestones, each with its own sh
 - **Sword and bow.** Swing the sword at close range. With the bow, hold to draw and release to shoot; a small bar under the crosshair shows the draw.
 - **A player figure.** First person shows your hand holding the weapon; press V to see the whole character from behind.
 - **Sound.** Footsteps, digging (different for soil, stone and wood), placing, the sword, the bow, hits, the fuse, explosions, a scream when a monster dies, and more. Every sound is synthesized in code at startup; there are no audio files. Sounds get quieter with distance and come from the left or right. With no audio device the game simply runs silent.
-- **Play together on a LAN.** One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Everyone digs and builds in the same world and fights the same monsters, which live on the host. You hear the others' footsteps, sword swings and cries where they stand, and see their arrows fly and stick.
+- **Play together on a LAN.** One computer hosts, the others join and find it on their own; everyone sees everyone else walk, look around, swing and draw, each in a different jacket colour. Everyone digs and builds in the same world and fights the same monsters, which live on the host. You hear the others' footsteps, sword swings and cries where they stand, and see their arrows fly and stick. Each player starts at a spot of their own, facing the others, and players can hit each other for fun: half a heart a hit, never the last one.
 
 The map menu is drawn in 8 × 8 pixel text. While you play, live statistics (FPS, position, chunks, triangles, health, monsters, kills) are shown in the window title.
 
@@ -79,7 +79,13 @@ All computers need the same version of the game. On one computer:
 cargo run --release -- --host
 ```
 
-The host chooses the map in the menu, or skips it with `--host --map castle`; the game is open to the others once the map is chosen. The others play the host's map, so `--join` takes no `--map` and no `--new`; everything they change goes into the host's save. A guest whose game doesn't have that map (an older or newer version of the game) can't join; its log says so.
+The host chooses the map in the menu, or skips it with `--host --map castle`; the game is open to the others once the map is chosen (the menu says so). Then the host's log shows the address the others can use, for example:
+
+```
+Hosting a game on port 41730
+Others can join with: --join 192.168.1.72
+```
+ The others play the host's map, so `--join` takes no `--map` and no `--new`; everything they change goes into the host's save. A guest whose game doesn't have that map (an older or newer version of the game) can't join; its log says so.
 
 On each of the others (up to three):
 
@@ -87,11 +93,13 @@ On each of the others (up to three):
 cargo run --release -- --join
 ```
 
-`--join` looks for the host on the local network for up to 10 seconds. If it can't find it (some routers block broadcasts), give the host's address: `--join 192.168.1.5`. With no arguments the game is single-player and opens no network port.
+`--join` looks for the host on the local network for up to 10 seconds. If it can't find it (the host is still in the menu, or the router blocks broadcasts), give the address from the host's log: `--join 192.168.1.72` (yours will differ). If the host is on a VPN, the log may show the VPN's address instead; then use the host's LAN address (`hostname -I` on Linux). With no arguments the game is single-player and opens no network port.
 
 - The game uses port **41730**, TCP and UDP. A firewall on the host must let it in (for example `sudo ufw allow 41730` on Ubuntu, if `ufw` is on).
 - On macOS, the first run may ask whether the terminal may find devices on the local network, or accept incoming connections. Allow it.
 - Jackets: the host wears mustard, players 1–3 wear blue, red and green.
+- Each player starts, and respawns, at a spot of their own a few blocks from the map's spawn, facing the middle, so you see each other right away. A spot that is in a tree or dug out falls back to the map's spawn, or to flying above it.
+- Players can hit each other with the sword or arrows: half a heart and a small push a hit, however hard the bow was drawn. A friend's hit never takes your last half heart, so nobody dies of it. You hit the others where you see them on your screen; the host checks a guest's hit before it lands (that the other one can be hit and, for the sword, that you stood within reach). Someone flying can't be hit.
 - Everyone digs and builds in the same world: the host decides every block change and tells the others, so a guest's dig shows up after a round trip to the host (a few milliseconds on a home network). Someone who joins later sees everything dug and built before. You can't place a block where you see another player standing.
 - Monsters live on the host. It spawns them around every player, keeps the ground under everyone loaded, and each monster chases whoever is nearest. The others draw the monsters the host sends, 0.1 s late like the other players, and hear their fuses, spits and explosions. Only the host's F5 switches monsters on and off.
 - Everyone fights the same monsters. You hit what you see on your own screen: a guest hears the hit at once and tells the host, which checks it (the monster is still there and not falling over; for the sword, that you stood within reach) and applies it, so a guest's hit shows on the monster about a tenth of a second later. Everyone hears every hit and every death scream. Monsters hurt guests too (fists, spores, explosions); a guest can die and respawn like the host. The kill count in the title is your own kills.
@@ -154,6 +162,7 @@ src/
   raycast.rs           voxel ray casting
   health.rs            health, damage, death and respawn
   combat.rs            sword hits, explosions, bow timing
+  pvp.rs               players hitting each other: aiming, the host's check, the damage
   arrows.rs            arrows in flight and stuck in blocks
   projectile.rs        shared flight code for arrows and spore balls
   launch.rs, menu.rs   the map menu at start, then starting the game

@@ -49,6 +49,7 @@ use crate::combat::draw_from_net;
 use crate::goal::Score;
 use crate::mobs::model::Held;
 use crate::mobs::{MobsFrame, Strike};
+use crate::pvp::PlayerHit;
 use crate::world::BlockChange;
 
 /// 联机版本号：消息或者联机的规则改了就加 1。握手时两边不一样，主机就拒绝。
@@ -59,7 +60,8 @@ use crate::world::BlockChange;
 ///    加了"我挥了一下剑、射了一支箭"（`ToHost::Act`、`ToGuest::Act`）。
 /// 6：M12a 欢迎里带地图的 id 和 revision，不再带种子；加了硬石。
 /// 7：M12d 加了目标的进度和结果（`ToGuest::Goal`）。
-pub const NET_VERSION: u32 = 7;
+/// 8：M13 加了"我打中了几号人"（`ToHost::HitPlayer`），挨打的事里加了是不是玩家打的（`Event::Hurt` 的 `by_player`）。
+pub const NET_VERSION: u32 = 8;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -128,6 +130,8 @@ pub enum ToHost {
     Strike(Strike),
     /// 我挥了一下剑、射了一支箭（M11e）：主机自己做（"嗖"、飞一支箭），再转给别的加入的人。
     Act(Act),
+    /// 我用剑砍中、用箭射中了几号人（M13）：主机检查过再算数（`pvp::check`）。
+    HitPlayer(PlayerHit),
 }
 
 /// 主机发给加入的一方的消息（变体的顺序同样不能改）。
@@ -385,6 +389,7 @@ mod tests {
                         amount: 9,
                         push: Vec3::new(-3.0, 0.0, 4.0),
                         up: 5.0,
+                        by_player: false,
                     },
                     Event::Struck {
                         by: 3,

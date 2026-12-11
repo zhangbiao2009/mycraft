@@ -62,8 +62,7 @@ fn window_title(map: &Map) -> String {
 /// 窗口大小，单位是逻辑像素。在 Retina 或开了缩放的屏幕上，实际像素（物理像素）会更多。
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
-/// 相机的起始朝向：看向 -Z、略微低头，能看到前方几格的地面。
-const START_YAW: f32 = 0.0;
+/// 相机起始时略微低头，能看到前方几格的地面。朝哪个方向由自己的出生位置定（M13，`player::spot`）。
 const START_PITCH: f32 = -20f32.to_radians();
 /// 数字键 1–7，依次对应 `Block::HOTBAR` 里的方块。长度写成 `HOTBAR.len()`，两边对不上时编译不过。
 const HOTBAR_KEYS: [KeyCode; Block::HOTBAR.len()] = [
@@ -161,7 +160,10 @@ impl App {
         world.take_dirty();
         // 自动存档在放好存档里的改动以后再建：读进来的不用再存一遍。
         let autosave = saves.map(|saves| Autosave::new(saves, &world, Instant::now()));
-        let player = player::arrive(&world);
+        // 每个人在自己的位置出生，朝着大家围成的小圈的中心（M13，`player::spot`）。
+        let me = session.me();
+        let player = player::arrive(&world, me);
+        let start_yaw = player::spot(me).yaw;
         let feet = player.feet();
         log::info!(
             "Starting at ({:.1}, {:.1}, {:.1}), {} mode",
@@ -174,12 +176,12 @@ impl App {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let workers = Workers::new(worker_count(cores), run_job);
         log::info!("Chunk workers: {}", workers.count());
-        audio.set_listener(player.eye(), START_YAW);
+        audio.set_listener(player.eye(), start_yaw);
         // 怪物怎么出由地图定；随机数用地图的种子：同一张地图，怪物出现的位置每次都一样，方便复现问题。
         let mobs = Mobs::new(world.map().seed as u64, world.map().monsters.clone());
         App {
             renderer: None,
-            camera: Camera::new(player.eye(), START_YAW, START_PITCH),
+            camera: Camera::new(player.eye(), start_yaw, START_PITCH),
             world,
             loader: Loader::new(RENDER_DISTANCE, IN_FLIGHT_PER_WORKER * workers.count()),
             workers,
@@ -346,6 +348,12 @@ impl ApplicationHandler for App {
                             // 怪物就在 3.5 格以内，声音直接放在玩家身上。还剩多少血、砍没砍死
                             // 在 `Event::Struck` 里报（见下面放怪物的声音那里）。
                             Swing::Hit { .. } => self.audio.play(Sound::Hit),
+                            // 砍中了别人（M13）："啪"马上响，不挖他身后的方块。他掉没掉血、
+                            // "哎"不"哎"，由主机算好、他那台电脑扣（见 `Session::take_hurts`）。
+                            Swing::HitPlayer { id } => {
+                                log::info!("Hit player {id}");
+                                self.audio.play(Sound::Hit);
+                            }
                         }
                     }
                     // 检查会不会放进身体里时，自己用物理上的真实位置，不用插值后的相机位置；
@@ -390,7 +398,7 @@ impl ApplicationHandler for App {
             } if can_draw(self.weapon, self.cursor_grabbed, self.player.health()) => {
                 if let Some(draw) = self.bow.release() {
                     let (eye, look) = (self.camera.position(), self.camera.forward());
-                    self.arrows.shoot(eye, look, draw);
+                    self.arrows.shoot(self.session.me(), eye, look, draw);
                     self.audio.play(Sound::Shoot);
                     // 别人那里也飞一支一样的箭（M11e）。
                     self.session.act(Act::Shot { eye, look, draw });
@@ -558,7 +566,7 @@ impl ApplicationHandler for App {
                         Act::Swing { eye } => self.audio.play_at(Sound::Swing, eye),
                         Act::Shot { eye, look, draw } => {
                             log::info!("Player {by} shot an arrow (draw {draw:.2})");
-                            self.their_arrows.shoot(eye, look, draw);
+                            self.their_arrows.shoot(by, eye, look, draw);
                             self.audio.play_at(Sound::Shoot, eye);
                         }
                     }
@@ -590,7 +598,10 @@ impl ApplicationHandler for App {
                     // 加入的一方不算，怪物从主机发来（见下面画的地方）。
                     let events = if self.session.runs_mobs() {
                         let targets = targets(Target::of(me, &self.player), &others);
-                        let events = self.mobs.update(&self.world, &targets, PHYSICS_DT);
+                        let mut events = self.mobs.update(&self.world, &targets, PHYSICS_DT);
+                        // 别人打的（M13）：主机自己打中的、加入的人说的（主机检查过）。和怪物打人放在一起：
+                        // 打在我（主机）身上的这里扣，全部跟着"怪物的样子"发给大家（`session.step`）。
+                        events.extend(self.session.take_hurts());
                         mobs::apply_hurts(&events, me, &mut self.player);
                         events
                     } else {
@@ -605,10 +616,11 @@ impl ApplicationHandler for App {
                     }
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
-                    // 和挥剑一样，加入的一方的箭射的是画着的主机的怪物（见 `Session::arrow_hit`）。
+                    // 和挥剑一样，加入的一方的箭射的是画着的主机的怪物和画着的别的玩家
+                    // （见 `Session::arrow_hit`，射中谁、记日志都在那里）。
                     let hits = self.arrows.update(
                         |pos| self.world.is_solid(pos),
-                        |from, dir, reach, draw| {
+                        |_, from, dir, reach, draw| {
                             self.session
                                 .arrow_hit(now, &mut self.mobs, from, dir, reach, draw)
                         },
@@ -616,21 +628,19 @@ impl ApplicationHandler for App {
                     );
                     for event in hits {
                         match event {
-                            // "啪"马上响；还剩多少血在 `Event::Struck` 里报，和剑一样。
-                            ArrowEvent::HitMob { at } => {
-                                log::info!("Arrow hit a mob");
-                                self.audio.play_at(Sound::Hit, at);
-                            }
+                            // "啪"马上响；怪物还剩多少血在 `Event::Struck` 里报，和剑一样。
+                            ArrowEvent::Hit { at } => self.audio.play_at(Sound::Hit, at),
                             ArrowEvent::Stuck { at } => self.audio.play_at(Sound::ArrowStick, at),
                         }
                     }
-                    // 别人的箭（M11e）：和自己的一样飞、插在方块上"笃"；碰到这里画着的怪物就消失，
-                    // 不扣血、不出声（"啪"跟着 `Event::Struck` 来，见下面）。
+                    // 别人的箭（M11e）：和自己的一样飞、插在方块上"笃"；碰到这里画着的怪物、
+                    // 射箭的人以外的玩家（包括我，M13）就消失，不扣血、不出声
+                    // （怪物的"啪"跟着 `Event::Struck` 来，见下面；我挨的箭跟着 `Event::Hurt` 来）。
                     let theirs = self.their_arrows.update(
                         |pos| self.world.is_solid(pos),
-                        |from, dir, reach, _| {
+                        |by, from, dir, reach, _| {
                             self.session
-                                .arrow_touches(now, &self.mobs, from, dir, reach)
+                                .arrow_touches(now, &self.mobs, by, from, dir, reach)
                         },
                         PHYSICS_DT,
                     );
@@ -1176,7 +1186,7 @@ mod tests {
             block: Block::Planks,
         });
         let world = start_world(Arc::new(map), pillar.to_vec());
-        assert_eq!(player::arrive(&world).feet().y, 63.0);
+        assert_eq!(player::arrive(&world, 0).feet().y, 63.0);
     }
 
     /// 存档里落在硬石上的改动（比如地图新的样子在那里盖了墙）不算数。

@@ -51,7 +51,7 @@
 //! ```text
 //!  加入的一方：ToHost::Act ──→ 主机：收下（晚 0.1 秒自己做），转给别的加入的人（ToGuest::Act，不转回给他）
 //!  主机自己的：ToGuest::Act ──→ 每个加入的人
-//!  收到的一方：晚 0.1 秒交出去（take_acts）："嗖"，射的箭这边也飞一支（碰到怪物只消失，见 `arrow_touches`）
+//!  收到的一方：晚 0.1 秒交出去（take_acts）："嗖"，射的箭这边也飞一支（碰到怪物、射箭的人以外的玩家只消失，见 `arrow_touches`）
 //! ```
 //!
 //! ## 启动的顺序（main.rs）
@@ -92,12 +92,15 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 
+use crate::collision::Aabb;
 use crate::combat::Sword;
 use crate::goal::{Outcome, Score};
 use crate::maps::{self, Map, MapInfo};
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::remote::Remote;
 use crate::mobs::{self, Aim, Event, Hit, Mobs, Strike, Swing};
+use crate::player;
+use crate::pvp::{self, PlayerHit};
 use crate::sound::Sound;
 use crate::world::{BlockChange, World};
 use acts::Acts;
@@ -245,8 +248,9 @@ impl fmt::Display for JoinError {
         match self {
             JoinError::NotFound => write!(
                 f,
-                "no host answered on the LAN within {} s; is a game running with --host? \
-                 You can also give its address: --join 192.168.1.5",
+                "no host answered on the LAN within {} s; is a game running with --host, \
+                 and has it chosen a map? You can also give the address shown in the host's log: \
+                 --join ADDRESS",
                 FIND_TIMEOUT.as_secs()
             ),
             JoinError::Io(err) => write!(f, "could not join the host: {err}"),
@@ -312,6 +316,10 @@ struct Host {
     strikes: Vec<(u8, Strike)>,
     /// 加入的人挥剑、射箭（M11e）：晚 0.1 秒交给游戏（`take_acts`）。
     acts: Acts,
+    /// 主机自己打中了别人（M13，`hit_player`）：记下的那几下，等游戏拿走（`take_hurts`）。
+    hurts: Vec<Event>,
+    /// 加入的人说"我打了几号人"（M13，谁说的, 说了什么），按收到的先后，等 `take_hurts` 检查。
+    player_hits: Vec<(u8, PlayerHit)>,
     /// 上一次发给大家的这一局的进度和结果（M12d，`share_goal`）；`None`：还没发过
     /// （没有目标的地图一直是 `None`）。新来的人坐下时也发它（见 `seat`）。
     goal: Option<Score>,
@@ -367,6 +375,8 @@ impl Session {
             .name("net accept".into())
             .spawn(move || accept(&listener, &arrived))?;
         log::info!("Hosting a game on port {port}");
+        // 告诉别人 `--join` 后面写什么（M13）：只开一个不发东西的 UDP socket，不等网络。
+        log::info!("{}", find::join_hint(find::lan_address(), port));
         let host = Host {
             _answerer: answerer,
             arrivals,
@@ -374,6 +384,8 @@ impl Session {
             events: Vec::new(),
             strikes: Vec::new(),
             acts: Acts::default(),
+            hurts: Vec::new(),
+            player_hits: Vec::new(),
             goal: None,
         };
         Ok(Session::with_role(0, map, Role::Host(Box::new(host))))
@@ -518,10 +530,42 @@ impl Session {
         }
     }
 
-    /// 我从眼睛 `eye` 沿视线 `look` 挥一下剑（M11d，规则见 `mobs::swing_on`）。怪物在哪台电脑上算，
-    /// 就对着哪儿的怪物：一个人玩、主机对着自己的 `mobs` 挥（`Mobs::swing`）；加入的一方对着这一刻画着的
-    /// 主机的怪物挥，砍中了告诉主机"我砍中了几号"（`dir` 是视线），"啪"马上就能响，还剩多少血等主机说。
+    /// 我从眼睛 `eye` 沿视线 `look` 挥一下剑。视线上 `reach` 以内最近的那个挨砍：怪物（M11d）或者
+    /// 别人（M13）。
+    ///
+    /// 先找视线上最近的、能挨打的别人（这台电脑上画着的样子，`others_bodies`），怪物只在比他近的地方找：
+    /// 砍中了怪物、或者对着怪物但剑在冷却，就和以前一样（`swing_at_mobs`）；没对着怪物（或者只对着
+    /// 倒下的怪物，它不挡后面的人）而对着人，就砍他：剑在冷却时只挥剑；砍中了开始冷却，记下"打了几号人"
+    /// （`hit_player`），返回 `HitPlayer`。
     pub fn swing(
+        &mut self,
+        now: Instant,
+        mobs: &mut Mobs,
+        eye: Vec3,
+        look: Vec3,
+        reach: f32,
+        sword: &mut Sword,
+    ) -> Swing {
+        let player = pvp::aim(&self.others_bodies(now), eye, look, reach);
+        let mob_reach = player.map_or(reach, |(_, distance)| distance);
+        let swing = self.swing_at_mobs(now, mobs, eye, look, mob_reach, sword);
+        match (swing, player) {
+            (Swing::Miss | Swing::Falling, Some((id, _))) => {
+                if !sword.ready() {
+                    return Swing::Cooldown;
+                }
+                sword.struck();
+                self.hit_player(id, Hit::Sword, look);
+                Swing::HitPlayer { id }
+            }
+            _ => swing,
+        }
+    }
+
+    /// 只对着怪物挥剑（M11d，规则见 `mobs::swing_on`）。怪物在哪台电脑上算，就对着哪儿的怪物：
+    /// 一个人玩、主机对着自己的 `mobs` 挥（`Mobs::swing`）；加入的一方对着这一刻画着的主机的怪物挥，
+    /// 砍中了告诉主机"我砍中了几号"（`dir` 是视线），"啪"马上就能响，还剩多少血等主机说。
+    fn swing_at_mobs(
         &self,
         now: Instant,
         mobs: &mut Mobs,
@@ -544,11 +588,35 @@ impl Session {
         swing
     }
 
-    /// 我的一支力度 `draw` 的箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格（M11d）：
-    /// 路上最近的、没在倒下的怪物挨这一箭，返回 `true`（箭消失）；路上没有就是 `false`，箭接着飞。
-    /// 和挥剑一样，一个人玩、主机射自己的 `mobs`（`Mobs::arrow_hit`）；加入的一方射这一刻画着的
-    /// 主机的怪物，射中了告诉主机"我射中了几号"。
+    /// 我的一支力度 `draw` 的箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格：路上先碰到的
+    /// 那个挨这一箭，返回 `true`（箭消失）；路上什么也没有就是 `false`，箭接着飞。
+    /// 和挥剑一样先找路上最近的别人（M13），怪物只在比他近的地方找（M11d，`arrow_at_mobs`）。
     pub fn arrow_hit(
+        &mut self,
+        now: Instant,
+        mobs: &mut Mobs,
+        from: Vec3,
+        dir: Vec3,
+        reach: f32,
+        draw: f32,
+    ) -> bool {
+        let player = pvp::aim(&self.others_bodies(now), from, dir, reach);
+        let mob_reach = player.map_or(reach, |(_, distance)| distance);
+        if self.arrow_at_mobs(now, mobs, from, dir, mob_reach, draw) {
+            log::info!("Arrow hit a mob");
+            return true;
+        }
+        let Some((id, _)) = player else {
+            return false;
+        };
+        log::info!("Arrow hit player {id}");
+        self.hit_player(id, Hit::Arrow { draw }, dir);
+        true
+    }
+
+    /// 箭只对着怪物（M11d）：路上最近的、没在倒下的怪物挨这一箭。一个人玩、主机射自己的 `mobs`
+    /// （`Mobs::arrow_hit`）；加入的一方射这一刻画着的主机的怪物，射中了告诉主机"我射中了几号"。
+    fn arrow_at_mobs(
         &self,
         now: Instant,
         mobs: &mut Mobs,
@@ -569,6 +637,61 @@ impl Session {
             dir,
         }));
         true
+    }
+
+    /// 我用 `hit` 打中了 `id` 号人，往 `dir` 打的（M13）。主机自己打的不用检查，直接记下那一下
+    /// （`pvp::hurt`），等游戏拿走（`take_hurts`）；加入的一方告诉主机"我打了几号人"，主机检查过再算。
+    fn hit_player(&mut self, id: u8, hit: Hit, dir: Vec3) {
+        match &mut self.role {
+            Role::Host(host) => {
+                if let Some(hurt) = pvp::hurt(id, dir) {
+                    log::info!("Player {} hit player {id}", self.me);
+                    host.hurts.push(hurt);
+                }
+            }
+            Role::Guest(guest) => guest
+                .link
+                .send(ToHost::HitPlayer(PlayerHit { id, hit, dir })),
+            // 一个人玩时没有别人，打不着人。
+            Role::Alone => {}
+        }
+    }
+
+    /// 主机：这一帧算数的"有人挨了别人打"（M13，`Event::Hurt { by_player: true, .. }`），拿走就清空。
+    /// 先是主机自己打的，再是加入的人说的"我打了几号人"，按收到的先后，用两个人最新报来的样子检查
+    /// （`pvp::check`；主机自己的样子是上一个物理步的 `last`）：通过的算数，不通过的不理，都记一行日志。
+    ///
+    /// 游戏把它们放进这一步的事里：打在主机身上的主机自己扣（`apply_hurts`），
+    /// 全部跟着"怪物的样子"发给每个人（`step`）。一个人玩和加入的一方总是空的。
+    pub fn take_hurts(&mut self) -> Vec<Event> {
+        let (me, last) = (self.me, self.last);
+        let Role::Host(host) = &mut self.role else {
+            return Vec::new();
+        };
+        let mut hurts = std::mem::take(&mut host.hurts);
+        let claims = std::mem::take(&mut host.player_hits);
+        let latest = |id: u8| {
+            if id == me {
+                last
+            } else {
+                host.reported()
+                    .find(|&(seat, _)| seat == id)
+                    .map(|(_, state)| state)
+            }
+        };
+        for (by, hit) in claims {
+            let hurt = pvp::check(by, hit, latest(by), latest(hit.id))
+                .then(|| pvp::hurt(hit.id, hit.dir))
+                .flatten();
+            match hurt {
+                Some(hurt) => {
+                    log::info!("Player {by} hit player {}", hit.id);
+                    hurts.push(hurt);
+                }
+                None => log::info!("Ignored a hit from player {by} on player {}", hit.id),
+            }
+        }
+        hurts
     }
 
     /// 主机：加入的人说"我打中了几号"（谁说的, 说了什么），按收到的先后，拿走就清空（`poll` 收进来的）。
@@ -682,8 +805,8 @@ impl Session {
             .collect()
     }
 
-    /// 别人的一支箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格（M11e）：碰没碰到这台电脑上画着的
-    /// 怪物。碰到了箭消失，但谁也不挨打：打没打中是射的那台电脑说了算，打中了的"啪"、
+    /// 别人（`by` 号）的一支箭这一步从 `from` 沿 `dir`（单位向量）飞了 `reach` 格（M11e）：碰没碰到这台电脑上画着的
+    /// 怪物、人（M13）。碰到了箭消失，但谁也不挨打：打没打中是射的那台电脑说了算，打中了的"啪"、
     /// 惨叫跟着 `Event::Struck` 来。一个人玩、主机看自己的 `mobs`；加入的一方看这一刻画着的主机的怪物。
     ///
     /// 倒下的怪物也挡它（自己的箭不挡）：射死怪物的正是这一箭。主机上，加入的人的"打中了"一到就算，
@@ -692,6 +815,7 @@ impl Session {
         &self,
         now: Instant,
         mobs: &Mobs,
+        by: u8,
         from: Vec3,
         dir: Vec3,
         reach: f32,
@@ -700,7 +824,31 @@ impl Session {
             Role::Guest(guest) => guest.mobs.aim(now, from, dir, reach),
             Role::Alone | Role::Host(_) => mobs.aim(from, dir, reach),
         };
-        aim.is_some()
+        // 人也挡它（M13）：这里画着的别人，还有我自己（上一个物理步的样子 `last`，能挨打时）。
+        // 射它的 `by` 号不挡：箭是从他的眼睛（他身体里面）出发的。
+        let me = self
+            .last
+            .filter(|state| state.vulnerable)
+            .map(|state| (self.me, player::aabb_at(state.feet)));
+        let bodies: Vec<(u8, Aabb)> = self
+            .others_bodies(now)
+            .into_iter()
+            .chain(me)
+            .filter(|&(id, _)| id != by)
+            .collect();
+        aim.is_some() || pvp::aim(&bodies, from, dir, reach).is_some()
+    }
+
+    /// 这台电脑上画着的、能挨打的别人（M13）：(编号, 身体)。和 `figures` 同一个时刻（`now − 0.1 秒`）；
+    /// 飞着的、死了的不在里面（剑和箭从他们身上穿过去，见 `Player::vulnerable`）。
+    fn others_bodies(&self, now: Instant) -> Vec<(u8, Aabb)> {
+        self.others()
+            .into_iter()
+            .filter_map(|(id, track)| {
+                let state = track.state(now).filter(|state| state.vulnerable)?;
+                Some((id, player::aabb_at(state.feet)))
+            })
+            .collect()
     }
 
     /// 主机：这一局的进度和结果（M12d，每帧调一次）。和上一次发的不一样才发给每个加入的人：
@@ -800,6 +948,7 @@ impl Host {
         let mut asked = Vec::new();
         let mut struck = Vec::new();
         let mut acted = Vec::new();
+        let mut hit_players = Vec::new();
         for (i, slot) in self.seats.iter_mut().enumerate() {
             let Some(seat) = slot else { continue };
             let here = seat.link.drain(|Received { at, msg }| match msg {
@@ -807,6 +956,7 @@ impl Host {
                 ToHost::Blocks(blocks) => asked.push((at, blocks)),
                 ToHost::Strike(strike) => struck.push((at, seat_id(i), strike)),
                 ToHost::Act(act) => acted.push((at, seat_id(i), act)),
+                ToHost::HitPlayer(hit) => hit_players.push((at, seat_id(i), hit)),
                 // 握手早就做完了，多余的"你好"不理。
                 ToHost::Hello { .. } => {}
             });
@@ -822,6 +972,10 @@ impl Host {
         struck.sort_by_key(|&(at, ..)| at);
         self.strikes
             .extend(struck.into_iter().map(|(_, id, strike)| (id, strike)));
+        // "我打了几号人"（M13）也按收到的先后，`take_hurts` 检查。
+        hit_players.sort_by_key(|&(at, ..)| at);
+        self.player_hits
+            .extend(hit_players.into_iter().map(|(_, id, hit)| (id, hit)));
         // 挥剑、射箭（M11e）：主机自己晚 0.1 秒做，再转给别的加入的人（不转回给他自己）。
         // 数不对的主机不收，也不转（收到的人自己也还会再查一遍）。
         for (at, by, act) in acted {
@@ -1074,6 +1228,18 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 找不到主机时的报错（M13）：问问主机选好地图了没有（选好才开端口），
+    /// 地址写成 ADDRESS，不举一个像真的一样、会被照着抄的地址。
+    #[test]
+    fn not_finding_a_host_asks_whether_it_has_chosen_a_map() {
+        assert_eq!(
+            JoinError::NotFound.to_string(),
+            "no host answered on the LAN within 10 s; is a game running with --host, \
+             and has it chosen a map? You can also give the address shown in the host's log: \
+             --join ADDRESS"
+        );
+    }
     use crate::combat::{SWORD_REACH, Sword};
     use crate::health::MAX_HEALTH;
     use crate::mobs::model::Held;
@@ -1363,6 +1529,7 @@ mod tests {
             amount: 2,
             push: Vec3::X,
             up: 5.0,
+            by_player: false,
         };
         // 3 步里发生的事，第 3 步跟着"怪物的样子"一起发出去。
         host.step(state_at(0.0), &mobs, &[lit]);
@@ -1399,8 +1566,9 @@ mod tests {
         let mut guest = join_test(&mut host, addr).unwrap();
         let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
+        // 主机站在 x = -5：不在加入的人挥剑、射箭的那条线上（M13 起人也挡剑、挡箭）。
         for _ in 0..3 {
-            host.step(state_at(0.0), &mobs, &[]);
+            host.step(state_at(-5.0), &mobs, &[]);
         }
         until(|| {
             guest.poll(&no_edits());
@@ -1464,7 +1632,7 @@ mod tests {
 
     #[test]
     fn a_guest_swing_in_cooldown_sends_nothing() {
-        let (mut host, _, guest, now) = guest_sees_a_mudling();
+        let (mut host, _, mut guest, now) = guest_sees_a_mudling();
         let mut cooling = Sword::default();
         cooling.struck();
         assert_eq!(
@@ -1494,7 +1662,7 @@ mod tests {
 
     #[test]
     fn a_guest_arrow_hit_reaches_the_host() {
-        let (mut host, mut mobs, guest, now) = guest_sees_a_mudling();
+        let (mut host, mut mobs, mut guest, now) = guest_sees_a_mudling();
         // 这一段够不着（离它 2.65 格），或者没对着它：箭接着飞。
         assert!(!guest.arrow_hit(now, &mut not_run(), EYE, Vec3::X, 2.0, 1.0));
         assert!(!guest.arrow_hit(now, &mut not_run(), EYE, Vec3::Z, 10.0, 1.0));
@@ -1520,11 +1688,11 @@ mod tests {
     #[test]
     fn a_guest_s_arrow_touches_the_mobs_it_draws() {
         let (host, mobs, guest, now) = guest_sees_a_mudling();
-        assert!(!guest.arrow_touches(now, &not_run(), EYE, Vec3::X, 2.0));
-        assert!(!guest.arrow_touches(now, &not_run(), EYE, Vec3::Z, 10.0));
-        assert!(guest.arrow_touches(now, &not_run(), EYE, Vec3::X, 3.0));
-        assert!(host.arrow_touches(now, &mobs, EYE, Vec3::X, 3.0));
-        assert!(!host.arrow_touches(now, &mobs, EYE, Vec3::Z, 10.0));
+        assert!(!guest.arrow_touches(now, &not_run(), 0, EYE, Vec3::X, 2.0));
+        assert!(!guest.arrow_touches(now, &not_run(), 0, EYE, Vec3::Z, 10.0));
+        assert!(guest.arrow_touches(now, &not_run(), 0, EYE, Vec3::X, 3.0));
+        assert!(host.arrow_touches(now, &mobs, 0, EYE, Vec3::X, 3.0));
+        assert!(!host.arrow_touches(now, &mobs, 0, EYE, Vec3::Z, 10.0));
     }
 
     /// 别人射死怪物的那一箭（M11e 审查）：主机上他的"打中了"马上算，怪物已经在倒下了，这里的这支箭
@@ -1540,7 +1708,7 @@ mod tests {
             !mobs.arrow_hit(1, EYE, Vec3::X, 3.0, 1.0),
             "the mudling is falling"
         );
-        assert!(host.arrow_touches(now, &mobs, EYE, Vec3::X, 3.0));
+        assert!(host.arrow_touches(now, &mobs, 0, EYE, Vec3::X, 3.0));
     }
 
     /// 打着打着和主机断了（M11d 审查）：变回一个人玩，挥剑、射箭都打自己的 `Mobs`，
@@ -1572,6 +1740,233 @@ mod tests {
             })
             .collect();
         assert_eq!(by, [1, 1]);
+    }
+
+    // ---- 互相打（M13）----
+
+    /// 主机等到收到"我打了几号人"并检查完，返回第一次不是空的 `take_hurts`。
+    fn hurts_on(host: &mut Session) -> Vec<Event> {
+        let mut hurts = Vec::new();
+        until(|| {
+            host.poll(&no_edits());
+            hurts.extend(host.take_hurts());
+            !hurts.is_empty()
+        });
+        hurts
+    }
+
+    /// 主机和一个加入的人：加入的人站在 x = 0（眼睛 `EYE`），主机站在 `host_x`，两边互相画着。
+    fn face_to_face(host_x: f32) -> (Session, Session) {
+        let (mut host, addr) = host_for_test("hills");
+        let mut guest = join_test(&mut host, addr).unwrap();
+        steps(&mut guest, state_at(0.0));
+        sees(&mut host, &[1]);
+        steps(&mut host, state_at(host_x));
+        sees(&mut guest, &[0]);
+        (host, guest)
+    }
+
+    fn hurt(id: u8, dir: Vec3) -> Event {
+        crate::pvp::hurt(id, dir).unwrap()
+    }
+
+    #[test]
+    fn a_guest_sword_hit_on_the_host_hurts_the_host() {
+        let (mut host, mut guest) = face_to_face(2.0);
+        let now = Instant::now() + DELAY;
+        let mut sword = Sword::default();
+        assert_eq!(
+            guest.swing(now, &mut not_run(), EYE, Vec3::X, SWORD_REACH, &mut sword),
+            Swing::HitPlayer { id: 0 }
+        );
+        // 砍中了人也开始冷却，和砍中怪物一样。
+        assert!(!sword.ready());
+        assert_eq!(hurts_on(&mut host), [hurt(0, Vec3::X)]);
+    }
+
+    /// 主机自己砍中的不用检查；记下的那一下跟着"怪物的样子"发给加入的人（M11c 的路）。
+    #[test]
+    fn the_host_s_hit_reaches_the_guest() {
+        let (mut host, mut guest) = face_to_face(-5.0);
+        // 换个方向：主机在 x = -5 的眼睛往 +X 看，加入的人在 x = 0。
+        let host_eye = Vec3::new(-2.5, 71.0, 5.0);
+        let now = Instant::now() + DELAY;
+        assert_eq!(
+            host.swing(
+                now,
+                &mut not_run(),
+                host_eye,
+                Vec3::X,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::HitPlayer { id: 1 }
+        );
+        let hurts = host.take_hurts();
+        assert_eq!(hurts, [hurt(1, Vec3::X)]);
+        assert!(host.take_hurts().is_empty());
+        let mobs = not_run();
+        host.step(state_at(-5.0), &mobs, &hurts);
+        for _ in 1..SEND_EVERY {
+            host.step(state_at(-5.0), &mobs, &[]);
+        }
+        let mut got = Vec::new();
+        until(|| {
+            guest.poll(&no_edits());
+            got.extend(guest.mob_events(Instant::now() + DELAY));
+            !got.is_empty()
+        });
+        assert_eq!(got, hurts);
+    }
+
+    /// 剑够不着（主机检查时被打的人已经走开了）：不算。后面再射一箭当记号，算数的只有那一箭。
+    #[test]
+    fn the_host_ignores_a_guest_hit_from_too_far() {
+        let (mut host, mut guest) = face_to_face(2.0);
+        let now = Instant::now() + DELAY;
+        assert_eq!(
+            guest.swing(
+                now,
+                &mut not_run(),
+                EYE,
+                Vec3::X,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::HitPlayer { id: 0 }
+        );
+        let marker = Vec3::new(1.0, 0.0, 0.05).normalize();
+        assert!(guest.arrow_hit(now, &mut not_run(), EYE, marker, 10.0, 1.0));
+        // 主机在检查以前走到了 20 格外。
+        steps(&mut host, state_at(20.0));
+        assert_eq!(hurts_on(&mut host), [hurt(0, marker)]);
+    }
+
+    #[test]
+    fn a_guest_arrow_hits_another_guest_through_the_host() {
+        let (mut host, _, mut first, mut second) = two_guests();
+        steps(&mut second, state_at(4.0));
+        sees(&mut host, &[1, 2]);
+        // 主机走开，别挡在 1 号的箭前面。
+        steps(&mut host, state_at(-5.0));
+        sees(&mut first, &[0, 2]);
+        let now = Instant::now() + DELAY;
+        assert!(first.arrow_hit(now, &mut not_run(), EYE, Vec3::X, 10.0, 1.0));
+        assert_eq!(hurts_on(&mut host), [hurt(2, Vec3::X)]);
+    }
+
+    /// 怪物和人在同一条线上：近的那个挨打（剑和箭都是）。
+    #[test]
+    fn the_nearer_of_a_mob_and_a_player_is_struck() {
+        let (mut host, mobs, mut guest, _) = guest_sees_a_mudling();
+        // 主机站在泥巴人（x = 3）后面。
+        for _ in 0..SEND_EVERY {
+            host.step(state_at(5.0), &mobs, &[]);
+        }
+        until(|| {
+            guest.poll(&no_edits());
+            guest.others_feet(Instant::now() + DELAY) == [state_at(5.0).feet]
+        });
+        let now = Instant::now() + DELAY;
+        assert_eq!(
+            guest.swing(
+                now,
+                &mut not_run(),
+                EYE,
+                Vec3::X,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::Hit { id: 0 }
+        );
+        assert!(guest.arrow_hit(now, &mut not_run(), EYE, Vec3::X, 10.0, 1.0));
+        // 剑和箭的两条"打中了"可能分两次收到。
+        let mut strikes = Vec::new();
+        until(|| {
+            host.poll(&no_edits());
+            strikes.extend(host.take_strikes());
+            strikes.len() >= 2
+        });
+        assert_eq!(strikes.len(), 2);
+        assert!(host.take_hurts().is_empty());
+
+        // 主机站到泥巴人前面（x = 2）：砍中的是主机。
+        for _ in 0..SEND_EVERY {
+            host.step(state_at(2.0), &mobs, &[]);
+        }
+        until(|| {
+            guest.poll(&no_edits());
+            guest.others_feet(Instant::now() + DELAY) == [state_at(2.0).feet]
+        });
+        let now = Instant::now() + DELAY;
+        assert_eq!(
+            guest.swing(
+                now,
+                &mut not_run(),
+                EYE,
+                Vec3::X,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::HitPlayer { id: 0 }
+        );
+    }
+
+    /// 飞着的人（不能挨打）不挡剑：剑从他身上穿过去，什么也没砍着。
+    #[test]
+    fn flying_players_are_not_struck() {
+        let (mut host, addr) = host_for_test("hills");
+        let mut guest = join_test(&mut host, addr).unwrap();
+        steps(
+            &mut host,
+            PlayerState {
+                vulnerable: false,
+                ..state_at(2.0)
+            },
+        );
+        sees(&mut guest, &[0]);
+        let now = Instant::now() + DELAY;
+        assert_eq!(
+            guest.swing(
+                now,
+                &mut not_run(),
+                EYE,
+                Vec3::X,
+                SWORD_REACH,
+                &mut Sword::default()
+            ),
+            Swing::Miss
+        );
+    }
+
+    /// 别人的箭在这台电脑上飞的那一支：从射的人的眼睛（他身体里面）出发，射的人不挡它；
+    /// 别人挡它；碰到我（能挨打时）也消失。
+    #[test]
+    fn an_arrow_copy_is_not_stopped_by_its_shooter() {
+        let (mut host, addr) = host_for_test("hills");
+        let mut guest = join_test(&mut host, addr).unwrap();
+        steps(&mut host, state_at(0.0));
+        sees(&mut guest, &[0]);
+        // 我（加入的人）站在 x = 3：身体从 2.7 开始。
+        steps(&mut guest, state_at(3.0));
+        let now = Instant::now() + DELAY;
+        let mobs = not_run();
+        // 箭这一步从主机身后 1 格（x = −1）出发：0 号射的不挡，别人射的主机挡（身体从 −0.3 开始）。
+        let behind = EYE - Vec3::X;
+        assert!(!guest.arrow_touches(now, &mobs, 0, behind, Vec3::X, 2.0));
+        assert!(guest.arrow_touches(now, &mobs, 2, behind, Vec3::X, 2.0));
+        // 从主机眼睛里出发：射的是谁都不挡（`pvp::aim` 不算出发点所在的身体），往前飞到我才挡。
+        assert!(!guest.arrow_touches(now, &mobs, 2, EYE, Vec3::X, 1.0));
+        assert!(guest.arrow_touches(now, &mobs, 0, EYE, Vec3::X, 5.0));
+        // 我在飞：不挡。
+        steps(
+            &mut guest,
+            PlayerState {
+                vulnerable: false,
+                ..state_at(3.0)
+            },
+        );
+        assert!(!guest.arrow_touches(now, &mobs, 0, EYE, Vec3::X, 5.0));
     }
 
     #[test]

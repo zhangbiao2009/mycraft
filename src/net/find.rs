@@ -23,13 +23,15 @@
 //! 对不上、或者后面解不出来的包都不理。
 
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use super::PORT;
 
 /// 每个包开头的暗号。
 pub const MAGIC: [u8; 7] = *b"mycraft";
@@ -163,12 +165,67 @@ fn is_timeout(err: &io::Error) -> bool {
     matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+/// 这台电脑在局域网里的地址（M13）：主机把它写进日志，别人照着写 `--join 地址`。
+///
+/// `std` 列不出所有网卡，所以借系统选路由的办法：开一个 UDP socket，"连"一个保留给文档用的地址
+/// 192.0.2.1（RFC 5737，不在任何网络上）。UDP 的"连"只是让系统定下"往那儿发走哪块网卡"，
+/// 什么也不发；定下以后，socket 自己的地址就是那块网卡的地址，也就是平常上网走的那块
+/// （通往路由器），Docker 那些网卡不会被选上。开着让所有流量都走 VPN 的那种 VPN 时，选上的是 VPN：
+/// 这是已知的限制。
+///
+/// 没连网（系统找不到路）、拿到的是 127.x 或者 0.0.0.0 时是 `None`。
+pub fn lan_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// 主机日志里告诉别人怎么加入的那一行（M13）。`ip` 是 `lan_address` 拿到的地址，
+/// `port` 是主机的 TCP 端口：是默认的 41730 时不用写，别的端口（只有测试会用）写在地址后面。
+pub fn join_hint(ip: Option<IpAddr>, port: u16) -> String {
+    match ip {
+        Some(ip) if port == PORT => format!("Others can join with: --join {ip}"),
+        Some(ip) => format!("Others can join with: --join {}", SocketAddr::new(ip, port)),
+        None => "Others on this computer can join with: --join; \
+                 from another computer use this computer's LAN address"
+            .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn local() -> UdpSocket {
         UdpSocket::bind("127.0.0.1:0").unwrap()
+    }
+
+    /// 主机日志里那一行（M13）：别人 `--join` 后面写什么。端口是默认的 41730 时不用写。
+    #[test]
+    fn the_join_hint_names_the_address() {
+        let ip = Some(IpAddr::from([192, 168, 1, 72]));
+        assert_eq!(
+            join_hint(ip, PORT),
+            "Others can join with: --join 192.168.1.72"
+        );
+        assert_eq!(
+            join_hint(ip, 4242),
+            "Others can join with: --join 192.168.1.72:4242"
+        );
+        assert_eq!(
+            join_hint(None, PORT),
+            "Others on this computer can join with: --join; \
+             from another computer use this computer's LAN address"
+        );
+    }
+
+    /// 拿不到局域网地址（没连网）时是 `None`，拿到的不会是 127.x 或者 0.0.0.0。
+    #[test]
+    fn the_lan_address_is_never_loopback() {
+        if let Some(ip) = lan_address() {
+            assert!(!ip.is_loopback() && !ip.is_unspecified(), "{ip}");
+        }
     }
 
     #[test]

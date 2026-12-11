@@ -106,7 +106,12 @@ impl Track {
 
     /// 这一帧画他的脚在哪儿（和 `figure` 同一个时刻）。放方块时别人的身体按它挡路。
     pub fn feet(&self, now: Instant) -> Option<Vec3> {
-        self.shown(now).map(|(state, _)| state.feet)
+        self.state(now).map(|state| state.feet)
+    }
+
+    /// 这一帧画的他的样子（和 `figure` 同一个时刻）：打他的时候按它找他在哪、能不能挨打（M13）。
+    pub fn state(&self, now: Instant) -> Option<PlayerState> {
+        self.shown(now).map(|(state, _)| state)
     }
 
     /// 他这一帧该响的声音和在哪儿响（M11e）：这一帧显示的样子（`now − DELAY` 那一刻）和上一次调用时

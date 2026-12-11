@@ -1,4 +1,4 @@
-//! 所有射出去的箭：射出、飞、射中怪物、插在方块上、消失。
+//! 所有射出去的箭：射出、飞、射中怪物或别的玩家、插在方块上、消失。
 //!
 //! ## 每一步
 //!
@@ -6,26 +6,27 @@
 //!
 //! 1. 受重力飞一步，箭尖从这一步的起点走到终点，把这一段扫一遍，找最先碰到的实心方块
 //!    （这两件事孢子球也要做，都在 `Projectile::fly` 里）；
-//! 2. 再看这一段上有没有怪物，但只看到方块为止：`reach` 是碰到方块时走了多远，
+//! 2. 再看这一段上有没有怪物（或别的玩家，M13），但只看到方块为止：`reach` 是碰到方块时走了多远，
 //!    没碰到方块就是整段的长度。所以箭不会隔着墙射中墙后面的怪物；
-//! 3. 射中了怪物：怪物挨这一箭（见 `Mobs::arrow_hit`），箭消失；
-//! 4. 没射中怪物但碰到了方块：箭尖停在方块的表面上，插在那里，保持飞行时的朝向；
+//! 3. 射中了：挨这一箭（怪物见 `Mobs::arrow_hit`，玩家见 `pvp`），箭消失；
+//! 4. 什么都没射中但碰到了方块：箭尖停在方块的表面上，插在那里，保持飞行时的朝向；
 //! 5. 都没碰到：箭到了这一段的终点，接着飞。
 //!
-//! 箭从眼睛出发，第一步的线段就从玩家身体里面开始，所以箭**不和玩家求交**：
-//! 要不然每一箭都会射中自己。
+//! 箭从眼睛出发，第一步的线段就从射箭的人身体里面开始，所以箭**不和射箭的人求交**：
+//! 要不然每一箭都会射中自己。为此每支箭记着是谁射的（`by`，玩家编号），
+//! 找东西的闭包拿到它，把这个人排除在外（M13：别的玩家是能射中的）。
 //!
 //! ## 怪物和方块从外面传进来
 //!
 //! `update` 不直接拿 `World` 和 `Mobs`，而是两个闭包：`is_solid` 说某一格是不是实心的，
-//! `hit_mob` 说这一段上射中了哪个怪物。这样测试里不用生成世界、摆怪物，
+//! `hit` 说这一段上射中了什么（怪物或别的玩家）。这样测试里不用生成世界、摆怪物，
 //! 用 `|pos| pos.z == -6`（一堵墙）这样的闭包就能把各种情况试一遍；
 //! 游戏里传进来的就是 `World::is_solid` 和 `Session::arrow_hit`（一个人玩、主机是 `Mobs::arrow_hit`，
 //! 加入的一方射这一刻画着的主机的怪物，M11d）。
 //!
 //! 别人射的箭（M11e）在这台电脑上也飞一支，放在另一个 `Arrows` 里，规则一模一样；
-//! 只是 `hit_mob` 换成 `Session::arrow_touches`：碰到怪物（倒下的也算）箭就消失，但怪物不挨打
-//! （打没打中是射的那台电脑说了算）。
+//! 只是 `hit` 换成 `Session::arrow_touches`：碰到怪物（倒下的也算）或射箭的人以外的玩家，箭就消失，
+//! 但谁都不挨打（打没打中是射的那台电脑说了算）。
 //!
 //! ## 消失
 //!
@@ -67,6 +68,8 @@ struct Arrow {
     prev: Vec3,
     /// 拉弓的程度，射中怪物时按它算伤害和击退。
     draw: f32,
+    /// 谁射的（玩家编号）：找射中了什么时不算这个人自己。
+    by: u8,
     /// 从哪儿射出来的（眼睛）。
     origin: Vec3,
     /// 插在哪个方块上；还在飞时是 `None`。
@@ -78,9 +81,9 @@ struct Arrow {
 /// 一支箭这一步碰到了什么（`Arrows::update` 返回）。调用方拿它记日志、放声音（M10）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArrowEvent {
-    /// 射中了一个怪物（还剩多少血见 `mobs::Event::Struck`）。`at` 是这一步箭尖出发的地方，
-    /// 离怪物不到一步（1 格）。
-    HitMob { at: Vec3 },
+    /// 射中了一个怪物或别的玩家（怪物还剩多少血见 `mobs::Event::Struck`）。
+    /// `at` 是这一步箭尖出发的地方，离射中的东西不到一步（1 格）。
+    Hit { at: Vec3 },
     /// 插在了方块上，`at` 是箭尖（方块的表面上）。每支箭只报一次：插住的那一步。
     Stuck { at: Vec3 },
 }
@@ -92,8 +95,9 @@ pub struct Arrows {
 }
 
 impl Arrows {
-    /// 从眼睛 `eye` 沿视线 `look` 射一支力度 `draw` 的箭：速度都是 60 格/秒，`draw` 记下来算伤害和击退。
-    pub fn shoot(&mut self, eye: Vec3, look: Vec3, draw: f32) {
+    /// 玩家 `by` 从眼睛 `eye` 沿视线 `look` 射一支力度 `draw` 的箭：速度都是 60 格/秒，
+    /// `draw` 记下来算伤害和击退。
+    pub fn shoot(&mut self, by: u8, eye: Vec3, look: Vec3, draw: f32) {
         self.list.push(Arrow {
             flight: Projectile {
                 pos: eye,
@@ -101,19 +105,20 @@ impl Arrows {
             },
             prev: eye,
             draw,
+            by,
             origin: eye,
             stuck_in: None,
             life: FLIGHT_TIME,
         });
     }
 
-    /// 走一个物理步（见模块注释"每一步"）。`hit_mob(起点, 单位方向, 最远多远, 力度)`
-    /// 说射没射中怪物（游戏里是 `Session::arrow_hit`；别人的箭是 `Session::arrow_touches`，见模块注释）。
-    /// 返回这一步射中了哪些怪物、插住了哪些箭（大多数时候是空的）。
+    /// 走一个物理步（见模块注释"每一步"）。`hit(谁射的, 起点, 单位方向, 最远多远, 力度)`
+    /// 说射没射中东西（游戏里是 `Session::arrow_hit`；别人的箭是 `Session::arrow_touches`，见模块注释）。
+    /// 返回这一步射中了什么、插住了哪些箭（大多数时候是空的）。
     pub fn update(
         &mut self,
         is_solid: impl Fn(IVec3) -> bool,
-        mut hit_mob: impl FnMut(Vec3, Vec3, f32, f32) -> bool,
+        mut hit: impl FnMut(u8, Vec3, Vec3, f32, f32) -> bool,
         dt: f32,
     ) -> Vec<ArrowEvent> {
         let mut events = Vec::new();
@@ -133,9 +138,9 @@ impl Arrows {
                 reach,
                 block,
             } = arrow.flight.fly(GRAVITY, dt, &is_solid);
-            // `reach` 只到方块为止，不能隔着方块射中怪物；这一步没动时是 0，不找怪物。
-            if reach > 0.0 && hit_mob(from, dir, reach, arrow.draw) {
-                events.push(ArrowEvent::HitMob { at: from });
+            // `reach` 只到方块为止，不能隔着方块射中东西；这一步没动时是 0，不找。
+            if reach > 0.0 && hit(arrow.by, from, dir, reach, arrow.draw) {
+                events.push(ArrowEvent::Hit { at: from });
                 return false;
             }
             // `fly` 已经让箭停在了方块的表面上。
@@ -177,7 +182,7 @@ mod tests {
         false
     }
 
-    fn no_mobs(_: Vec3, _: Vec3, _: f32, _: f32) -> bool {
+    fn no_mobs(_: u8, _: Vec3, _: Vec3, _: f32, _: f32) -> bool {
         false
     }
 
@@ -202,7 +207,7 @@ mod tests {
     fn a_flying_arrow_is_not_drawn_until_its_tip_is_1_5_from_where_it_was_shot() {
         let mut arrows = Arrows::default();
         // 一步飞 1 格。
-        arrows.shoot(Vec3::new(0.5, 10.0, 0.5), Vec3::NEG_Z, 1.0);
+        arrows.shoot(0, Vec3::new(0.5, 10.0, 0.5), Vec3::NEG_Z, 1.0);
         assert_eq!(drawn(&arrows), 0, "just shot, the tip is at the eye");
         arrows.update(nothing, no_mobs, DT);
         assert_eq!(drawn(&arrows), 0, "1.0 from the eye");
@@ -214,7 +219,7 @@ mod tests {
     fn a_stuck_arrow_is_drawn_even_right_in_front_of_the_eye() {
         let mut arrows = Arrows::default();
         // 墙是 z = -2 那一层，表面在 z = -1；眼睛离表面 0.3（贴着墙站）。
-        arrows.shoot(Vec3::new(0.5, 10.5, -0.7), Vec3::NEG_Z, 1.0);
+        arrows.shoot(0, Vec3::new(0.5, 10.5, -0.7), Vec3::NEG_Z, 1.0);
         arrows.update(|pos| pos.z == -2, no_mobs, DT);
         assert!(is_stuck(&arrows));
         assert_eq!(drawn(&arrows), model::ARROW_VERTICES);
@@ -237,7 +242,7 @@ mod tests {
 
     fn shot(eye: Vec3, look: Vec3, draw: f32) -> Arrows {
         let mut arrows = Arrows::default();
-        arrows.shoot(eye, look, draw);
+        arrows.shoot(0, eye, look, draw);
         arrows
     }
 
@@ -300,11 +305,11 @@ mod tests {
         (0..steps).any(|_| {
             let hits = arrows.update(
                 nothing,
-                |from, dir, reach, _| ray_aabb(from, dir, &mob).is_some_and(|d| d <= reach),
+                |_, from, dir, reach, _| ray_aabb(from, dir, &mob).is_some_and(|d| d <= reach),
                 DT,
             );
             hits.iter()
-                .any(|event| matches!(event, ArrowEvent::HitMob { .. }))
+                .any(|event| matches!(event, ArrowEvent::Hit { .. }))
         })
     }
 
@@ -360,7 +365,7 @@ mod tests {
         for _ in 0..2 {
             arrows.update(
                 |pos| pos.z == -2,
-                |_, _, reach, _| {
+                |_, _, _, reach, _| {
                     reaches.push(reach);
                     false
                 },
@@ -379,13 +384,13 @@ mod tests {
         let mut seen = None;
         let hits = arrows.update(
             nothing,
-            |from, dir, _, draw| {
+            |_, from, dir, _, draw| {
                 seen = Some((from, dir, draw));
                 true
             },
             DT,
         );
-        assert_eq!(hits, [ArrowEvent::HitMob { at: eye }]);
+        assert_eq!(hits, [ArrowEvent::Hit { at: eye }]);
         assert_eq!(arrows.list.len(), 0);
         let (from, dir, draw) = seen.unwrap();
         assert_eq!(from, eye);
@@ -450,5 +455,22 @@ mod tests {
         assert!((front(&arrows, 0.0) - (0.5 - 3.0 * step)).abs() < 1e-3);
         assert!((front(&arrows, 0.5) - (0.5 - 3.5 * step)).abs() < 1e-3);
         assert!((front(&arrows, 1.0) - (0.5 - 4.0 * step)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_hit_callback_is_told_who_shot() {
+        let mut arrows = Arrows::default();
+        arrows.shoot(2, Vec3::new(0.0, 70.0, 0.0), Vec3::X, 1.0);
+        let mut shooters = Vec::new();
+        let events = arrows.update(
+            |_| false,
+            |by, _, _, _, _| {
+                shooters.push(by);
+                true
+            },
+            DT,
+        );
+        assert_eq!(shooters, [2]);
+        assert!(matches!(events[..], [ArrowEvent::Hit { .. }]));
     }
 }
