@@ -30,9 +30,37 @@ use crate::mobs::model::SWING_STRIDE;
 use crate::world::block::Block;
 use mixer::{CENTER, Command, gains};
 
-/// 游戏里所有的声音。每个声音在启动时按声卡的采样率合成一次（见 `synth::render`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sound {
+/// 写出枚举 `Sound` 和它的清单 `Sound::ALL`：两样东西出自下面同一份名单。
+///
+/// 为什么不手写 `ALL`：合成好的声音按 `ALL` 的顺序放进一个数组（声音库），放声音时用
+/// `self as usize` 当下标（见 `index`）。手写的话，加了新声音却忘了加进 `ALL`，照样能编译，
+/// 测试也全过，可一放这个声音，下标就超出声音库，音频线程当场崩溃。
+/// 宏（`macro_rules!`）是编译一开始就做的"按模式展开"：名单只写一遍，展开成枚举和 `ALL` 两份，
+/// 就不会对不上。读法：
+/// - `$(...)*` 是"名单里每一项都照这个样子写一遍"；
+/// - `$(#[$doc:meta])*` 接住每一项上面的 `///` 注释：`///` 其实是 `#[doc = "..."]` 这个属性的写法，
+///   原样放回枚举的那一项上，文档就跟着过去了；
+/// - `ALL` 的类型里又写了一遍名单（`[$(Sound::$name),*].len()`），只是为了让编译器数出一共几个，
+///   当数组的长度。
+macro_rules! sounds {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// 游戏里所有的声音。每个声音在启动时按声卡的采样率合成一次（见 `synth::render`）。
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Sound {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl Sound {
+            /// 所有的声音，按声明的顺序。合成好的声音按这个顺序放在一个数组里（见 `index`）。
+            pub const ALL: [Sound; [$(Sound::$name),*].len()] = [$(Sound::$name),*];
+        }
+    };
+}
+
+// 加新声音只在这里加一行，再到 `synth` 里写它怎么合成（那里的 `match` 不写全，编译不过）。
+// 加在最后：合成用的随机种子跟着排第几走（见 `synth::render`），插在中间，后面用到噪声的声音
+// 会换一段噪声，听起来差不多，但和以前不再一模一样。名单在宏里面，rustfmt 不管它的缩进，要自己对齐。
+sounds! {
     /// 脚步：很轻的"沙"一下。
     Step,
     /// 挖掉草、土、沙子、树叶：闷的"噗"。
@@ -68,26 +96,6 @@ pub enum Sound {
 }
 
 impl Sound {
-    /// 所有的声音，按声明的顺序。合成好的声音按这个顺序放在一个数组里（见 `index`）。
-    pub const ALL: [Sound; 16] = [
-        Sound::Step,
-        Sound::DigSoft,
-        Sound::DigStone,
-        Sound::DigWood,
-        Sound::Place,
-        Sound::Swing,
-        Sound::Hit,
-        Sound::MobDeath,
-        Sound::Shoot,
-        Sound::ArrowStick,
-        Sound::Hurt,
-        Sound::Death,
-        Sound::Fuse,
-        Sound::Explosion,
-        Sound::Spit,
-        Sound::Crit,
-    ];
-
     /// 在 `ALL` 里排第几：枚举没有手写数值，按声明的顺序从 0 数，正好和 `ALL` 一样。
     pub fn index(self) -> usize {
         self as usize

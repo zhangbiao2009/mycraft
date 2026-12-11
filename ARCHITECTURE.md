@@ -70,7 +70,7 @@
 | 玩家怎么动、挨打、复活、出生在哪 | `player.rs`；生命值的计时在 `health.rs`；会走会跳的身体在 `body.rs` |
 | 抛出去的东西怎么飞 | `projectile.rs`；`arrows.rs` 是用它的例子 |
 | 地图目标、一局的输赢 | `goal.rs` |
-| 新声音 | `sound/mod.rs` 的 `Sound`（加在最后，`ALL` 也要加）；配方在 `sound/synth.rs` |
+| 新声音 | `sound/mod.rs` 的 `sounds!` 名单（加在最后，`Sound` 和 `ALL` 都由它展开）；配方在 `sound/synth.rs` |
 | 什么事出什么声音 | `sound/mod.rs`（例外：现在 `app.rs` 和 `net/track.rs` 里也有） |
 | 新的联机消息 | `net/protocol.rs`，`NET_VERSION` 加 1；收发和转给谁在 `net/mod.rs` |
 | 存档里的新东西 | `save.rs`，`FORMAT` 加 1 |
