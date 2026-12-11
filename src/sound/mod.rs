@@ -26,6 +26,9 @@ use std::sync::mpsc::SyncSender;
 
 use glam::Vec3;
 
+use crate::arrows::ArrowEvent;
+use crate::combat::Sword;
+use crate::mobs::Event;
 use crate::mobs::model::SWING_STRIDE;
 use crate::world::block::Block;
 use mixer::{CENTER, Command, gains};
@@ -206,15 +209,51 @@ pub fn edit_sound(old: Option<Block>, new: Block) -> Option<Sound> {
     })
 }
 
-/// 有人打中一个怪物、它还剩 `health` 点血（`Event::Struck`）时放的声音：
-/// "啪"，打死了再加一声惨叫"啊——"（M10c）。`mine`（我打的）时"啪"在打中的那一刻已经放过了
+/// 有人打中一个怪物（`Event::Struck`）时放的声音：
+/// "啪"，打死了（`killed`）再加一声惨叫"啊——"（M10c）。`mine`（我打的）时"啪"在打中的那一刻已经放过了
 /// （M11d：加入的一方要等主机说还剩多少血，"啪"不能等），这里只剩惨叫。
-pub fn struck_sounds(mine: bool, health: u32) -> &'static [Sound] {
-    match (mine, health == 0) {
+fn struck_sounds(mine: bool, killed: bool) -> &'static [Sound] {
+    match (mine, killed) {
         (false, false) => &[Sound::Hit],
         (false, true) => &[Sound::Hit, Sound::MobDeath],
         (true, false) => &[],
         (true, true) => &[Sound::MobDeath],
+    }
+}
+
+/// 怪物那边发生的一件事（`Event`，自己算的和主机发来的一样）在哪儿响哪几个声音：
+/// 引信点着"嘶"、吐孢子球"噗"、炸死的惨叫、爆炸"轰"；有人打中怪物按 `struck_sounds`（`me` 是我的编号）。
+/// 打在人身上的（`Hurt`）这里不响：挨打的那台电脑按掉了多少血"哎"一声（`hurt_sound`）。
+pub fn event_sounds(event: Event, me: u8) -> Option<(&'static [Sound], Vec3)> {
+    match event {
+        Event::Lit(at) => Some((&[Sound::Fuse], at)),
+        Event::Spat(at) => Some((&[Sound::Spit], at)),
+        Event::KilledByBlast(at) => Some((&[Sound::MobDeath], at)),
+        Event::Exploded(center) => Some((&[Sound::Explosion], center)),
+        Event::Struck { by, at, .. } => Some((struck_sounds(by == me, event.is_kill()), at)),
+        Event::Hurt { .. } => None,
+    }
+}
+
+/// 一支箭这一步的事（`ArrowEvent`）在哪儿响什么：插在方块上"笃"，谁的箭都一样；
+/// 射中了东西，我的箭（`mine`）马上"啪"（怪物还剩多少血在 `Event::Struck` 里报，和剑一样），
+/// 别人的箭不出声：怪物的"啪"跟着 `Event::Struck` 来，我挨的箭跟着 `Event::Hurt` 来。
+pub fn arrow_sound(event: ArrowEvent, mine: bool) -> Option<(Sound, Vec3)> {
+    match event {
+        ArrowEvent::Stuck { at } => Some((Sound::ArrowStick, at)),
+        ArrowEvent::Hit { at } if mine => Some((Sound::Hit, at)),
+        ArrowEvent::Hit { .. } => None,
+    }
+}
+
+/// 剑砍中了（怪物或者人）响哪个声音：平常是"啪"；这一下是跳劈（M14b，往下落的时候挥的）时
+/// 是更脆、更响的"咔啪"，并记一行日志。
+pub fn sword_hit(sword: &Sword) -> Sound {
+    if sword.falling() {
+        log::info!("Critical hit");
+        Sound::Crit
+    } else {
+        Sound::Hit
     }
 }
 
@@ -231,10 +270,13 @@ pub struct Stride {
 ///   见 `model::limb_swing`），脚落地，声音和画面对得上；每走一步长（`SWING_STRIDE`，1 格）响一声；
 /// - 或者刚落地（上一步还在空中）。
 ///
-/// 在不在行走模式、是不是活着，由调用方看（飞的时候走过的距离也在增加）。
-pub fn footstep(before: Stride, after: Stride) -> bool {
+/// 还要能挨打（`vulnerable`：活着、在行走）：飞的时候走过的距离也在增加，死了也不该有脚步。
+/// 这和"能被打"是同一条规则，自己（`Player::vulnerable`）和别人报来的（`PlayerState::vulnerable`）都按它。
+pub fn footstep(vulnerable: bool, before: Stride, after: Stride) -> bool {
     let stride = |walked: f32| (walked / SWING_STRIDE - 0.5).floor();
-    after.on_ground && (!before.on_ground || stride(before.walked) != stride(after.walked))
+    vulnerable
+        && after.on_ground
+        && (!before.on_ground || stride(before.walked) != stride(after.walked))
 }
 
 /// 血从 `before` 点变成 `now` 点：少了就是受伤（`Hurt`），少到 0 就是死了（`Death`，这一下只放它）。
@@ -308,19 +350,19 @@ mod tests {
             walked,
             on_ground: true,
         };
-        assert!(footstep(on_ground(0.4), on_ground(0.6)));
-        assert!(!footstep(on_ground(0.6), on_ground(0.9)));
-        assert!(footstep(on_ground(1.45), on_ground(1.55)));
+        assert!(footstep(true, on_ground(0.4), on_ground(0.6)));
+        assert!(!footstep(true, on_ground(0.6), on_ground(0.9)));
+        assert!(footstep(true, on_ground(1.45), on_ground(1.55)));
     }
 
     #[test]
     fn no_step_in_the_air_and_one_on_landing() {
         let stride = |walked, on_ground| Stride { walked, on_ground };
         // 在空中走过了 k + 0.5：腿在摆，但脚没踩到东西。
-        assert!(!footstep(stride(0.4, false), stride(0.6, false)));
-        assert!(!footstep(stride(0.4, true), stride(0.6, false)));
+        assert!(!footstep(true, stride(0.4, false), stride(0.6, false)));
+        assert!(!footstep(true, stride(0.4, true), stride(0.6, false)));
         // 落地：没走过 k + 0.5 也响一声。
-        assert!(footstep(stride(0.1, false), stride(0.1, true)));
+        assert!(footstep(true, stride(0.1, false), stride(0.1, true)));
     }
 
     #[test]
@@ -335,14 +377,14 @@ mod tests {
 
     #[test]
     fn someone_else_s_hit_is_a_hit_and_a_death_when_the_mob_has_no_health_left() {
-        assert_eq!(struck_sounds(false, 5), [Sound::Hit]);
-        assert_eq!(struck_sounds(false, 0), [Sound::Hit, Sound::MobDeath]);
+        assert_eq!(struck_sounds(false, false), [Sound::Hit]);
+        assert_eq!(struck_sounds(false, true), [Sound::Hit, Sound::MobDeath]);
     }
 
     #[test]
     fn my_own_hit_was_heard_when_i_hit_so_only_the_death_is_left() {
-        assert_eq!(struck_sounds(true, 5), []);
-        assert_eq!(struck_sounds(true, 0), [Sound::MobDeath]);
+        assert_eq!(struck_sounds(true, false), []);
+        assert_eq!(struck_sounds(true, true), [Sound::MobDeath]);
     }
 
     #[test]
@@ -369,5 +411,70 @@ mod tests {
         for block in [Block::Wood, Block::Planks] {
             assert_eq!(dig_sound(block), Sound::DigWood, "{block:?}");
         }
+    }
+
+    /// 能挨打（活着、在行走）才有脚步声：飞着、死了，走过的距离再多也不响。自己和别人都按这一条。
+    #[test]
+    fn no_footsteps_when_flying_or_dead() {
+        let on_ground = |walked| Stride {
+            walked,
+            on_ground: true,
+        };
+        assert!(footstep(true, on_ground(0.4), on_ground(0.6)));
+        assert!(!footstep(false, on_ground(0.4), on_ground(0.6)));
+    }
+
+    /// 怪物那边的每件事在哪儿出什么声；打在人身上的不在这里响（挨打的人按掉了多少血"哎"一声）。
+    #[test]
+    fn each_mob_event_has_its_sound() {
+        let at = Vec3::new(1.0, 64.5, -2.0);
+        // 0 号听到的：哪几个声音、在哪儿。
+        let heard = |event| event_sounds(event, 0).map(|(sounds, at)| (sounds.to_vec(), at));
+        assert_eq!(heard(Event::Lit(at)), Some((vec![Sound::Fuse], at)));
+        assert_eq!(heard(Event::Spat(at)), Some((vec![Sound::Spit], at)));
+        assert_eq!(
+            heard(Event::KilledByBlast(at)),
+            Some((vec![Sound::MobDeath], at))
+        );
+        assert_eq!(
+            heard(Event::Exploded(at)),
+            Some((vec![Sound::Explosion], at))
+        );
+        let killed = |by| Event::Struck { by, at, health: 0 };
+        assert_eq!(
+            heard(killed(2)),
+            Some((vec![Sound::Hit, Sound::MobDeath], at))
+        );
+        assert_eq!(heard(killed(0)), Some((vec![Sound::MobDeath], at)));
+        let hurt = Event::Hurt {
+            id: 0,
+            amount: 2,
+            push: Vec3::ZERO,
+            up: 0.0,
+            by_player: false,
+        };
+        assert_eq!(event_sounds(hurt, 0), None);
+    }
+
+    /// 箭插在方块上谁的都"笃"；射中了东西只有我的马上"啪"，别人的不出声。
+    #[test]
+    fn their_arrow_hits_are_silent_but_sticks_are_heard() {
+        let at = Vec3::new(3.0, 65.0, 0.5);
+        let hit = ArrowEvent::Hit { at };
+        let stuck = ArrowEvent::Stuck { at };
+        assert_eq!(arrow_sound(hit, true), Some((Sound::Hit, at)));
+        assert_eq!(arrow_sound(hit, false), None);
+        assert_eq!(arrow_sound(stuck, true), Some((Sound::ArrowStick, at)));
+        assert_eq!(arrow_sound(stuck, false), Some((Sound::ArrowStick, at)));
+    }
+
+    /// 剑砍中：平常"啪"，往下落的时候挥的（跳劈，M14b）是"咔啪"。
+    #[test]
+    fn a_falling_swing_cracks() {
+        let mut sword = Sword::default();
+        sword.swing(false);
+        assert_eq!(sword_hit(&sword), Sound::Hit);
+        sword.swing(true);
+        assert_eq!(sword_hit(&sword), Sound::Crit);
     }
 }

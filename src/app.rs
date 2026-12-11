@@ -16,15 +16,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::arrows::{ArrowEvent, Arrows};
+use crate::arrows::Arrows;
 use crate::camera::{Camera, View};
-use crate::combat::{self, Bow, Flash, Sword, Weapon};
+use crate::combat::{self, Bow, Flash, Swing, Sword, Weapon};
 use crate::debug::{self, DebugSettings, FrameStats, MobStatus, PlayerStatus};
-use crate::goal::{self, Round};
+use crate::goal::{self, Rounds};
 use crate::health::{Health, MAX_HEALTH};
 use crate::input::{self, MoveKeys};
 use crate::maps::Map;
-use crate::mobs::{self, Event, Mobs, Strike, Swing, Target, model};
+use crate::mobs::{self, Event, Mobs, Target, model};
 use crate::net::Session;
 use crate::net::protocol::{Act, Edits, PlayerState};
 use crate::player::{self, Player};
@@ -93,9 +93,9 @@ pub struct App {
     mobs: Mobs,
     /// 我一共打死了几个怪物（剑砍死的、箭射死的；炸死的不算）。联机时只数自己打死的（M11d）。
     kills: u32,
-    /// 这一局（M12d，见 goal.rs）：地图有目标、并且怪物归我算（一个人玩、主机）时才有。
+    /// 一局一局（M12d，见 goal.rs）：地图有目标、并且怪物归我算（一个人玩、主机）时才真有一局，
     /// 第一帧才开始（见每帧收完消息以后那里）；加入的人没有，进度从主机那里收（`Session::goal`）。
-    round: Option<Round>,
+    rounds: Rounds,
     /// 右手里的剑：挥砍动画和攻击冷却的计时（见 combat.rs）。每帧更新一次。
     sword: Sword,
     /// 右手拿的是剑还是弓，Q 切换。
@@ -179,6 +179,7 @@ impl App {
         audio.set_listener(player.eye(), start_yaw);
         // 怪物怎么出由地图定；随机数用地图的种子：同一张地图，怪物出现的位置每次都一样，方便复现问题。
         let mobs = Mobs::new(world.map().seed as u64, world.map().monsters.clone());
+        let rounds = Rounds::new(world.map().goal);
         App {
             renderer: None,
             camera: Camera::new(player.eye(), start_yaw, START_PITCH),
@@ -188,7 +189,7 @@ impl App {
             player,
             mobs,
             kills: 0,
-            round: None,
+            rounds,
             sword: Sword::default(),
             weapon: Weapon::default(),
             bow: Bow::default(),
@@ -343,16 +344,16 @@ impl ApplicationHandler for App {
                             // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
                             // 只挥剑，不扣血，也不挖它身后的方块。
                             Swing::Cooldown | Swing::Falling => {}
-                            // 砍中了（剑的冷却已经开始了，见 `mobs::swing_on`）："啪"马上响，
-                            // 跳劈是"咔啪"（M14b，`sword_hit_sound`）。
+                            // 砍中了（剑的冷却已经开始了，见 `combat::swing_on`）："啪"马上响，
+                            // 跳劈是"咔啪"（M14b，`sound::sword_hit`）。
                             // 怪物就在 3.5 格以内，声音直接放在玩家身上。还剩多少血、砍没砍死
                             // 在 `Event::Struck` 里报（见下面放怪物的声音那里）。
-                            Swing::Hit { .. } => self.audio.play(sword_hit_sound(&self.sword)),
+                            Swing::Hit { .. } => self.audio.play(sound::sword_hit(&self.sword)),
                             // 砍中了别人（M13）："啪"马上响，不挖他身后的方块。他掉没掉血、
                             // "哎"不"哎"，由主机算好、他那台电脑扣（见 `Session::take_hurts`）。
                             Swing::HitPlayer { id } => {
                                 log::info!("Hit player {id}");
-                                self.audio.play(sword_hit_sound(&self.sword));
+                                self.audio.play(sound::sword_hit(&self.sword));
                             }
                         }
                     }
@@ -395,7 +396,7 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } if can_draw(self.weapon, self.cursor_grabbed, self.player.health()) => {
+            } if combat::can_draw(self.weapon, self.cursor_grabbed, self.player.health()) => {
                 if let Some(draw) = self.bow.release() {
                     let (eye, look) = (self.camera.position(), self.camera.forward());
                     self.arrows.shoot(self.session.me(), eye, look, draw);
@@ -442,16 +443,9 @@ impl ApplicationHandler for App {
                         log::info!("View: {}", self.view.name());
                     }
                     // 再来一局（M12d）：只有主机（和一个人玩）说了算，和 F5 一样。
-                    KeyCode::Enter | KeyCode::NumpadEnter
-                        if !self.session.runs_mobs() && self.world.map().goal.is_some() =>
-                    {
-                        log::info!("A new round is started by the host");
-                    }
-                    // 结束了才有用（`restart` 返回 true）：进度清零，怪物也清掉，大家重新开始打。
+                    // 结束了才有用（返回 true）：进度清零，怪物也清掉，大家重新开始打。
                     KeyCode::Enter | KeyCode::NumpadEnter => {
-                        if let Some(round) = &mut self.round
-                            && round.restart()
-                        {
+                        if self.rounds.enter(self.session.runs_mobs()) {
                             self.mobs.clear();
                         }
                     }
@@ -550,12 +544,10 @@ impl ApplicationHandler for App {
                 let me = self.session.me();
                 // 这一局（M12d）：一个人玩、主机第一帧开始；加入的人和主机断了以后自己算怪物，
                 // 也从这时开始自己的一局（和怪物一样，见 `Session::runs_mobs`）。
-                if self.round.is_none() && self.session.runs_mobs() {
-                    self.round = self.world.map().goal.map(Round::new);
-                }
-                // 主机：加入的人说打中了的怪物，按收到的先后检查、算数（M11d）；
+                self.rounds.begin(self.session.runs_mobs());
+                // 主机：加入的人说打中了的怪物，按收到的先后、用他最新报来的样子检查、算数（M11d）；
                 // 结果（`Event::Struck`）下一个物理步交出来，跟着怪物的样子发给大家。
-                apply_strikes(&mut self.mobs, self.session.take_strikes(), &others);
+                self.mobs.apply_strikes(self.session.take_strikes());
                 // 别人的脚步、"哎"、死掉的声音（M11e）：按这一帧画他的样子算，在他那里响。
                 for (sound, at) in self.session.others_noises(now) {
                     self.audio.play_at(sound, at);
@@ -588,11 +580,12 @@ impl ApplicationHandler for App {
                         self.camera.yaw(),
                         PHYSICS_DT,
                     );
-                    // 脚步：只在行走模式、活着时响（飞的时候走过的距离也在增加）。
-                    // 这和"能被打"是同一条规则，用 `vulnerable`，不另写一遍。
-                    if self.player.vulnerable()
-                        && sound::footstep(stride_before, stride(&self.player))
-                    {
+                    // 脚步：能挨打（活着、在行走）才响，规则见 `sound::footstep`。
+                    if sound::footstep(
+                        self.player.vulnerable(),
+                        stride_before,
+                        stride(&self.player),
+                    ) {
                         self.audio.play(Sound::Step);
                     }
                     // 怪物在玩家之后走：追的是玩家这一步走到的位置。打在我身上的马上打。
@@ -612,12 +605,12 @@ impl ApplicationHandler for App {
                     // 这一局走一步（M12d）：这一步谁打死了怪物；我和每个加入的人（按他最新报来的样子）
                     // 是不是都死着。只有一个人玩和主机有一局。输了以后有人活过来了，
                     // 这一局自己重新开始（M14a）：和按回车一样把怪物清掉。
-                    if let Some(round) = &mut self.round {
-                        let all_dead = self.player.health().is_dead()
-                            && others.iter().all(|(_, state)| !state.alive);
-                        if round.step(&events, all_dead) {
-                            self.mobs.clear();
-                        }
+                    let others_alive = others.iter().map(|(_, state)| state.alive);
+                    if self
+                        .rounds
+                        .step(&events, self.player.health().is_dead(), others_alive)
+                    {
+                        self.mobs.clear();
                     }
                     // 箭在怪物之后走：射的是怪物这一步走到的位置。方块按拾取的规则判断
                     // （没加载的区块当空气，箭飞进去不会插在看不见的墙上）。
@@ -631,11 +624,10 @@ impl ApplicationHandler for App {
                         },
                         PHYSICS_DT,
                     );
+                    // 射中了"啪"马上响，插住了"笃"（`sound::arrow_sound`）。
                     for event in hits {
-                        match event {
-                            // "啪"马上响；怪物还剩多少血在 `Event::Struck` 里报，和剑一样。
-                            ArrowEvent::Hit { at } => self.audio.play_at(Sound::Hit, at),
-                            ArrowEvent::Stuck { at } => self.audio.play_at(Sound::ArrowStick, at),
+                        if let Some((sound, at)) = sound::arrow_sound(event, true) {
+                            self.audio.play_at(sound, at);
                         }
                     }
                     // 别人的箭（M11e）：和自己的一样飞、插在方块上"笃"；碰到这里画着的怪物、
@@ -650,8 +642,8 @@ impl ApplicationHandler for App {
                         PHYSICS_DT,
                     );
                     for event in theirs {
-                        if let ArrowEvent::Stuck { at } = event {
-                            self.audio.play_at(Sound::ArrowStick, at);
+                        if let Some((sound, at)) = sound::arrow_sound(event, false) {
+                            self.audio.play_at(sound, at);
                         }
                     }
                     // 联机：我这一步走完的样子，和怪物这一步走完的样子、发生的事
@@ -682,7 +674,7 @@ impl ApplicationHandler for App {
                 }
                 mobs::apply_hurts(&from_host, me, &mut self.player);
                 // 不能再拉弓了（死了、鼠标没锁、换成了剑）：拉到一半的弓直接松掉，不射。
-                if !can_draw(self.weapon, self.cursor_grabbed, self.player.health()) {
+                if !combat::can_draw(self.weapon, self.cursor_grabbed, self.player.health()) {
                     self.bow.cancel();
                 }
                 log_health_change(&before, self.player.health());
@@ -719,43 +711,43 @@ impl ApplicationHandler for App {
                 mob_events.extend(from_host);
                 for &event in &mob_events {
                     match event {
-                        Event::Lit(at) => self.audio.play_at(Sound::Fuse, at),
-                        Event::Spat(at) => self.audio.play_at(Sound::Spit, at),
-                        Event::KilledByBlast(at) => self.audio.play_at(Sound::MobDeath, at),
-                        // 有人砍中、射中了怪物：别人打的"啪"在这里响，打死了都惨叫；我打死的算我一个。
-                        Event::Struck { by, at, health } => {
-                            let mine = by == me;
-                            if !mine {
+                        // 有人砍中、射中了怪物：记日志；我打死的算我一个。
+                        Event::Struck { by, health, .. } => {
+                            if by != me {
                                 log::info!("Player {by} hit a mob, {health} health left");
                             } else {
                                 log::info!("Hit a mob, {health} health left");
-                                if health == 0 {
+                                if event.is_kill() {
                                     self.kills += 1;
                                     log::info!("Killed a mob ({} kills)", self.kills);
                                 }
                             }
-                            for &sound in sound::struck_sounds(mine, health) {
-                                self.audio.play_at(sound, at);
-                            }
                         }
-                        // 打在我身上的，物理步里已经打了（"哎"一声按这一帧掉了多少血放，见上面）。
-                        Event::Hurt { .. } => {}
-                        // 闪白、"轰"每台电脑自己来（坑上面已经炸了）。
+                        // 闪白每台电脑自己来（坑上面已经炸了）。
                         Event::Exploded(center) => {
                             log::info!("A powder keg exploded at {center:.1}");
                             self.flash
                                 .start(center.distance(self.player.aabb().center()));
-                            self.audio.play_at(Sound::Explosion, center);
+                        }
+                        // 打在我身上的，物理步里已经打了（"哎"一声按这一帧掉了多少血放，见上面）。
+                        Event::Hurt { .. } => {}
+                        // 点着引信、吐孢子、炸死怪物：只出声（见下面）。
+                        Event::Lit(_) | Event::Spat(_) | Event::KilledByBlast(_) => {}
+                    }
+                    // 每件事出什么声（别人打的"啪"、惨叫、"嘶"、"轰"……）见 `sound::event_sounds`。
+                    if let Some((sounds, at)) = sound::event_sounds(event, me) {
+                        for &sound in sounds {
+                            self.audio.play_at(sound, at);
                         }
                     }
                 }
                 renderer.set_flash(self.flash.opacity());
                 // 目标的进度和输赢（M12d）：自己算的发给加入的人；加入的人写主机发来的。
                 // 没有目标的地图什么也不写。每帧都给，字没变时 HUD 不重写。
-                let score = match &self.round {
-                    Some(round) => {
-                        self.session.share_goal(round.score());
-                        round.score()
+                let score = match self.rounds.score() {
+                    Some(score) => {
+                        self.session.share_goal(score);
+                        score
                     }
                     None => self.session.goal(),
                 };
@@ -934,21 +926,6 @@ fn targets(me: Target, others: &[(u8, PlayerState)]) -> Vec<Target> {
     std::iter::once(me).chain(others).collect()
 }
 
-/// 主机：加入的人说"我打中了几号"（谁说的, 说了什么），按收到的先后检查、算数（`Mobs::struck_by`）。
-/// 剑看他最新报来的眼睛（`others` 里他的脚上面的眼睛）；还没报过样子的不知道在哪，剑不算。
-/// 不算的记一行日志。
-fn apply_strikes(mobs: &mut Mobs, strikes: Vec<(u8, Strike)>, others: &[(u8, PlayerState)]) {
-    for (by, strike) in strikes {
-        let eye = others
-            .iter()
-            .find(|&&(id, _)| id == by)
-            .map(|(_, state)| player::eye_above_feet(state.feet));
-        if !mobs.struck_by(by, eye, strike) {
-            log::info!("Ignored a hit from player {by} on mob {}", strike.id);
-        }
-    }
-}
-
 /// 以谁为中心加载区块（M11c）：我脚下的区块，和别人最新报来的脚下的区块（只有主机有别人）。
 /// 怪物在加入的人身边也要能走路、站在地上。
 fn load_centers(mine: IVec2, others: &[(u8, PlayerState)]) -> Vec<IVec2> {
@@ -1123,17 +1100,6 @@ fn held(weapon: Weapon, sword: &Sword, bow: &Bow) -> model::Held {
     }
 }
 
-/// 剑砍中了（怪物或者人）响哪个声音：平常是"啪"；这一下是跳劈（M14b，往下落的时候挥的）时
-/// 是更脆、更响的"咔啪"，并记一行日志。
-fn sword_hit_sound(sword: &Sword) -> Sound {
-    if sword.falling() {
-        log::info!("Critical hit");
-        Sound::Crit
-    } else {
-        Sound::Hit
-    }
-}
-
 /// 方块 `pos` 的中心（挖、放方块的声音从这里发出来）。
 fn block_center(pos: IVec3) -> Vec3 {
     pos.as_vec3() + Vec3::splat(0.5)
@@ -1145,12 +1111,6 @@ fn stride(player: &Player) -> Stride {
         walked: player.body().walked(),
         on_ground: player.body().on_ground(),
     }
-}
-
-/// 现在能不能拉弓：拿着弓、鼠标锁着、活着。不能的时候，拉到一半的弓松掉、松开左键也不射
-/// （死了、按 Esc、窗口失去焦点、按 Q 换武器都归这一条管）。
-fn can_draw(weapon: Weapon, cursor_grabbed: bool, health: &Health) -> bool {
-    weapon == Weapon::Bow && cursor_grabbed && !health.is_dead()
 }
 
 /// 这一帧的物理跑完后，生命值和之前比有什么变化，写进日志：掉血、死了。
@@ -1179,7 +1139,6 @@ fn toggle(flag: &mut bool, name: &str) {
 mod tests {
     use super::*;
     use crate::mobs::model::Held;
-    use crate::mobs::{Hit, MobKind};
 
     /// 一个别人报来的样子：脚在 `feet`。
     fn reported(feet: Vec3, alive: bool, vulnerable: bool) -> PlayerState {
@@ -1264,31 +1223,6 @@ mod tests {
     fn the_title_names_the_map() {
         let arena = (crate::maps::find("arena").unwrap().build)();
         assert_eq!(window_title(&arena), "mycraft · Arena");
-    }
-
-    /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）。
-    #[test]
-    fn strikes_are_checked_from_the_striker_s_latest_eye() {
-        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
-        mobs.add(MobKind::Mudling, Vec3::new(3.0, 64.0, 0.5));
-        mobs.add(MobKind::Mudling, Vec3::new(-3.0, 64.0, 0.5));
-        // 1 号站在第一只旁边；3 号离两只都有 40 多格；2 号还没报过样子，不知道在哪。
-        let others = [
-            (1, reported(Vec3::new(1.0, 64.0, 0.5), true, true)),
-            (3, reported(Vec3::new(40.0, 64.0, 0.5), true, true)),
-        ];
-        let sword = |id| Strike {
-            id,
-            hit: Hit::Sword { crit: false },
-            dir: Vec3::X,
-        };
-        apply_strikes(
-            &mut mobs,
-            vec![(1, sword(0)), (2, sword(1)), (3, sword(1))],
-            &others,
-        );
-        let red: Vec<bool> = mobs.frame(Vec::new()).mobs.iter().map(|m| m.red).collect();
-        assert_eq!(red, [true, false]);
     }
 
     #[test]

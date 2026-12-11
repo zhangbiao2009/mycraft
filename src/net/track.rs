@@ -132,7 +132,7 @@ impl Track {
             on_ground: state.on_ground,
         };
         let mut out = Vec::new();
-        if after.vulnerable && sound::footstep(stride(&before), stride(&after)) {
+        if sound::footstep(after.vulnerable, stride(&before), stride(&after)) {
             out.push((Sound::Step, after.feet));
         }
         if let Some(hurt) = sound::hurt_sound(before.health, after.health) {

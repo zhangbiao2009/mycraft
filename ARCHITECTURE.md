@@ -49,13 +49,18 @@
   |---|---|
   | `net/protocol.rs` | `ToHost`、`ToGuest`、`PlayerState`、`Edits`、`Act`、`Refusal` |
   | `net/find.rs` | `Find` |
-  | `mobs/mod.rs` | `MobKind`、`Event`、`Hit`、`Strike`、`MobState`、`MobsFrame` |
+  | `mobs/mod.rs` | `MobKind`、`Event`、`Strike`、`MobState`、`MobsFrame` |
+  | `combat.rs` | `Hit` |
   | `mobs/model/figure.rs` | `Held` |
   | `goal.rs` | `Outcome`、`Score` |
   | `pvp.rs` | `PlayerHit` |
   | `world/block.rs`、`world/mod.rs` | `Block`、`BlockChange`（也存进存档） |
 
   枚举的新成员只加在最后，已有的编号不变。
+- **字节钉住了：** `net/protocol.rs` 的 `messages_keep_their_bytes` 存着样例消息编出来的字节（上面每个枚举的
+  每个成员至少出现一次），`net/find.rs` 的 `datagrams_keep_their_bytes` 存着找主机的两种包，
+  `save.rs` 的 `a_save_keeps_its_bytes` 存着一份存档的字节。上面哪个类型改了样子，这几个测试就失败，
+  失败信息提醒加版本号；加了版本号，再把打印出来的新字节换上。新消息、新的枚举成员在 `messages()` 里加一条样例。
 
 ## 四、东西放哪儿
 
@@ -65,15 +70,16 @@
 | 新地形 | `world/terrain.rs` |
 | 新地图 | `maps/` 下加一个文件，再登记到 `MAPS`；盖东西的工具在 `maps/builder.rs` |
 | 新怪物、怪物的行为、出怪规则 | `mobs/mod.rs`；怪物扔出去的东西照 `mobs/spore.rs`；样子在 `mobs/model/` |
-| 武器的数值、伤害公式 | `combat.rs`（例外：砍怪的数值现在在 `mobs/mod.rs`，砍人的在 `pvp.rs`） |
-| 玩家对玩家的规则 | `pvp.rs` |
+| 武器、武器的数值、打一下的效果 | `combat.rs`：`Hit`、`Swing`、`Aim`；打怪、打人各掉几点血和击退（`on_mob`、`on_player`、`knockback`），所有武器的数值都在这里 |
+| 玩家对玩家的规则 | `pvp.rs`：瞄准别人、挥剑先打怪还是先打人（`swing`）、主机认不认（`check`） |
+| 主机检查加入的人说的"我打中了" | 够不够得着、跳劈算不算、数对不对：`combat::checked`（打的人 `combat::Striker` 从他最新报来的样子来，`pvp::striker`）；打怪的在 `Mobs::apply_strikes`，打人的在 `pvp::check`。`net` 只转交 |
 | 玩家怎么动、挨打、复活、出生在哪 | `player.rs`；生命值的计时在 `health.rs`；会走会跳的身体在 `body.rs` |
 | 抛出去的东西怎么飞 | `projectile.rs`；`arrows.rs` 是用它的例子 |
-| 地图目标、一局的输赢 | `goal.rs` |
+| 地图目标、一局的输赢 | `goal.rs`：`Round` 数进度、判输赢；`Rounds` 管一局的开始、回车重来、大家都死了、有人活过来重开 |
 | 新声音 | `sound/mod.rs` 的 `sounds!` 名单（加在最后，`Sound` 和 `ALL` 都由它展开）；配方在 `sound/synth.rs` |
-| 什么事出什么声音 | `sound/mod.rs`（例外：现在 `app.rs` 和 `net/track.rs` 里也有） |
-| 新的联机消息 | `net/protocol.rs`，`NET_VERSION` 加 1；收发和转给谁在 `net/mod.rs` |
-| 存档里的新东西 | `save.rs`，`FORMAT` 加 1 |
+| 什么事出什么声音 | `sound/mod.rs`（`event_sounds`、`arrow_sound`、`sword_hit`、`footstep`、`hurt_sound`、`edit_sound`；自己和别人共用） |
+| 新的联机消息 | `net/protocol.rs`，`NET_VERSION` 加 1，`messages()` 里加一条样例、换上新字节；收发和转给谁在 `net/mod.rs` |
+| 存档里的新东西 | `save.rs`，`FORMAT` 加 1，`a_save_keeps_its_bytes` 换上新字节 |
 | 屏幕上的平面元素（心、条、字） | `renderer/hud.rs`、`renderer/text.rs` |
 | 新的一层画面 | `renderer/` 下新文件，做成"建、交数据、画"三步，在 `renderer/mod.rs` 接上 |
 | 新按键 | `input.rs`（例外：现在只有移动键在这里，别的键在 `app.rs`，菜单的键在 `menu.rs`） |
@@ -95,8 +101,7 @@
 
 和上面几节对不上的地方，M15 前的整体检查（`docs/notes/structure-M15.md`）找到的，理顺一条删一条：
 
-- `app.rs` 里还有规则：一局的开始和重来、"大家都死了"、能不能拉弓、跳劈的声音、击杀计数、主机检查加入的人打中的怪物。
-- `net/mod.rs` 里有启动参数的解析，还有"先打中怪还是人、主机认不认"的判断。
+- `net/mod.rs` 里有启动参数的解析（跟网络无关）。
 - `goal`、`menu` 用 `renderer` 的 `Line` 和颜色（规则 → 画面）。
 - `pvp` 用 `net::protocol::PlayerState`，`net` 又用 `pvp`：互相引用。
 - `mobs/remote.rs` 用 `net::track`，`net` 又用 `mobs`：互相引用。
@@ -127,21 +132,23 @@
 
 ### 声音
 
-- `sound/mod.rs`：声音清单 `Sound` 和 `ALL`；主线程这一头的 `Audio`（听的人在哪、放声音、静音）；几条"什么事出什么声"（挖、放、打中、脚步、受伤）。
+- `sound/mod.rs`：`sounds!` 名单展开成声音清单 `Sound` 和 `ALL`；主线程这一头的 `Audio`（听的人在哪、放声音、静音）；
+  什么事出什么声：怪物的事件、箭、跳劈、脚步、受伤、挖和放（纯函数，有测试；自己和别人共用一份）。
 - `sound/synth.rs`：用代码合成每个声音的纯函数：噪声、滑音、滤波、包络。
 - `sound/mixer.rs`：声音的位置变成左右声道的音量；在音频线程里把正在放的声音加起来，不分配内存、不加锁。
 - `sound/output.rs`：用 cpal 打开声卡，启动时合成所有声音，音频线程的回调里跑混音。
 
 ### 联机、存档
 
-- `net/mod.rs`：联机的总入口 `Session`（一个人玩、主机、加入三种身份）：握手和入座、方块谁说了算、把怪物和目标进度发给加入的人、别人的样子和动作。
-- `net/protocol.rs`：联机消息的格式、分帧（长度加内容）、`NET_VERSION` 和它的历史、检查网络上来的 `Act`。
+- `net/mod.rs`：联机的总入口 `Session`（一个人玩、主机、加入三种身份）：握手和入座、方块谁说了算、把怪物和目标进度发给加入的人、
+  别人的样子和动作；挥剑和"打中了几号"转给 `combat`、`pvp` 去判。
+- `net/protocol.rs`：联机消息的格式、分帧（长度加内容）、`NET_VERSION` 和它的历史、检查网络上来的 `Act`；每种消息的字节钉在测试里。
 - `net/link.rs`：一条 TCP 连接的收信、发信两个后台线程，报平安和超时。主循环不等网络靠的就是它。
 - `net/find.rs`：用 UDP 广播在局域网里找主机，主机回答；算本机的局域网地址。
 - `net/track.rs`：别人的样子晚 0.1 秒插值着画；别人的脚步和"哎"；画别人、画主机的怪物、别人的动作共用的"晚 0.1 秒"计时。
 - `net/acts.rs`：别人挥剑、射箭的队列：按收到的时刻排好，晚 0.1 秒交出去，太旧的扔掉。
 - `mobs/remote.rs`：加入的一方晚 0.1 秒画主机发来的怪物、孢子球、爆炸，对着画着的怪物瞄准。
-- `save.rs`：存档：文件名、坏存档改名留着、格式版本 `FORMAT`、每 30 秒在后台线程写一次。
+- `save.rs`：存档：文件名、坏存档改名留着、格式版本 `FORMAT`（字节钉在测试里）、每 30 秒在后台线程写一次。
 
 ### 地图
 
@@ -154,15 +161,20 @@
 - `player.rs`：玩家：按键变成走、跑、飞、跳，摔伤，挨打，死了复活，每个号的出生位置，准星对着哪一格、方块能不能放。
 - `body.rs`：玩家和怪物共用的身体物理：重力、碰撞、跳、击退慢慢变小。
 - `health.rs`：生命值和计时：受伤、无敌时间、回血、多久能复活、摔伤公式，以及心和死亡画面该显示什么（怎么画在 `renderer/hud.rs`）。
-- `combat.rs`：战斗用的纯函数：射线打盒子、剑能砍多远、剑和弓的计时、换武器、跳劈和箭的伤害、爆炸的伤害和击退、闪白、检查网络上来的数。
+- `combat.rs`：武器和"打一下"：`Hit`、`Swing`、`Aim`，剑和箭找目标（`swing_on`、`aim_at`）；所有武器的数值，打怪、打人的效果
+  （`on_mob`、`on_player`、`knockback`）；射线打盒子、剑能砍多远、剑和弓的计时、能不能拉弓、换武器、跳劈；爆炸的伤害和击退；闪白；
+  主机检查网络上来的"打中了"（`Striker` 是打的人，`checked`：够不够得着、跳劈算不算、箭的力度对不对）。
 - `projectile.rs`：抛出去的东西在重力下飞一步，这一步扫过的线段先碰到哪个方块。
 - `arrows.rs`：所有的箭：射出、飞、射中东西、插在方块上、消失，以及画箭的顶点。
-- `mobs/mod.rs`：怪物：种类和数值、追、游荡、贴身打、引信、吐孢子、出怪和消失、挨剑挨箭挨炸、剑和箭找目标（`Swing`、`Aim`、`Hit`）、联机快照（`MobState`、`MobsFrame`）、画怪物的姿势。
+- `mobs/mod.rs`：怪物：种类和数值、追、游荡、贴身打、引信、吐孢子、出怪和消失、挨剑挨箭挨炸、主机检查加入的人打中的怪（`apply_strikes`）、
+  怪物的事件（`Event`，打到 0 血算一次击杀：`is_kill`）、联机快照（`MobState`、`MobsFrame`）、画怪物的姿势。
 - `mobs/spore.rs`：紫蘑菇的孢子球：怎么瞄准（抛物线）、怎么飞、打没打中人。
 - `mobs/model/mod.rs`：所有长方体模型变成顶点（纯函数）：三种怪物、孢子球、爆炸立方体、剑、弓、箭；部件、层级变换、四肢摆动。
 - `mobs/model/figure.rs`：玩家的样子：第一人称的手、第三人称的人形、四件外套的颜色、手里拿着什么（`Held`）。
-- `pvp.rs`：玩家互相打：瞄准别人的身体、掉几点血和击退、主机检查加入的人说的"我打中了几号"。
-- `goal.rs`：地图目标和一局的输赢（`Round`：数进度、赢、大家都死了算输、输了以后有人活过来就重开），还有屏幕上方的目标文字。
+- `pvp.rs`：玩家互相打：瞄准别人的身体、挥剑先打站着的怪还是人（`swing`）、打到人（数值在 `combat::on_player`）、
+  主机检查加入的人说的"我打中了几号"（`check`），把一个人报来的样子当成"打的人"（`striker`，打怪物也用）。
+- `goal.rs`：地图目标和一局的输赢：`Round` 数进度、赢、大家都死了算输、输了以后有人活过来就重开；`Rounds` 拿着这一局，
+  管什么时候开始、谁能按回车重来、"大家"是谁（自己和别的玩家），只在说了算的那台上有；还有屏幕上方的目标文字。
 
 ### 界面
 

@@ -63,8 +63,10 @@
 //! 拿着弓时左键没有别的用处，不用担心误触。
 
 use glam::{IVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::collision::Aabb;
+use crate::health::Health;
 
 /// 剑最远能砍到多远（格），从眼睛量起。
 pub const SWORD_REACH: f32 = 3.5;
@@ -94,6 +96,22 @@ const FLASH_TIME: f32 = 0.4;
 const FULL_DRAW: f32 = 1.0;
 /// 拉满时一箭的伤害。
 const ARROW_DAMAGE: f32 = 6.0;
+
+// 剑和箭打一下有多重，都写在这里（见 `on_mob`、`on_player`）：调一次数值只看这一处。
+/// 剑砍怪物一下：伤害、水平击退速度、向上的速度（格/秒）。
+const SWORD_DAMAGE: u32 = 5;
+const STRIKE_PUSH: f32 = 8.0;
+const STRIKE_UP: f32 = 5.0;
+/// 拉满的一箭打怪物：水平击退速度、向上的速度（格/秒），都按拉弓的程度变小。伤害见 `arrow_damage`。
+const ARROW_PUSH: f32 = 5.0;
+const ARROW_UP: f32 = 3.0;
+/// 打人（M13，家里人闹着玩）挨一下掉几点血：半颗心。剑和箭一样，不管箭拉了多少
+/// （泥巴人打一下是 2 点，剑砍怪物是 5 点）。跳劈的剑是它的 1.5 倍，四舍五入成 2 点（M14b）。
+const PLAYER_DAMAGE: u32 = 1;
+/// 打人的击退：水平速度（格/秒），沿打的方向的水平分量（泥巴人打人是 6）。
+const PLAYER_PUSH: f32 = 5.0;
+/// 打人的击退：往上的速度（格/秒）（泥巴人打人是 5）。
+const PLAYER_UP: f32 = 4.0;
 
 /// 射线 `origin + t · dir` 进入 `aabb` 时的 t（`dir` 是单位向量时就是距离）。
 /// 起点在盒子里面（含边界）时是 0；盒子在身后、或者碰不到时是 `None`。
@@ -184,9 +202,19 @@ impl Sword {
         self.cooldown <= 0.0
     }
 
-    /// 砍中了怪物：开始冷却。
-    pub fn struck(&mut self) {
+    /// 砍中了：开始冷却。只经过 `try_strike`，冷却没好的一下不会再开始一次冷却。
+    fn struck(&mut self) {
         self.cooldown = ATTACK_COOLDOWN;
+    }
+
+    /// 剑砍中了（怪物或者人）：冷却好了这一下才算数——开始冷却，返回 `true`；
+    /// 还在冷却时返回 `false`，只挥剑，不扣血。砍怪物（`swing_on`）和砍人（`pvp::swing`）都按这一条。
+    pub fn try_strike(&mut self) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        self.struck();
+        true
     }
 
     /// 过了 `dt` 秒。
@@ -194,6 +222,172 @@ impl Sword {
         self.swing_left = (self.swing_left - dt).max(0.0);
         self.cooldown = (self.cooldown - dt).max(0.0);
     }
+}
+
+/// 挥一下剑的结果（见 `Mobs::swing`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swing {
+    /// 没对着怪物：调用方照常挖方块。
+    Miss,
+    /// 对着怪物，但剑还在冷却：只挥剑，不扣血，也不挖它身后的方块。
+    Cooldown,
+    /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，也不挖它身后的方块。
+    Falling,
+    /// 砍中了 `id` 号。还剩多少血、砍没砍死，在下一步的 `Event::Struck` 里报（M11d：加入的一方砍的，
+    /// 要等主机说）。
+    Hit { id: u32 },
+    /// 砍中了 `id` 号人（M13，见 `Session::swing`）：不是怪物，调用方只放"啪"，不挖方块。
+    HitPlayer { id: u8 },
+}
+
+/// 挥剑、箭飞的时候对着什么（见 `aim_at`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aim {
+    /// 一个没在倒下的怪物：它的编号。
+    Standing(u32),
+    /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，不挖它身后的方块。
+    Falling,
+}
+
+/// 对着 `aim` 挥一下剑（`aim` 见 `aim_at`）：对着没在倒下的怪物、剑冷却好了才砍中，开始冷却
+/// （挥空、挖方块都不算）。一个人玩、主机（`Mobs::swing`）和加入的一方（`Session::swing`）都按这一条。
+pub fn swing_on(aim: Option<Aim>, sword: &mut Sword) -> Swing {
+    match aim {
+        None => Swing::Miss,
+        Some(Aim::Falling) => Swing::Falling,
+        Some(Aim::Standing(id)) if sword.try_strike() => Swing::Hit { id },
+        Some(Aim::Standing(_)) => Swing::Cooldown,
+    }
+}
+
+/// 从 `origin` 沿 `dir`（单位向量）看，`reach` 以内对着 `mobs`（编号, 碰撞盒, 没在倒下）里的哪个：
+/// 最近的没在倒下的那个；倒下的不挡住后面的活怪物（见模块注释"挨剑"）。只对着倒下的是 `Falling`，
+/// 什么也没对着是 `None`。自己的怪物（`Mobs::aim`）和加入的一方画着的主机的怪物（`Remote::aim`）
+/// 都按这一条找。
+pub fn aim_at(
+    mobs: impl Iterator<Item = (u32, Aabb, bool)>,
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+) -> Option<Aim> {
+    let mut nearest: Option<(u32, f32)> = None;
+    let mut on_a_falling_mob = false;
+    for (id, body, standing) in mobs {
+        let Some(distance) = ray_aabb(origin, dir, &body).filter(|&d| d <= reach) else {
+            continue;
+        };
+        if !standing {
+            on_a_falling_mob = true;
+        } else if nearest.is_none_or(|(_, near)| distance < near) {
+            nearest = Some((id, distance));
+        }
+    }
+    match nearest {
+        Some((id, _)) => Some(Aim::Standing(id)),
+        None => on_a_falling_mob.then_some(Aim::Falling),
+    }
+}
+
+/// 用什么打中的（M11d，见 `Strike`、`Mob::struck`）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Hit {
+    /// 剑。`crit`：跳劈（M14b）——跳起来往下落的时候砍中的，伤害 1.5 倍（`combat::crit_damage`）。
+    /// 是打的一方自己说的；主机按他最新报来的样子不能挨打（飞着、死了）或者不知道时，当平常的一下算。
+    Sword { crit: bool },
+    /// 箭：拉弓的程度（0..1）。
+    Arrow { draw: f32 },
+}
+
+impl Hit {
+    /// 用 `sword` 砍中的那一下：挥剑的时候是不是往下落着，剑记着（`Sword::falling`）。
+    /// 一个人玩、主机、加入的一方砍怪物和砍人都用它。
+    pub fn sword(sword: &Sword) -> Hit {
+        Hit::Sword {
+            crit: sword.falling(),
+        }
+    }
+}
+
+/// 打一下的效果（剑、箭、爆炸都是）：掉几点血，水平击退（格/秒，已经沿着打的方向），往上的速度（格/秒）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blow {
+    pub damage: u32,
+    pub push: Vec3,
+    pub up: f32,
+}
+
+/// 用 `hit` 打在怪物身上、往 `dir`（剑的视线、箭的飞行方向，单位向量）打的那一下：
+/// 剑 5 点，跳劈 1.5 倍（M14b）；箭的伤害和击退都按拉弓的程度（`arrow_damage`）。
+/// 沿 `dir` 的水平方向推开（往下砍也是水平推开），往上抛。
+pub fn on_mob(hit: Hit, dir: Vec3) -> Blow {
+    match hit {
+        Hit::Sword { crit } => Blow {
+            damage: if crit {
+                crit_damage(SWORD_DAMAGE)
+            } else {
+                SWORD_DAMAGE
+            },
+            push: knockback(dir, STRIKE_PUSH),
+            up: STRIKE_UP,
+        },
+        Hit::Arrow { draw } => Blow {
+            damage: arrow_damage(draw),
+            push: knockback(dir, ARROW_PUSH) * draw,
+            up: ARROW_UP * draw,
+        },
+    }
+}
+
+/// 用 `hit` 打在人身上（M13）：剑和箭都掉 `PLAYER_DAMAGE` 点，跳劈是 1.5 倍（1 点变 2 点，一颗心）；
+/// 沿 `dir`（单位向量）的水平方向推开、往上抛。"最少剩 1 点"由挨打的那台电脑自己管（`Player::hurt_by_player`）。
+pub fn on_player(hit: Hit, dir: Vec3) -> Blow {
+    let damage = match hit {
+        Hit::Sword { crit: true } => crit_damage(PLAYER_DAMAGE),
+        Hit::Sword { crit: false } | Hit::Arrow { .. } => PLAYER_DAMAGE,
+    };
+    Blow {
+        damage,
+        push: knockback(dir, PLAYER_PUSH),
+        up: PLAYER_UP,
+    }
+}
+
+/// 沿 `dir` 的水平方向、速度 `speed`（格/秒）的击退：被打的一方往外推，不会被按进地里、也不会被推上天
+/// （往上抛另算）。正对着上下打的时候没有水平方向，是 0：只往上弹，不会算出 NaN。
+pub fn knockback(dir: Vec3, speed: f32) -> Vec3 {
+    dir.with_y(0.0).normalize_or_zero() * speed
+}
+
+/// 主机知道的打的那个人：按他最新报来的样子，眼睛在哪、能不能挨打（活着、在行走）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Striker {
+    pub eye: Vec3,
+    pub vulnerable: bool,
+}
+
+/// 主机查别人说的"我用 `hit` 打中了"（M11d 打怪物、M13 打人、M14b 跳劈）：打的人 `striker`
+/// （不知道他什么样时是 `None`），被打的身体 `body`。通过就返回算数的那一下，不通过是 `None`：
+/// - 剑要从他的眼睛够得着（`within_sword_reach`：比剑的距离多一点，他看到的别人晚 0.1 秒），
+///   不知道他在哪不算；
+/// - 跳劈是他自己说的"我往下落的时候砍的"，主机只能按他最新报来的样子查一下：不知道他什么样、
+///   或者他不能挨打（飞着没有往下落这回事；死了不该砍得着）时，当平常的一下算。往下落没法再细查
+///   （报来的样子晚 0.1 秒，正好落地的那一下会冤枉人）；
+/// - 箭不查远近（飞了多远主机不知道）；力度不是有限的数不算，拉得比满还满的按拉满算（`draw_from_net`）。
+pub fn checked(hit: Hit, striker: Option<Striker>, body: &Aabb) -> Option<Hit> {
+    match hit {
+        Hit::Sword { crit } => striker
+            .filter(|striker| within_sword_reach(striker.eye, body))
+            .map(|striker| Hit::Sword {
+                crit: crit && striker.vulnerable,
+            }),
+        Hit::Arrow { draw } => draw_from_net(draw).map(|draw| Hit::Arrow { draw }),
+    }
+}
+
+/// 现在能不能拉弓：拿着弓、鼠标锁着、活着。不能的时候，拉到一半的弓松掉、松开左键也不射
+/// （死了、按 Esc、窗口失去焦点、按 Q 换武器都归这一条管）。
+pub fn can_draw(weapon: Weapon, cursor_grabbed: bool, health: &Health) -> bool {
+    weapon == Weapon::Bow && cursor_grabbed && !health.is_dead()
 }
 
 /// 右手拿的武器，按 Q 切换。开局拿剑。
@@ -276,17 +470,9 @@ pub fn arrow_damage(draw: f32) -> u32 {
     (ARROW_DAMAGE * draw).round().max(1.0) as u32
 }
 
-/// 一次爆炸对被炸的一方的效果：扣多少血，水平往哪推多快（格/秒），往上抛多快（格/秒）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Blast {
-    pub damage: u32,
-    pub push: Vec3,
-    pub up: f32,
-}
-
-/// 中心在 `center` 的爆炸对身体中心在 `target` 的一方的效果（公式见模块注释）。
+/// 中心在 `center` 的爆炸对身体中心在 `target` 的一方的效果（`Blow`，公式见模块注释）。
 /// 伤害四舍五入成 0（离得太远）时是 `None`。
-pub fn blast(center: Vec3, target: Vec3) -> Option<Blast> {
+pub fn blast(center: Vec3, target: Vec3) -> Option<Blow> {
     let offset = target - center;
     // 1 − d / 6：中心是 1，6 格处是 0，再远是负的。
     let falloff = 1.0 - offset.length() / BLAST_REACH;
@@ -294,9 +480,9 @@ pub fn blast(center: Vec3, target: Vec3) -> Option<Blast> {
     if damage < 1.0 {
         return None;
     }
-    Some(Blast {
+    Some(Blow {
         damage: damage as u32,
-        push: offset.with_y(0.0).normalize_or_zero() * BLAST_PUSH * falloff,
+        push: knockback(offset, BLAST_PUSH) * falloff,
         up: BLAST_UP,
     })
 }
@@ -631,5 +817,126 @@ mod tests {
     fn a_full_draw_arrow_does_6_and_even_a_tap_does_1() {
         let damage = [1.0, 0.75, 0.5, 0.25, 0.1, 0.03, 0.0].map(arrow_damage);
         assert_eq!(damage, [6, 5, 3, 2, 1, 1, 1]);
+    }
+
+    /// 剑砍怪物：5 点，跳劈 1.5 倍；沿视线的水平方向推 8 格/秒，往上 5 格/秒。
+    #[test]
+    fn a_sword_blow_on_a_mob_is_five_and_pushes_along_the_look() {
+        let look = Vec3::new(0.6, -0.8, 0.0);
+        let blow = on_mob(Hit::Sword { crit: false }, look);
+        assert_eq!(blow.damage, 5);
+        assert_eq!(blow.push, look.with_y(0.0).normalize_or_zero() * 8.0);
+        assert_eq!(blow.up, 5.0);
+        let crit = on_mob(Hit::Sword { crit: true }, look);
+        assert_eq!(crit.damage, crit_damage(5));
+        assert_eq!((crit.push, crit.up), (blow.push, blow.up));
+    }
+
+    /// 箭打怪物：伤害、击退都按拉弓的程度（拉满 5 格/秒、往上 3 格/秒）。
+    #[test]
+    fn an_arrow_blow_scales_with_the_draw() {
+        let dir = Vec3::new(0.0, 0.6, -0.8);
+        let blow = on_mob(Hit::Arrow { draw: 0.5 }, dir);
+        assert_eq!(blow.damage, arrow_damage(0.5));
+        assert_eq!(blow.push, dir.with_y(0.0).normalize_or_zero() * 5.0 * 0.5);
+        assert_eq!(blow.up, 3.0 * 0.5);
+    }
+
+    /// 打人（M13）：剑、箭都是半颗心，不管拉了多少；跳劈一颗心。推 5 格/秒，往上 4 格/秒。
+    #[test]
+    fn a_blow_on_a_player_is_half_a_heart() {
+        let dir = Vec3::new(0.6, 0.0, 0.8);
+        for hit in [
+            Hit::Sword { crit: false },
+            Hit::Arrow { draw: 1.0 },
+            Hit::Arrow { draw: 0.1 },
+        ] {
+            let blow = on_player(hit, dir);
+            assert_eq!(blow.damage, 1, "{hit:?}");
+            assert_eq!(blow.push, dir.with_y(0.0).normalize_or_zero() * 5.0);
+            assert_eq!(blow.up, 4.0);
+        }
+        assert_eq!(on_player(Hit::Sword { crit: true }, dir).damage, 2);
+    }
+
+    /// 正对着上下打的时候没有水平方向：不推，只往上弹（不会算出 NaN）。
+    #[test]
+    fn knockback_straight_down_only_pushes_up() {
+        assert_eq!(knockback(Vec3::NEG_Y, 8.0), Vec3::ZERO);
+        assert_eq!(
+            knockback(Vec3::new(0.0, -1.0, 1.0), 2.0),
+            Vec3::new(0.0, 0.0, 2.0)
+        );
+    }
+
+    /// 冷却好了这一下才算数，并且开始冷却；冷却完了又能算。
+    #[test]
+    fn try_strike_starts_the_cooldown() {
+        let mut sword = Sword::default();
+        assert!(sword.try_strike());
+        assert!(!sword.try_strike());
+        sword.update(ATTACK_COOLDOWN);
+        assert!(sword.try_strike());
+    }
+
+    /// 主机查别人说的"我打中了"（M11d、M13）：剑要从他的眼睛够得着（不知道他在哪不算）；
+    /// 箭不查远近，力度不是有限的数不算，拉得比满还满的按拉满算。
+    #[test]
+    fn checked_needs_reach_for_a_sword_and_a_sane_draw_for_an_arrow() {
+        let body = Aabb {
+            min: Vec3::new(2.0, 64.0, 0.0),
+            max: Vec3::new(3.0, 66.0, 1.0),
+        };
+        let sword = Hit::Sword { crit: false };
+        let at = |x| {
+            Some(Striker {
+                eye: Vec3::new(x, 65.6, 0.5),
+                vulnerable: true,
+            })
+        };
+        let (near, far) = (at(0.0), at(-40.0));
+        assert_eq!(checked(sword, near, &body), Some(sword));
+        assert_eq!(checked(sword, far, &body), None);
+        assert_eq!(checked(sword, None, &body), None);
+        let arrow = |draw| Hit::Arrow { draw };
+        assert_eq!(checked(arrow(0.5), far, &body), Some(arrow(0.5)));
+        assert_eq!(checked(arrow(2.0), None, &body), Some(arrow(1.0)));
+        assert_eq!(checked(arrow(f32::NAN), None, &body), None);
+    }
+
+    /// 跳劈是打的人自己说的（M14b）：主机只认能挨打（活着、在行走）的人说的，
+    /// 不能挨打的人说的当平常的一下；箭原样不动。
+    #[test]
+    fn a_crit_counts_only_from_someone_who_can_be_hurt() {
+        let body = Aabb {
+            min: Vec3::new(2.0, 64.0, 0.0),
+            max: Vec3::new(3.0, 66.0, 1.0),
+        };
+        let striker = |vulnerable| {
+            Some(Striker {
+                eye: Vec3::new(0.0, 65.6, 0.5),
+                vulnerable,
+            })
+        };
+        let crit = Hit::Sword { crit: true };
+        assert_eq!(checked(crit, striker(true), &body), Some(crit));
+        assert_eq!(
+            checked(crit, striker(false), &body),
+            Some(Hit::Sword { crit: false })
+        );
+        let arrow = Hit::Arrow { draw: 0.7 };
+        assert_eq!(checked(arrow, striker(false), &body), Some(arrow));
+    }
+
+    /// 拉弓要拿着弓、鼠标锁着、活着。
+    #[test]
+    fn you_can_draw_only_holding_the_bow_grabbed_and_alive() {
+        let alive = Health::default();
+        let mut dead = Health::default();
+        dead.damage(1000);
+        assert!(can_draw(Weapon::Bow, true, &alive));
+        assert!(!can_draw(Weapon::Sword, true, &alive));
+        assert!(!can_draw(Weapon::Bow, false, &alive));
+        assert!(!can_draw(Weapon::Bow, true, &dead));
     }
 }

@@ -93,12 +93,12 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::collision::Aabb;
-use crate::combat::Sword;
+use crate::combat::{self, Aim, Hit, Striker, Swing, Sword};
 use crate::goal::Score;
 use crate::maps::{self, Map, MapInfo};
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::remote::Remote;
-use crate::mobs::{self, Aim, Event, Hit, Mobs, Strike, Swing};
+use crate::mobs::{Event, Mobs, Strike};
 use crate::player;
 use crate::pvp::{self, PlayerHit};
 use crate::sound::Sound;
@@ -332,18 +332,6 @@ struct Seat {
     track: Track,
 }
 
-/// 主机查加入的人说的跳劈（M14b）：是他自己说的"我往下落的时候砍的"，主机只能按他最新报来的样子
-/// 查一下。不知道他什么样、或者他不能挨打（飞着没有往下落这回事；死了不该砍得着）时，
-/// 跳劈当平常的一下算；别的原样不动。往下落没法再细查（报来的样子晚 0.1 秒，正好落地的那一下会冤枉人）。
-fn fair(hit: Hit, striker: Option<PlayerState>) -> Hit {
-    match hit {
-        Hit::Sword { crit: true } if !striker.is_some_and(|state| state.vulnerable) => {
-            Hit::Sword { crit: false }
-        }
-        _ => hit,
-    }
-}
-
 /// 第 i 个座位上的人是几号（0 号是主机自己，座位从 1 号开始）。
 fn seat_id(i: usize) -> u8 {
     i as u8 + 1
@@ -556,21 +544,15 @@ impl Session {
     ) -> Swing {
         let player = pvp::aim(&self.others_bodies(now), eye, look, reach);
         let mob_reach = player.map_or(reach, |(_, distance)| distance);
-        let swing = self.swing_at_mobs(now, mobs, eye, look, mob_reach, sword);
-        match (swing, player) {
-            (Swing::Miss | Swing::Falling, Some((id, _))) => {
-                if !sword.ready() {
-                    return Swing::Cooldown;
-                }
-                sword.struck();
-                self.hit_player(id, Hit::sword(sword), look);
-                Swing::HitPlayer { id }
-            }
-            _ => swing,
+        let at_mobs = self.swing_at_mobs(now, mobs, eye, look, mob_reach, sword);
+        let swing = pvp::swing(at_mobs, player.map(|(id, _)| id), sword);
+        if let Swing::HitPlayer { id } = swing {
+            self.hit_player(id, Hit::sword(sword), look);
         }
+        swing
     }
 
-    /// 只对着怪物挥剑（M11d，规则见 `mobs::swing_on`）。怪物在哪台电脑上算，就对着哪儿的怪物：
+    /// 只对着怪物挥剑（M11d，规则见 `combat::swing_on`）。怪物在哪台电脑上算，就对着哪儿的怪物：
     /// 一个人玩、主机对着自己的 `mobs` 挥（`Mobs::swing`）；加入的一方对着这一刻画着的主机的怪物挥，
     /// 砍中了告诉主机"我砍中了几号"（`dir` 是视线），"啪"马上就能响，还剩多少血等主机说。
     fn swing_at_mobs(
@@ -585,7 +567,7 @@ impl Session {
         let Role::Guest(guest) = &self.role else {
             return mobs.swing(self.me, eye, look, reach, sword);
         };
-        let swing = mobs::swing_on(guest.mobs.aim(now, eye, look, reach), sword);
+        let swing = combat::swing_on(guest.mobs.aim(now, eye, look, reach), sword);
         if let Swing::Hit { id } = swing {
             guest.link.send(ToHost::Strike(Strike {
                 id,
@@ -680,14 +662,7 @@ impl Session {
         let claims = std::mem::take(&mut host.player_hits);
         let latest = |id: u8| if id == me { last } else { host.latest(id) };
         for (by, hit) in claims {
-            let hit = PlayerHit {
-                hit: fair(hit.hit, latest(by)),
-                ..hit
-            };
-            let hurt = pvp::check(by, hit, latest(by), latest(hit.id))
-                .then(|| pvp::hurt(hit.id, hit.hit, hit.dir))
-                .flatten();
-            match hurt {
+            match pvp::check(by, hit, latest(by), latest(hit.id)) {
                 Some(hurt) => {
                     log::info!("Player {by} hit player {}", hit.id);
                     hurts.push(hurt);
@@ -698,20 +673,17 @@ impl Session {
         hurts
     }
 
-    /// 主机：加入的人说"我打中了几号"（谁说的, 说了什么），按收到的先后，拿走就清空（`poll` 收进来的）。
-    /// 跳劈先按他最新报来的样子查过（`fair`），够不够得着由游戏查（`apply_strikes`）。
-    /// 一个人玩和加入的一方总是空的。
-    pub fn take_strikes(&mut self) -> Vec<(u8, Strike)> {
+    /// 主机：加入的人说"我打中了几号"（谁说的, 他最新报来的样子, 说了什么），按收到的先后，
+    /// 拿走就清空（`poll` 收进来的）。还没报过样子的不知道什么样（`None`）。
+    /// 够不够得着、跳劈算不算由怪物那边查（`Mobs::apply_strikes`）。一个人玩和加入的一方总是空的。
+    pub fn take_strikes(&mut self) -> Vec<(u8, Option<Striker>, Strike)> {
         let Role::Host(host) = &mut self.role else {
             return Vec::new();
         };
         let strikes = std::mem::take(&mut host.strikes);
         strikes
             .into_iter()
-            .map(|(by, strike)| {
-                let hit = fair(strike.hit, host.latest(by));
-                (by, Strike { hit, ..strike })
-            })
+            .map(|(by, strike)| (by, host.latest(by).map(pvp::striker), strike))
             .collect()
     }
 
@@ -1246,11 +1218,12 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::{Hit, Swing};
     use crate::combat::{SWORD_REACH, Sword};
     use crate::goal::Outcome;
     use crate::health::MAX_HEALTH;
     use crate::mobs::model::Held;
-    use crate::mobs::{Event, Hit, MobKind, Mobs, Strike, Swing};
+    use crate::mobs::{Event, MobKind, Mobs, Strike};
     use crate::world::block::Block;
     use glam::IVec3;
     use protocol::{read_frame, write_frame};
@@ -1601,8 +1574,16 @@ mod tests {
         Mobs::new(1, crate::maps::Monsters::hills())
     }
 
+    /// 主机收到的"打中了"里加入的人说了什么（谁说的, 说了什么），不看主机知道的他的样子。
+    fn said_on(host: &mut Session) -> Vec<(u8, Strike)> {
+        strikes_on(host)
+            .into_iter()
+            .map(|(by, _, strike)| (by, strike))
+            .collect()
+    }
+
     /// 主机等到收到第一个"打中了"，返回这一次收到的全部。
-    fn strikes_on(host: &mut Session) -> Vec<(u8, Strike)> {
+    fn strikes_on(host: &mut Session) -> Vec<(u8, Option<Striker>, Strike)> {
         let mut strikes = Vec::new();
         until(|| {
             host.poll(&no_edits());
@@ -1623,7 +1604,7 @@ mod tests {
         // 砍中了才开始冷却，和一个人玩一样。
         assert!(!sword.ready());
         assert_eq!(
-            strikes_on(&mut host),
+            said_on(&mut host),
             [(
                 1,
                 Strike {
@@ -1653,7 +1634,7 @@ mod tests {
     fn a_guest_swing_in_cooldown_sends_nothing() {
         let (mut host, _, mut guest, now) = guest_sees_a_mudling();
         let mut cooling = Sword::default();
-        cooling.struck();
+        assert!(cooling.try_strike());
         assert_eq!(
             guest.swing(now, &mut not_run(), EYE, Vec3::X, SWORD_REACH, &mut cooling),
             Swing::Cooldown
@@ -1667,7 +1648,7 @@ mod tests {
         // 再射一箭当记号：主机收到的第一个就是它，前面两下什么也没发。
         assert!(guest.arrow_hit(now, &mut not_run(), EYE, Vec3::X, 10.0, 0.5));
         assert_eq!(
-            strikes_on(&mut host),
+            said_on(&mut host),
             [(
                 1,
                 Strike {
@@ -1687,7 +1668,7 @@ mod tests {
         assert!(!guest.arrow_hit(now, &mut not_run(), EYE, Vec3::Z, 10.0, 1.0));
         assert!(guest.arrow_hit(now, &mut not_run(), EYE, Vec3::X, 3.0, 1.0));
         assert_eq!(
-            strikes_on(&mut host),
+            said_on(&mut host),
             [(
                 1,
                 Strike {
@@ -1863,9 +1844,12 @@ mod tests {
 
     // ---- 跳劈（M14b）----
 
-    /// 加入的人砍中了主机的怪物，主机把那一下交给游戏（`apply_strikes`）以后怪物还剩多少血。
-    fn health_after(mobs: &mut Mobs, by: u8, strike: Strike) -> Option<u32> {
-        assert!(mobs.struck_by(by, Some(EYE), strike));
+    /// 加入的人砍中了主机的怪物，主机把那一下交给怪物（`Mobs::apply_strikes`）以后怪物还剩多少血。
+    fn health_after(
+        mobs: &mut Mobs,
+        (by, striker, strike): (u8, Option<Striker>, Strike),
+    ) -> Option<u32> {
+        assert!(mobs.struck_by(by, striker, strike));
         mobs.update(&no_edits(), &[], 0.0)
             .into_iter()
             .find_map(|event| match event {
@@ -1882,11 +1866,11 @@ mod tests {
         steps(&mut guest, state_at(0.0));
         sees(&mut host, &[1]);
         assert_eq!(swing_ahead(&mut guest, now, true), Swing::Hit { id: 0 });
-        let [(by, strike)] = strikes_on(&mut host)[..] else {
+        let [claim] = strikes_on(&mut host)[..] else {
             panic!("one strike");
         };
-        assert_eq!(strike.hit, Hit::Sword { crit: true });
-        assert_eq!(health_after(&mut mobs, by, strike), Some(12));
+        assert_eq!(claim.2.hit, Hit::Sword { crit: true });
+        assert_eq!(health_after(&mut mobs, claim), Some(12));
     }
 
     /// 他最新报来的样子不能挨打（飞着；死了也一样）：飞着没有往下落这回事，他说的跳劈
@@ -1901,11 +1885,12 @@ mod tests {
         steps(&mut guest, flying);
         sees(&mut host, &[1]);
         assert_eq!(swing_ahead(&mut guest, now, true), Swing::Hit { id: 0 });
-        let [(by, strike)] = strikes_on(&mut host)[..] else {
+        let [claim] = strikes_on(&mut host)[..] else {
             panic!("one strike");
         };
-        assert_eq!(strike.hit, Hit::Sword { crit: false });
-        assert_eq!(health_after(&mut mobs, by, strike), Some(15));
+        // 他说的是跳劈，主机按他飞着的样子当平常的一下算。
+        assert_eq!(claim.2.hit, Hit::Sword { crit: true });
+        assert_eq!(health_after(&mut mobs, claim), Some(15));
 
         let (mut host, mut guest) = face_to_face(2.0);
         steps(&mut guest, flying);

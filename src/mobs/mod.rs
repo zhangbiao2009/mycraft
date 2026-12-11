@@ -152,7 +152,7 @@ use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
 use crate::combat::{
-    Blast, Sword, arrow_damage, blast, crit_damage, draw_from_net, ray_aabb, within_sword_reach,
+    Aim, Blow, Hit, Striker, Swing, Sword, aim_at, blast, checked, knockback, on_mob, swing_on,
 };
 use crate::maps::{Monsters, Roaming};
 use crate::player::{self, EYE_HEIGHT, Player};
@@ -218,13 +218,6 @@ const HIT_DAMAGE: u32 = 2;
 const HIT_PUSH: f32 = 6.0;
 const HIT_UP: f32 = 5.0;
 
-/// 剑砍一下：伤害、水平击退速度、向上的速度（格/秒）。
-const SWORD_DAMAGE: u32 = 5;
-const STRIKE_PUSH: f32 = 8.0;
-const STRIKE_UP: f32 = 5.0;
-/// 拉满的一箭：水平击退速度、向上的速度（格/秒），都按拉弓的程度变小。伤害见 `combat::arrow_damage`。
-const ARROW_PUSH: f32 = 5.0;
-const ARROW_UP: f32 = 3.0;
 /// 被砍中以后身体红多久（秒）。
 const RED_TIME: f32 = 0.3;
 /// 死了以后倒下要多久（秒），倒完就移除。
@@ -321,6 +314,14 @@ pub enum Event {
     Struck { by: u8, at: Vec3, health: u32 },
 }
 
+impl Event {
+    /// 这件事是不是有人打死了一个怪物：剑砍、箭射到剩 0 血（`Struck`）。炸死的（`KilledByBlast`）
+    /// 没有谁打，不算。目标数大家的击杀（`goal`）、标题栏数自己的击杀、惨叫都按这一条，说法不会对不上。
+    pub fn is_kill(&self) -> bool {
+        matches!(self, Event::Struck { health: 0, .. })
+    }
+}
+
 /// 怪物眼里的一个人（M11c：主机上不止一个；见模块注释"好几个人"）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
@@ -368,93 +369,6 @@ pub fn apply_hurts(events: &[Event], id: u8, player: &mut Player) {
             } else {
                 player.hurt(amount, push, up);
             }
-        }
-    }
-}
-
-/// 挥一下剑的结果（见 `Mobs::swing`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Swing {
-    /// 没对着怪物：调用方照常挖方块。
-    Miss,
-    /// 对着怪物，但剑还在冷却：只挥剑，不扣血，也不挖它身后的方块。
-    Cooldown,
-    /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，也不挖它身后的方块。
-    Falling,
-    /// 砍中了 `id` 号。还剩多少血、砍没砍死，在下一步的 `Event::Struck` 里报（M11d：加入的一方砍的，
-    /// 要等主机说）。
-    Hit { id: u32 },
-    /// 砍中了 `id` 号人（M13，见 `Session::swing`）：不是怪物，调用方只放"啪"，不挖方块。
-    HitPlayer { id: u8 },
-}
-
-/// 挥剑、箭飞的时候对着什么（见 `aim_at`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Aim {
-    /// 一个没在倒下的怪物：它的编号。
-    Standing(u32),
-    /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，不挖它身后的方块。
-    Falling,
-}
-
-/// 对着 `aim` 挥一下剑（`aim` 见 `aim_at`）：对着没在倒下的怪物、剑冷却好了才砍中，开始冷却
-/// （挥空、挖方块都不算）。一个人玩、主机（`Mobs::swing`）和加入的一方（`Session::swing`）都按这一条。
-pub fn swing_on(aim: Option<Aim>, sword: &mut Sword) -> Swing {
-    match aim {
-        None => Swing::Miss,
-        Some(Aim::Falling) => Swing::Falling,
-        Some(Aim::Standing(_)) if !sword.ready() => Swing::Cooldown,
-        Some(Aim::Standing(id)) => {
-            sword.struck();
-            Swing::Hit { id }
-        }
-    }
-}
-
-/// 从 `origin` 沿 `dir`（单位向量）看，`reach` 以内对着 `mobs`（编号, 碰撞盒, 没在倒下）里的哪个：
-/// 最近的没在倒下的那个；倒下的不挡住后面的活怪物（见模块注释"挨剑"）。只对着倒下的是 `Falling`，
-/// 什么也没对着是 `None`。自己的怪物（`Mobs::aim`）和加入的一方画着的主机的怪物（`Remote::aim`）
-/// 都按这一条找。
-fn aim_at(
-    mobs: impl Iterator<Item = (u32, Aabb, bool)>,
-    origin: Vec3,
-    dir: Vec3,
-    reach: f32,
-) -> Option<Aim> {
-    let mut nearest: Option<(u32, f32)> = None;
-    let mut on_a_falling_mob = false;
-    for (id, body, standing) in mobs {
-        let Some(distance) = ray_aabb(origin, dir, &body).filter(|&d| d <= reach) else {
-            continue;
-        };
-        if !standing {
-            on_a_falling_mob = true;
-        } else if nearest.is_none_or(|(_, near)| distance < near) {
-            nearest = Some((id, distance));
-        }
-    }
-    match nearest {
-        Some((id, _)) => Some(Aim::Standing(id)),
-        None => on_a_falling_mob.then_some(Aim::Falling),
-    }
-}
-
-/// 用什么打中的（M11d，见 `Strike`、`Mob::struck`）。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Hit {
-    /// 剑。`crit`：跳劈（M14b）——跳起来往下落的时候砍中的，伤害 1.5 倍（`combat::crit_damage`）。
-    /// 是打的一方自己说的；主机按他最新报来的样子不能挨打（飞着、死了）或者不知道时，当平常的一下算。
-    Sword { crit: bool },
-    /// 箭：拉弓的程度（0..1）。
-    Arrow { draw: f32 },
-}
-
-impl Hit {
-    /// 用 `sword` 砍中的那一下：挥剑的时候是不是往下落着，剑记着（`Sword::falling`）。
-    /// 一个人玩、主机、加入的一方砍怪物和砍人都用它。
-    pub fn sword(sword: &Sword) -> Hit {
-        Hit::Sword {
-            crit: sword.falling(),
         }
     }
 }
@@ -627,37 +541,10 @@ impl Mob {
     /// 返回"打中了"这件事（在哪儿挨的打按挨打前身体的中心）。
     fn struck(&mut self, by: u8, hit: Hit, dir: Vec3) -> Event {
         let at = self.center();
-        let health = match hit {
-            Hit::Sword { crit } => self.strike(dir, crit),
-            Hit::Arrow { draw } => self.shot(dir, draw),
-        };
+        // 剑、箭打一下有多重、往哪儿推，按 `combat::on_mob` 算（数值都在 combat.rs）。
+        let blow = on_mob(hit, dir);
+        let health = self.hurt(blow.damage, blow.push, blow.up);
         Event::Struck { by, at, health }
-    }
-
-    /// 被剑砍中（视线方向 `look`）：沿视线的水平方向击退。`crit` 是跳劈，伤害 1.5 倍（M14b）。
-    /// 返回还剩多少血。
-    fn strike(&mut self, look: Vec3, crit: bool) -> u32 {
-        let damage = if crit {
-            crit_damage(SWORD_DAMAGE)
-        } else {
-            SWORD_DAMAGE
-        };
-        // 正对着上下看时没有水平方向：只往上弹，不会算出 NaN。
-        self.hurt(
-            damage,
-            horizontal(look).normalize_or_zero() * STRIKE_PUSH,
-            STRIKE_UP,
-        )
-    }
-
-    /// 被力度 `draw` 的箭射中（飞行方向 `dir`）：沿飞行方向的水平分量击退。返回还剩多少血。
-    fn shot(&mut self, dir: Vec3, draw: f32) -> u32 {
-        // 直上直下射中时没有水平方向：只往上弹，不会算出 NaN。
-        self.hurt(
-            arrow_damage(draw),
-            horizontal(dir).normalize_or_zero() * ARROW_PUSH * draw,
-            ARROW_UP * draw,
-        )
     }
 
     /// 受伤（被剑砍、被箭射、被炸）：扣 `amount` 点血、变红、击退 `push`（水平，格/秒）、向上 `up`（格/秒），
@@ -988,11 +875,12 @@ impl Mobs {
     }
 
     /// `by` 号说他打中了 `strike.id` 号（M11d：加入的一方在自己画的怪物上判断的）。主机检查：
-    /// 这个编号的怪物还在、没在倒下；剑还要看 `by` 的眼睛 `eye`（最近报来的位置）离它的碰撞盒
-    /// 不超过剑的攻击距离加 1.5 格，不知道他在哪时不算；箭不查远近，拉得比满还满的按拉满算。
+    /// 这个编号的怪物还在、没在倒下；剑还要看 `by` 的眼睛（`striker`，他最近报来的样子）离它的碰撞盒
+    /// 不超过剑的攻击距离加 1.5 格，不知道他在哪时不算，跳劈要他能挨打才算（M14b）；
+    /// 箭不查远近，拉得比满还满的按拉满算（`combat::checked`）。
     /// 数不对（方向、力度不是有限的数，方向长度是 0）也不算。算数时和自己打的一样扣血、变红、击退，
     /// 记一个 `Event::Struck`，返回 `true`。
-    pub fn struck_by(&mut self, by: u8, eye: Option<Vec3>, strike: Strike) -> bool {
+    pub fn struck_by(&mut self, by: u8, striker: Option<Striker>, strike: Strike) -> bool {
         let Some(dir) = strike.dir.try_normalize() else {
             return false;
         };
@@ -1003,22 +891,21 @@ impl Mobs {
         else {
             return false;
         };
-        let hit = match strike.hit {
-            Hit::Sword { .. } => {
-                if !eye.is_some_and(|eye| within_sword_reach(eye, &mob.body.aabb())) {
-                    return false;
-                }
-                strike.hit
-            }
-            Hit::Arrow { draw } => {
-                let Some(draw) = draw_from_net(draw) else {
-                    return false;
-                };
-                Hit::Arrow { draw }
-            }
+        let Some(hit) = checked(strike.hit, striker, &mob.body.aabb()) else {
+            return false;
         };
         self.pending.push(mob.struck(by, hit, dir));
         true
+    }
+
+    /// 主机：加入的人说"我打中了几号"（谁说的, 他最新报来的样子, 说了什么，`Session::take_strikes`），
+    /// 按收到的先后检查、算数（`struck_by`）。还没报过样子的不知道在哪（`None`），剑不算。不算的记一行日志。
+    pub fn apply_strikes(&mut self, strikes: Vec<(u8, Option<Striker>, Strike)>) {
+        for (by, striker, strike) in strikes {
+            if !self.struck_by(by, striker, strike) {
+                log::info!("Ignored a hit from player {by} on mob {}", strike.id);
+            }
+        }
     }
 
     /// 从 `origin` 沿 `dir`（单位向量）看，`reach` 以内对着哪个怪物（见 `aim_at`）。
@@ -1184,7 +1071,7 @@ impl Mobs {
                     events.push(Event::Hurt {
                         id,
                         amount: SPORE_DAMAGE,
-                        push: horizontal(dir).normalize_or_zero() * SPORE_PUSH,
+                        push: knockback(dir, SPORE_PUSH),
                         up: SPORE_UP,
                         by_player: false,
                     });
@@ -1238,7 +1125,7 @@ impl Mobs {
         // 所有怪物都走完了再炸：这一步谁先走谁后走，受的伤都一样（见模块注释"爆炸"）。
         for &center in &centers {
             for &(id, body) in &targets {
-                if let Some(Blast { damage, push, up }) = blast(center, body.center()) {
+                if let Some(Blow { damage, push, up }) = blast(center, body.center()) {
                     events.push(Event::Hurt {
                         id,
                         amount: damage,
@@ -1251,7 +1138,7 @@ impl Mobs {
             for mob in &mut self.list {
                 if mob.dying.is_none()
                     && !mob.exploded()
-                    && let Some(Blast { damage, push, up }) = blast(center, mob.center())
+                    && let Some(Blow { damage, push, up }) = blast(center, mob.center())
                 {
                     // 炸死了：告诉调用方，让它惨叫（M10c）。
                     if mob.hurt(damage, push, up) == 0 {
@@ -1331,8 +1218,8 @@ fn spawn_feet(world: &World, x: i32, z: i32) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::SWORD_REACH;
     use crate::combat::sword_reach;
+    use crate::combat::{self, SWORD_REACH};
     use crate::maps::{Nest, Weights};
     use crate::player::{MoveInput, spawn_point};
     use glam::IVec2;
@@ -1340,6 +1227,37 @@ mod tests {
 
     /// 平常的一剑（不是跳劈）。
     const SWORD: Hit = Hit::Sword { crit: false };
+
+    /// 0 号用平常的一剑沿 `dir` 砍 `mob` 一下（扣血、变红、击退都照真的来），返回还剩多少血。
+    fn strike(mob: &mut Mob, dir: Vec3) -> u32 {
+        let Event::Struck { health, .. } = mob.struck(0, SWORD, dir) else {
+            unreachable!("a strike is reported as Struck");
+        };
+        health
+    }
+
+    /// 打死 = 有人打中、剩 0 血；剩血的、炸死的（`KilledByBlast`，没人打）、打在人身上的都不算。
+    #[test]
+    fn only_a_hit_to_zero_is_a_kill() {
+        let struck = |health| Event::Struck {
+            by: 1,
+            at: Vec3::ZERO,
+            health,
+        };
+        assert!(struck(0).is_kill());
+        assert!(!struck(2).is_kill());
+        assert!(!Event::KilledByBlast(Vec3::ZERO).is_kill());
+        assert!(
+            !Event::Hurt {
+                id: 0,
+                amount: 20,
+                push: Vec3::ZERO,
+                up: 0.0,
+                by_player: false,
+            }
+            .is_kill()
+        );
+    }
 
     #[test]
     fn clear_removes_every_mob_but_stays_on() {
@@ -1740,9 +1658,9 @@ mod tests {
         let mut mob = mushroom_at(0.5, 0.5);
         let aabb = mob.body.aabb();
         assert!((aabb.max - aabb.min - Vec3::new(0.8, 1.4, 0.8)).length() < 1e-5);
-        assert_eq!(mob.strike(Vec3::X, false), 7);
-        assert_eq!(mob.strike(Vec3::X, false), 2);
-        assert_eq!(mob.strike(Vec3::X, false), 0);
+        assert_eq!(strike(&mut mob, Vec3::X), 7);
+        assert_eq!(strike(&mut mob, Vec3::X), 2);
+        assert_eq!(strike(&mut mob, Vec3::X), 0);
     }
 
     #[test]
@@ -1915,7 +1833,7 @@ mod tests {
         for _ in 0..10 {
             keg.step(Some(&player), &mut rng, DT, ground);
         }
-        assert_eq!(keg.strike(Vec3::NEG_Z, false), 5);
+        assert_eq!(strike(&mut keg, Vec3::NEG_Z), 5);
         assert!(keg.fuse.is_some());
         assert_eq!(
             steps_until_it_blows(&mut keg, &player, &mut rng, 83).len(),
@@ -1926,8 +1844,8 @@ mod tests {
     #[test]
     fn a_keg_killed_while_burning_never_explodes() {
         let (mut keg, player, mut rng) = lit_keg();
-        keg.strike(Vec3::NEG_Z, false);
-        assert_eq!(keg.strike(Vec3::NEG_Z, false), 0);
+        strike(&mut keg, Vec3::NEG_Z);
+        assert_eq!(strike(&mut keg, Vec3::NEG_Z), 0);
         assert!(steps_until_it_blows(&mut keg, &player, &mut rng, 120).is_empty());
     }
 
@@ -1998,10 +1916,7 @@ mod tests {
 
     /// `events` 里打死了几个（`Struck` 剩 0 点血；炸死的不算）。
     fn kills_in(events: &[Event]) -> usize {
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::Struck { health: 0, .. }))
-            .count()
+        events.iter().filter(|event| event.is_kill()).count()
     }
 
     /// 跳劈（M14b）：砍怪物 8 点，自己砍的、别人说他砍的都一样。
@@ -2143,7 +2058,7 @@ mod tests {
     fn a_swing_in_cooldown_at_a_mudling_neither_hurts_nor_counts_as_a_miss() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
         let mut sword = Sword::default();
-        sword.struck();
+        assert!(sword.try_strike());
         assert_eq!(
             mobs.swing(0, EYE, Vec3::NEG_Z, SWORD_REACH, &mut sword),
             Swing::Cooldown
@@ -2213,7 +2128,7 @@ mod tests {
         }
         // 砍死以后马上再点（剑还在冷却），和冷却好了再点：都不是"没对着怪物"，不挖它身后的方块。
         let mut cooling = Sword::default();
-        cooling.struck();
+        assert!(cooling.try_strike());
         assert_eq!(
             mobs.swing(0, EYE, Vec3::NEG_Z, SWORD_REACH, &mut cooling),
             Swing::Falling
@@ -2290,7 +2205,7 @@ mod tests {
             assert!(mob.pose(1.0).red);
             let moved = moved_after_one_step(mob);
             // 竖直速度直接设成 3 × d，这一步先减掉重力再走。
-            let lift = (ARROW_UP * draw - 32.0 * DT) * DT;
+            let lift = (combat::on_mob(Hit::Arrow { draw }, dir).up - 32.0 * DT) * DT;
             assert!((moved.y - lift).abs() < 2e-3, "{draw}: {moved} vs {lift}");
             // 击退水平 5 × d 格/秒，这一步往 −Z 推了大约 5 × d / 60；游荡的那一点抵不掉它。
             assert!(moved.z < -0.05 * draw, "{draw}: {moved}");
@@ -2326,11 +2241,19 @@ mod tests {
 
     // ---- 别人打的（M11d：主机收到加入的一方说"打中了几号"）----
 
-    /// `by` 号说他用 `hit` 朝 −Z 打中了第一个怪物，主机知道他的眼睛在 `eye`。
+    /// 一个站在地上（能挨打）、眼睛在 `eye` 的人。
+    fn standing(eye: Vec3) -> Option<Striker> {
+        Some(Striker {
+            eye,
+            vulnerable: true,
+        })
+    }
+
+    /// `by` 号说他用 `hit` 朝 −Z 打中了第一个怪物，主机知道他的眼睛在 `eye`（站在地上）。
     fn strike_first(mobs: &mut Mobs, by: u8, eye: Option<Vec3>, hit: Hit) -> bool {
         let id = mobs.list[0].id;
         let dir = Vec3::NEG_Z;
-        mobs.struck_by(by, eye, Strike { id, hit, dir })
+        mobs.struck_by(by, eye.and_then(standing), Strike { id, hit, dir })
     }
 
     #[test]
@@ -2387,7 +2310,7 @@ mod tests {
             hit: Hit::Arrow { draw: 1.0 },
             dir: Vec3::NEG_Z,
         };
-        assert!(!mobs.struck_by(1, Some(EYE), gone));
+        assert!(!mobs.struck_by(1, standing(EYE), gone));
         assert!(struck(&mobs).is_empty());
     }
 
@@ -2429,7 +2352,7 @@ mod tests {
             (Hit::Arrow { draw: 1.0 }, Vec3::INFINITY),
             (Hit::Arrow { draw: f32::NAN }, Vec3::NEG_Z),
         ] {
-            assert!(!mobs.struck_by(1, Some(EYE), Strike { id, hit, dir }));
+            assert!(!mobs.struck_by(1, standing(EYE), Strike { id, hit, dir }));
         }
         assert_eq!(mobs.list[0].health, 20);
         assert!(mobs.list[0].feet().is_finite());
@@ -2564,7 +2487,7 @@ mod tests {
         let mut player = flying_player(&world);
         let mut mudling = mudling_near(&player, Vec3::ZERO);
         for _ in 0..3 {
-            mudling.strike(Vec3::X, false);
+            strike(&mut mudling, Vec3::X);
         }
         assert_eq!(mudling.health, 5);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::NEG_X), mudling]);
@@ -2583,7 +2506,7 @@ mod tests {
         let player = flying_player(&world);
         let mut weak = mudling_near(&player, Vec3::ZERO);
         for _ in 0..3 {
-            weak.strike(Vec3::X, false);
+            strike(&mut weak, Vec3::X);
         }
         let mut mobs = mobs_with(vec![
             keg_about_to_blow(&player, Vec3::NEG_X),
@@ -2606,7 +2529,7 @@ mod tests {
         let world = world();
         let mut player = flying_player(&world);
         let mut second = burning_keg(&player, Vec3::ZERO, 1.0);
-        second.strike(Vec3::X, false);
+        strike(&mut second, Vec3::X);
         assert_eq!(second.health, 5);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::NEG_X), second]);
         assert_eq!(blasts(step_alone(&mut mobs, &world, &mut player)).len(), 1);
@@ -3536,5 +3459,28 @@ mod tests {
             assert_eq!(mob.pose(1.0).swing, 0.0);
         }
         assert_eq!(player.health().points(), 20);
+    }
+
+    /// 主机检查别人的剑，用的是他最新报来的眼睛（M11d）：够得着的算；离得远的、
+    /// 还没报过样子不知道在哪的，不算（日志里记一行）。
+    #[test]
+    fn strikes_are_checked_from_the_striker_s_latest_eye() {
+        let mut mobs = Mobs::new(1, Monsters::hills());
+        mobs.add(MobKind::Mudling, Vec3::new(3.0, 64.0, 0.5));
+        mobs.add(MobKind::Mudling, Vec3::new(-3.0, 64.0, 0.5));
+        // 1 号站在第一只旁边；3 号离两只都有 40 多格；2 号还没报过样子。
+        let at = |x| standing(player::eye_above_feet(Vec3::new(x, 64.0, 0.5)));
+        let sword = |id| Strike {
+            id,
+            hit: SWORD,
+            dir: Vec3::X,
+        };
+        mobs.apply_strikes(vec![
+            (1, at(1.0), sword(0)),
+            (2, None, sword(1)),
+            (3, at(40.0), sword(1)),
+        ]);
+        let red: Vec<bool> = mobs.frame(Vec::new()).mobs.iter().map(|m| m.red).collect();
+        assert_eq!(red, [true, false]);
     }
 }

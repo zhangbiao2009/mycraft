@@ -237,6 +237,24 @@ mod tests {
         }
     }
 
+    /// 找主机的包的格式钉在这里（和 protocol.rs 的 `messages_keep_their_bytes` 一样的道理）：
+    /// 编了再解回来一样，格式变了也看不出来；格式一变，旧版本的游戏就找不到主机了。
+    #[test]
+    fn datagrams_keep_their_bytes() {
+        let hex = |msg: &Find| -> String {
+            encode(msg)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let now = [hex(&Find::Probe), hex(&Find::Answer { port: 41730 })];
+        assert_eq!(
+            now,
+            ["6d79637261667400", "6d7963726166740182c602"],
+            "找主机的包的字节变了。是故意改的格式，就给 NET_VERSION 加 1、在它上面的历史里写一行，再换上新的字节"
+        );
+    }
+
     #[test]
     fn a_datagram_without_the_magic_is_ignored() {
         assert_eq!(decode(b"hello"), None);

@@ -445,6 +445,23 @@ mod tests {
         assert!(dir.file("test.save").is_file());
     }
 
+    /// 存档的格式钉在这里：一份有三格改动的存档（挖掉、放木板、放硬石：方块的编号头、中、尾都在），
+    /// 字节和存着的一样。格式变了（加字段、调顺序、`Block` 改了编号），旧存档就读不对，
+    /// 可编了再读回来照样一样，上面那个测试看不出来。
+    #[test]
+    fn a_save_keeps_its_bytes() {
+        let hardstone = BlockChange {
+            pos: IVec3::new(3, 62, 0),
+            block: Block::Hardstone,
+        };
+        let bytes = Saves::encode(&map("arena"), vec![dig(1), place(2), hardstone]);
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex, "01056172656e61020302780000047a0007067c0008",
+            "存档的字节变了。是故意改的格式，就给 FORMAT 加 1、在它上面写一行为什么，再换上新的字节"
+        );
+    }
+
     #[test]
     fn no_save_is_a_fresh_start() {
         let dir = Dir::new("fresh");

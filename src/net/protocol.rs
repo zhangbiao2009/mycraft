@@ -270,8 +270,9 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::Hit;
     use crate::goal::{Outcome, Score};
-    use crate::mobs::{Event, Hit, MobKind, MobState, MobsFrame};
+    use crate::mobs::{Event, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;
     use glam::IVec3;
 
@@ -331,8 +332,9 @@ mod tests {
         assert!(!Edits::quiet(vec![change, change]).noisy);
     }
 
-    #[test]
-    fn every_message_comes_back_the_same() {
+    /// 每种消息的样例，每个变体至少一条。两个测试共用：编了再解回来一样（`every_message_comes_back_the_same`）、
+    /// 字节和存着的一样（`messages_keep_their_bytes`）。
+    fn messages() -> (Vec<ToHost>, Vec<ToGuest>) {
         let s = state(Held::Bow(Some(0.5)));
         let s2 = state(Held::Sword(None));
         let dig = BlockChange {
@@ -343,7 +345,7 @@ mod tests {
             pos: IVec3::new(5, 127, -9),
             block: Block::Planks,
         };
-        for msg in [
+        let to_host = vec![
             ToHost::Hello { version: 1 },
             ToHost::State(s),
             ToHost::Blocks(Edits::one(place)),
@@ -365,10 +367,13 @@ mod tests {
                 look: Vec3::new(0.0, 0.6, -0.8),
                 draw: 0.75,
             }),
-        ] {
-            assert_eq!(round_trip(&msg), msg);
-        }
-        for msg in [
+            ToHost::HitPlayer(PlayerHit {
+                id: 2,
+                hit: Hit::Sword { crit: true },
+                dir: Vec3::new(0.0, -0.6, 0.8),
+            }),
+        ];
+        let to_guest = vec![
             ToGuest::Welcome {
                 id: 2,
                 map: "castle".into(),
@@ -429,9 +434,114 @@ mod tests {
                 outcome: Some(Outcome::Won),
             }),
             ToGuest::Goal(Score::default()),
-        ] {
+            // 上面没出现过的变体：另外两种怪物、正在倒下的怪物、另外三种事、输了。
+            ToGuest::Mobs(MobsFrame {
+                mobs: vec![
+                    MobState {
+                        id: 7,
+                        kind: MobKind::Mudling,
+                        feet: Vec3::new(-1.5, 64.0, 2.5),
+                        yaw: 0.5,
+                        walked: 3.0,
+                        red: false,
+                        dying: Some(0.25),
+                        fuse: None,
+                    },
+                    MobState {
+                        id: 8,
+                        kind: MobKind::Mushroom,
+                        feet: Vec3::new(10.5, 65.0, -4.5),
+                        yaw: 1.5,
+                        walked: 0.0,
+                        red: false,
+                        dying: None,
+                        fuse: None,
+                    },
+                ],
+                spores: Vec::new(),
+                blasts: Vec::new(),
+                events: vec![
+                    Event::Lit(Vec3::new(3.5, 64.0, -7.5)),
+                    Event::Spat(Vec3::new(10.5, 66.0, -4.5)),
+                    Event::KilledByBlast(Vec3::new(-1.5, 65.0, 2.5)),
+                ],
+            }),
+            ToGuest::Goal(Score {
+                done: 3,
+                outcome: Some(Outcome::Lost),
+            }),
+        ];
+        (to_host, to_guest)
+    }
+
+    #[test]
+    fn every_message_comes_back_the_same() {
+        let (to_host, to_guest) = messages();
+        for msg in to_host {
             assert_eq!(round_trip(&msg), msg);
         }
+        for msg in to_guest {
+            assert_eq!(round_trip(&msg), msg);
+        }
+    }
+
+    /// 一条消息的样子（出错时认得出是哪条）和游戏真发出去的字节（`write_frame`），去掉开头 4 个字节的
+    /// 长度（长度怎么写由 `hello_is_a_length_then_postcard` 查）。字节写成十六进制，一个字节两位。
+    fn wire<T: Serialize + fmt::Debug>(msg: &T) -> (String, String) {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, msg).unwrap();
+        let hex = frame[4..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (format!("{msg:?}"), hex)
+    }
+
+    /// `messages()` 里每条消息发出去的字节（不带 4 字节的长度），按顺序：先发给主机的，再发给加入的人的。
+    const WIRE: &[&str] = &[
+        "0001",
+        "010000484100008c42000050c0c3f5c83fcdcc4cbe0000fc4101010000003f0101000d",
+        "02010afe01110701",
+        "030700009a99193fcdcc4cbf00000000",
+        "0380d0acf30e010000803e0000000000000000000080bf",
+        "04000000803f33338f42000020c0",
+        "04010000803f33338f42000020c0000000009a99193fcdcc4cbf0000403f",
+        "05020001000000009a9919bfcdcc4c3f",
+        "000206636173746c65038827",
+        "010007",
+        "0101",
+        "0202000000484100008c42000050c0c3f5c83fcdcc4cbe0000fc4101010000003f0101000d030000484100008c42000050c0c3f5c83fcdcc4cbe0000fc4100000101000d",
+        "030205800128000afe01110700",
+        "0401290100006040000080420000f0c0000000c0000044410100010000403f012a0000803f000085420000803e01000010413333814200000040cdcccc3d0301000010413333814200000040040209000040c000000000000080400000a0400005030000803f9a998142000000c000",
+        "0201010000484100008c42000050c0c3f5c83fcdcc4cbe0000fc4101010000003f0000000d",
+        "0503010000000000000000000000000000803f00000000000000000000803f",
+        "060c0100",
+        "060000",
+        "040207000000c0bf00008042000020400000003f0000404000010000803e0008020000284100008242000090c00000c03f000000000000000000030000006040000080420000f0c0020000284100008442000090c0030000c0bf0000824200002040",
+        "06030101",
+    ];
+
+    /// 联机的格式钉在这里。格式变了（加字段、调顺序、改类型），旧版本的游戏就解不对，
+    /// 可编了再解回来照样一样，上面那个测试看不出来；发到网上的类型散在好几个模块里
+    /// （清单见 ARCHITECTURE.md 第三节），改的时候不一定想得起 `NET_VERSION`。
+    #[test]
+    fn messages_keep_their_bytes() {
+        let (to_host, to_guest) = messages();
+        let encoded: Vec<(String, String)> = to_host
+            .iter()
+            .map(wire)
+            .chain(to_guest.iter().map(wire))
+            .collect();
+        let now: Vec<&str> = encoded.iter().map(|(_, bytes)| bytes.as_str()).collect();
+        for (i, (msg, bytes)) in encoded.iter().enumerate() {
+            assert_eq!(
+                WIRE.get(i).copied(),
+                Some(bytes.as_str()),
+                "联机消息的字节变了：第 {i} 条 {msg}。\n\
+                 是故意改的格式，就给 NET_VERSION 加 1、在它上面的历史里写一行，再把 WIRE 换成：\n{now:#?}"
+            );
+        }
+        assert_eq!(WIRE.len(), encoded.len(), "WIRE 换成：\n{now:#?}");
     }
 
     #[test]

@@ -20,18 +20,10 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Aabb;
-use crate::combat::{crit_damage, draw_from_net, ray_aabb, within_sword_reach};
-use crate::mobs::{Event, Hit};
+use crate::combat::{Hit, Striker, Swing, Sword, checked, on_player, ray_aabb};
+use crate::mobs::Event;
 use crate::net::protocol::PlayerState;
 use crate::player::{aabb_at, eye_above_feet};
-
-/// 挨一下掉几点血：半颗心。剑和箭一样，不管箭拉了多少（泥巴人打一下是 2 点，剑砍怪物是 5 点）。
-/// 跳劈的剑是它的 1.5 倍，四舍五入成 2 点（M14b，见 `hurt`）。
-pub const DAMAGE: u32 = 1;
-/// 击退：水平速度（格/秒），沿打的方向的水平分量（泥巴人打人是 6）。
-pub const PUSH: f32 = 5.0;
-/// 击退：往上的速度（格/秒）（泥巴人打人是 5）。
-pub const UP: f32 = 4.0;
 
 /// 加入的人说"我打中了 `id` 号人"（`ToHost::HitPlayer`）：用 `hit` 打的，`dir` 是剑的视线方向、
 /// 箭的飞行方向（击退沿它的水平分量）。主机检查过（`check`）才算数。
@@ -60,47 +52,61 @@ pub fn aim(bodies: &[(u8, Aabb)], origin: Vec3, dir: Vec3, reach: f32) -> Option
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// 用 `hit` 打中了 `victim` 号、往 `dir` 打的那一下：掉 `DAMAGE` 点，跳劈（M14b）是 1.5 倍
-/// （`crit_damage`，1 点变 2 点，一颗心）；沿 `dir` 的水平方向推开（往下砍也是水平推开）、往上抛。
+/// 用 `hit` 打中了 `victim` 号、往 `dir` 打的那一下：掉多少、往哪儿推按 `combat::on_player`
+/// （半颗心，跳劈一颗心，M14b；沿 `dir` 的水平方向推开，往下砍也是水平推开，往上抛）。
 /// `dir` 不是有限的数、或者长度是 0 时是 `None`（网络上来的数不可信）。
 pub fn hurt(victim: u8, hit: Hit, dir: Vec3) -> Option<Event> {
     let dir = dir.try_normalize()?;
-    let amount = match hit {
-        Hit::Sword { crit: true } => crit_damage(DAMAGE),
-        Hit::Sword { crit: false } | Hit::Arrow { .. } => DAMAGE,
-    };
+    let blow = on_player(hit, dir);
     Some(Event::Hurt {
         id: victim,
-        amount,
-        push: dir.with_y(0.0).normalize_or_zero() * PUSH,
-        up: UP,
+        amount: blow.damage,
+        push: blow.push,
+        up: blow.up,
         by_player: true,
     })
 }
 
+/// 一个人最新报来的样子，当成"打的那个人"（`combat::Striker`）：主机查他说的"我打中了"时用，
+/// 打怪物（`Mobs::struck_by`）、打人（`check`）都是。
+pub fn striker(state: PlayerState) -> Striker {
+    Striker {
+        eye: eye_above_feet(state.feet),
+        vulnerable: state.vulnerable,
+    }
+}
+
 /// 主机检查 `by` 号说的"我打中了 `hit.id` 号人"（`striker`、`victim` 是两个人最新报来的样子，
-/// 不知道时是 `None`）。规则和查怪物一样（M11d，`Mobs::struck_by`）：
+/// 不知道时是 `None`），通过就是算数的那一下（`hurt`），不通过是 `None`。规则和查怪物一样
+/// （M11d，`Mobs::struck_by`）：
 /// - 不能打自己；那个号要有人，并且按他最新的样子能挨打（活着、在行走）；
 /// - 方向、力度要是有限的数，方向长度不能是 0；
-/// - 剑还要够得着（`combat::within_sword_reach`：打的人的眼睛到被打的人的身体不超过剑的距离再多一点，
-///   他看到的别人晚 0.1 秒，他自己报来的位置也晚一点）；箭不查远近。
+/// - `combat::checked`：剑要够得着（打的人的眼睛到被打的人的身体不超过剑的距离再多一点，
+///   他看到的别人晚 0.1 秒，他自己报来的位置也晚一点），跳劈要他能挨打才算；箭不查远近。
 pub fn check(
     by: u8,
     hit: PlayerHit,
     striker: Option<PlayerState>,
     victim: Option<PlayerState>,
-) -> bool {
-    let Some(victim) = victim else {
-        return false;
-    };
-    if by == hit.id || !victim.vulnerable || hit.dir.try_normalize().is_none() {
-        return false;
+) -> Option<Event> {
+    let victim = victim?;
+    if by == hit.id || !victim.vulnerable {
+        return None;
     }
-    match hit.hit {
-        Hit::Sword { .. } => striker.is_some_and(|striker| {
-            within_sword_reach(eye_above_feet(striker.feet), &aabb_at(victim.feet))
-        }),
-        Hit::Arrow { draw } => draw_from_net(draw).is_some(),
+    let checked = checked(hit.hit, striker.map(self::striker), &aabb_at(victim.feet))?;
+    hurt(hit.id, checked, hit.dir)
+}
+
+/// 挥一下剑，视线上先打谁（M13）：`mob` 是只对着怪物挥的结果（怪物只在比 `player` 近的地方找，
+/// 见 `Session::swing`），`player` 是视线上最近的、能挨打的人。
+/// 砍中了怪物、或者对着怪物但剑在冷却，就是 `mob`；没对着怪物（或者只对着倒下的怪物，它不挡后面的人）
+/// 而对着人，就砍他：剑在冷却时只挥剑（`Cooldown`），砍中了开始冷却，返回 `HitPlayer`
+/// （调用的一方记下"打了几号人"）。
+pub fn swing(mob: Swing, player: Option<u8>, sword: &mut Sword) -> Swing {
+    match (mob, player) {
+        (Swing::Miss | Swing::Falling, Some(id)) if sword.try_strike() => Swing::HitPlayer { id },
+        (Swing::Miss | Swing::Falling, Some(_)) => Swing::Cooldown,
+        _ => mob,
     }
 }
 
@@ -182,6 +188,38 @@ mod tests {
         assert_eq!(hurt(2, Hit::Sword { crit: false }, Vec3::ZERO), None);
     }
 
+    /// 跳劈要打的人能挨打才算（M14b）：他飞着（或者死了）说的跳劈当平常的一下，半颗心。
+    #[test]
+    fn a_falling_hit_from_someone_flying_takes_half_a_heart() {
+        let victim = Some(state(Vec3::new(2.0, 70.0, 0.0), true));
+        let crit = PlayerHit {
+            id: 2,
+            hit: Hit::Sword { crit: true },
+            dir: Vec3::X,
+        };
+        let amount = |vulnerable| match check(
+            1,
+            crit,
+            Some(state(Vec3::new(0.0, 70.0, 0.0), vulnerable)),
+            victim,
+        ) {
+            Some(Event::Hurt { amount, .. }) => amount,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(amount(true), 2);
+        assert_eq!(amount(false), 1);
+    }
+
+    /// `check` 认不认这一下。
+    fn check_ok(
+        by: u8,
+        hit: PlayerHit,
+        striker: Option<PlayerState>,
+        victim: Option<PlayerState>,
+    ) -> bool {
+        check(by, hit, striker, victim).is_some()
+    }
+
     /// 主机检查加入的人说的"我打了几号人"：不可能的不算。
     #[test]
     fn the_host_ignores_impossible_player_hits() {
@@ -196,29 +234,56 @@ mod tests {
             hit: Hit::Arrow { draw: 1.0 },
             ..sword
         };
-        assert!(check(1, sword, striker, victim));
-        assert!(check(1, arrow, striker, victim));
+        assert!(check_ok(1, sword, striker, victim));
+        assert!(check_ok(1, arrow, striker, victim));
 
         // 打自己；那个号没人；他在飞（或者死了）。
-        assert!(!check(2, sword, striker, victim));
-        assert!(!check(1, sword, striker, None));
+        assert!(!check_ok(2, sword, striker, victim));
+        assert!(!check_ok(1, sword, striker, None));
         let flying = Some(state(Vec3::new(2.0, 70.0, 0.0), false));
-        assert!(!check(1, sword, striker, flying));
+        assert!(!check_ok(1, sword, striker, flying));
         // 方向不是有限的数、长度是 0。
         for dir in [Vec3::NAN, Vec3::ZERO] {
-            assert!(!check(1, PlayerHit { dir, ..sword }, striker, victim));
+            assert!(!check_ok(1, PlayerHit { dir, ..sword }, striker, victim));
         }
         // 剑：不知道打的人在哪；离得太远（眼睛到身体 9.7 格，剑 3.5 + 1.5）。
-        assert!(!check(1, sword, None, victim));
+        assert!(!check_ok(1, sword, None, victim));
         let far = Some(state(Vec3::new(10.0, 70.0, 0.0), true));
-        assert!(!check(1, sword, striker, far));
+        assert!(!check_ok(1, sword, striker, far));
         // 箭：力度不是有限的数不算；不查远近。
         let bad_draw = PlayerHit {
             hit: Hit::Arrow { draw: f32::NAN },
             ..sword
         };
-        assert!(!check(1, bad_draw, striker, victim));
+        assert!(!check_ok(1, bad_draw, striker, victim));
         let very_far = Some(state(Vec3::new(40.0, 70.0, 0.0), true));
-        assert!(check(1, arrow, striker, very_far));
+        assert!(check_ok(1, arrow, striker, very_far));
+    }
+
+    /// 挥剑时先打谁（M13）：砍中了怪物、或者对着怪物但剑在冷却，就是那个结果；
+    /// 没对着站着的怪物（或者只对着倒下的）而对着人，就砍人：冷却好了才算数，并开始冷却。
+    #[test]
+    fn a_swing_hits_the_player_only_when_no_standing_mob_is_in_the_way() {
+        let mut sword = Sword::default();
+        assert_eq!(
+            swing(Swing::Miss, Some(2), &mut sword),
+            Swing::HitPlayer { id: 2 }
+        );
+        assert!(!sword.ready());
+        assert_eq!(swing(Swing::Miss, Some(2), &mut sword), Swing::Cooldown);
+        let mut fresh = Sword::default();
+        assert_eq!(
+            swing(Swing::Falling, Some(3), &mut fresh),
+            Swing::HitPlayer { id: 3 }
+        );
+        // 对着怪物时冷却已经由 `combat::swing_on` 管过了，这里不再碰剑。
+        let mut fresh = Sword::default();
+        assert_eq!(
+            swing(Swing::Hit { id: 9 }, Some(3), &mut fresh),
+            Swing::Hit { id: 9 }
+        );
+        assert_eq!(swing(Swing::Cooldown, Some(3), &mut fresh), Swing::Cooldown);
+        assert!(fresh.ready());
+        assert_eq!(swing(Swing::Miss, None, &mut fresh), Swing::Miss);
     }
 }

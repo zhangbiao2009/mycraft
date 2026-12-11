@@ -28,7 +28,8 @@ use glam::{FloatExt, Vec3};
 #[cfg(test)]
 use super::model::MAX_VERTICES_PER_MOB;
 use super::model::{self, BLAST_TIME, EntityVertex};
-use super::{Aim, Event, MobState, MobsFrame, aim_at, pose_of};
+use super::{Event, MobState, MobsFrame, pose_of};
+use crate::combat::{Aim, aim_at};
 use crate::net::track::{Shown, due, shown, turn};
 
 /// 最多留几条"怪物的样子"：主机每秒发 20 条，40 条是 2 秒。

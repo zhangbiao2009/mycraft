@@ -120,11 +120,8 @@ impl Round {
         let target = self.goal.target();
         match self.goal {
             Goal::Defeat(_) => {
-                // 有人打死了怪物：`Struck` 报的剩下的血是 0。剑、箭都走这里；炸死的是 `KilledByBlast`，不算。
-                let kills = events
-                    .iter()
-                    .filter(|event| matches!(event, Event::Struck { health: 0, .. }))
-                    .count() as u32;
+                // 有人打死了怪物（`Event::is_kill`）：剑、箭都算；炸死的是 `KilledByBlast`，不算。
+                let kills = events.iter().filter(|event| event.is_kill()).count() as u32;
                 self.score.done = (self.score.done + kills).min(target);
             }
             Goal::Survive(_) if !became_all_dead => {
@@ -156,6 +153,65 @@ impl Round {
     fn end(&mut self, outcome: Outcome) {
         self.score.outcome = Some(outcome);
         log::info!("Goal: {}", outcome.banner().0);
+    }
+}
+
+/// 这台电脑上一局一局地玩：什么时候开始、每个物理步、按回车、屏幕上写谁的比分。
+/// 只有说了算的一台（一个人玩、主机；加入的人和主机断了以后也算）真有一局（`Round`）；
+/// 加入的人没有，屏幕上写主机发来的（见模块注释"谁来算"）。
+pub struct Rounds {
+    /// 地图带的目标；没有目标的地图一直没有一局。
+    goal: Option<Goal>,
+    round: Option<Round>,
+}
+
+impl Rounds {
+    pub fn new(goal: Option<Goal>) -> Rounds {
+        Rounds { goal, round: None }
+    }
+
+    /// 每帧开头叫一次：说了算（`decides`）而还没有一局时，地图有目标就开始一局。
+    /// 一个人玩、主机第一帧就开始；加入的人和主机断了以后，从那一帧开始自己的一局（和怪物一样）。
+    pub fn begin(&mut self, decides: bool) {
+        if self.round.is_none() && decides {
+            self.round = self.goal.map(Round::new);
+        }
+    }
+
+    /// 走一个物理步：`events` 是这一步怪物那边发生的事；`me_dead` 是我死没死，
+    /// `others_alive` 是每个别人（按他最新报来的样子）活没活。所有人都死着 = 我死着、别人也都死着。
+    /// 返回 `true`：输了以后有人活过来了，这一局自己重新开始（M14a），调用的一方把怪物清掉。
+    #[must_use = "a round that starts again needs its mobs cleared"]
+    pub fn step(
+        &mut self,
+        events: &[Event],
+        me_dead: bool,
+        others_alive: impl IntoIterator<Item = bool>,
+    ) -> bool {
+        let Some(round) = &mut self.round else {
+            return false;
+        };
+        let all_dead = me_dead && others_alive.into_iter().all(|alive| !alive);
+        round.step(events, all_dead)
+    }
+
+    /// 按回车再来一局（M12d）：只有说了算的一台（`decides`）能；加入的人按了只记一行日志。
+    /// 结束了才有用：返回 `true`，进度清零，调用的一方把怪物清掉，大家重新开始打。
+    #[must_use = "a round that starts again needs its mobs cleared"]
+    pub fn enter(&mut self, decides: bool) -> bool {
+        if !decides {
+            if self.goal.is_some() {
+                log::info!("A new round is started by the host");
+            }
+            return false;
+        }
+        self.round.as_mut().is_some_and(Round::restart)
+    }
+
+    /// 自己这一局的进度和结果：要写在屏幕上，也要发给加入的人。没有一局时是 `None`，
+    /// 屏幕上写主机发来的。
+    pub fn score(&self) -> Option<Score> {
+        self.round.as_ref().map(Round::score)
     }
 }
 
@@ -473,5 +529,78 @@ mod tests {
         assert_eq!(round.score().outcome, Some(Outcome::Won));
         assert!(!round.step(&[], false));
         assert_eq!(round.score().outcome, Some(Outcome::Won));
+    }
+
+    /// 一个人玩、主机才有一局；加入的人（不说了算）没有，屏幕上写主机发来的。没目标的地图谁都没有。
+    #[test]
+    fn rounds_begin_only_where_the_game_is_decided() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(3)));
+        rounds.begin(false);
+        assert_eq!(rounds.score(), None);
+        rounds.begin(true);
+        assert_eq!(rounds.score(), Some(Score::default()));
+        let mut no_goal = Rounds::new(None);
+        no_goal.begin(true);
+        assert_eq!(no_goal.score(), None);
+    }
+
+    /// `begin` 每帧都叫：已经有一局了就不动它。
+    #[test]
+    fn begin_keeps_a_running_round() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(3)));
+        rounds.begin(true);
+        assert!(!rounds.step(&[kill(0)], false, []));
+        rounds.begin(true);
+        assert_eq!(rounds.score().map(|score| score.done), Some(1));
+    }
+
+    /// "所有人都死着"是我死着、每个别人也都死着；没有别人时只看我。
+    #[test]
+    fn everyone_dead_is_me_and_all_the_others() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(3)));
+        rounds.begin(true);
+        assert!(!rounds.step(&[], false, [true]));
+        assert!(!rounds.step(&[], true, [true]));
+        assert_eq!(rounds.score().unwrap().outcome, None);
+        assert!(!rounds.step(&[], true, [false]));
+        assert_eq!(rounds.score().unwrap().outcome, Some(Outcome::Lost));
+
+        let mut alone = Rounds::new(Some(Goal::Defeat(3)));
+        alone.begin(true);
+        assert!(!alone.step(&[], false, []));
+        assert!(!alone.step(&[], true, []));
+        assert_eq!(alone.score().unwrap().outcome, Some(Outcome::Lost));
+    }
+
+    /// 加入的人按回车：只有主机能再来一局，什么也不清。
+    #[test]
+    fn a_guest_pressing_enter_restarts_nothing() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(1)));
+        assert!(!rounds.enter(false));
+        assert_eq!(rounds.score(), None);
+    }
+
+    /// 说了算的一台按回车：结束了才再来一局（返回 `true`，调用的一方清怪），没结束时不动。
+    #[test]
+    fn enter_restarts_only_after_the_end() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(1)));
+        rounds.begin(true);
+        assert!(!rounds.enter(true));
+        assert!(!rounds.step(&[kill(0)], false, []));
+        assert_eq!(rounds.score().unwrap().outcome, Some(Outcome::Won));
+        assert!(rounds.enter(true));
+        assert_eq!(rounds.score(), Some(Score::default()));
+        assert!(!Rounds::new(None).enter(true));
+    }
+
+    /// 输了以后有人活过来，这一局自己重新开始，`step` 返回 `true`（调用的一方清怪，M14a）。
+    #[test]
+    fn rounds_restart_when_someone_comes_back() {
+        let mut rounds = Rounds::new(Some(Goal::Defeat(3)));
+        rounds.begin(true);
+        assert!(!rounds.step(&[], false, []));
+        assert!(!rounds.step(&[], true, []));
+        assert!(rounds.step(&[], false, []));
+        assert_eq!(rounds.score(), Some(Score::default()));
     }
 }
