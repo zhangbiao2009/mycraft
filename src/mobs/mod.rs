@@ -139,151 +139,44 @@
 //! 没加载的区块当成空气，孢子球飞过去，4 秒后自己消失。
 //! 不打怪物；F5 关掉怪物时连孢子球一起清掉；吐它的紫蘑菇死了，已经吐出的接着飞。
 
+mod kind;
+mod mob;
 pub mod model;
-pub mod remote;
+mod spawn;
 mod spore;
+#[cfg(test)]
+mod testing;
 
-use std::f32::consts::TAU;
-
-use glam::{IVec3, Vec3};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::Aabb;
 use crate::combat::{
-    Aim, Blow, Hit, Striker, Swing, Sword, aim_at, blast, checked, knockback, on_mob, swing_on,
+    Aim, Blow, Hit, Striker, Swing, Sword, aim_at, blast, checked, knockback, swing_on,
 };
-use crate::maps::{Monsters, Roaming};
-use crate::player::{self, EYE_HEIGHT, Player};
-use crate::projectile::sweep;
+use crate::player::{self, Player};
 use crate::rng::Rng;
 use crate::world::World;
-use crate::world::block::Block;
-use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB, Pose};
+use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB};
 use spore::{Fate, Spore};
 
-/// 游荡时走路的速度（格/秒）。
-const WANDER_SPEED: f32 = 1.2;
-/// 玩家在这个水平距离以内时开始追（刷怪点出的怪按刷怪点的 `wake`，见 `Mob::chase`）。
-const CHASE_START: f32 = 20.0;
-/// 追击中玩家离开"开始追"的距离再远这么多格就跟丢了：20 格开始追，28 格跟丢。
-const CHASE_SLACK: f32 = 8.0;
-/// 游荡时每次决定管多久（秒）：在这两个数之间随机。
-const WANDER_MIN: f32 = 3.0;
-const WANDER_MAX: f32 = 6.0;
-/// 碰撞盒向四周扩大多少以后碰到玩家，就算贴身。
-const REACH_MARGIN: f32 = 0.3;
-/// 打一下以后隔多久（秒）才能再打。
-const ATTACK_COOLDOWN: f32 = 1.0;
-/// 紫蘑菇追的时候：离玩家（水平）不到这么远就后退，超过 `KEEP_FAR` 就走近，中间站住。
-const KEEP_NEAR: f32 = 8.0;
-const KEEP_FAR: f32 = 14.0;
-/// 紫蘑菇离玩家（水平）这么近以内才吐孢子球，每隔 `SPIT_INTERVAL` 秒吐一个。
-const SPIT_RANGE: f32 = 16.0;
-const SPIT_INTERVAL: f32 = 3.0;
-/// 紫蘑菇的嘴在脚底往上多高、往前多远（格）：孢子球从这里吐出去。
-const MOUTH_HEIGHT: f32 = 0.55;
-const MOUTH_FORWARD: f32 = 0.35;
-/// 紫蘑菇两只眼睛中间在脚底往上多高、往前多远（格）：它从这里看玩家。和模型里眼睛的位置一样
-/// （model/mod.rs 的 `mushroom`：眼睛在 0.72–0.82 高、菌柄正面再往前 0.01–0.02）。
-const EYES_HEIGHT: f32 = 0.77;
-const EYES_FORWARD: f32 = 0.31;
+pub use kind::MobKind;
+use kind::stats;
+pub(crate) use mob::pose_of;
+use mob::{Act, Mob, feet_of, horizontal};
+use spawn::near;
+pub use spawn::{Monsters, Nest, Weights};
+
 /// 孢子球打中玩家：扣 3 点血，沿飞行方向的水平分量推开 4、往上 3。
 const SPORE_DAMAGE: u32 = 3;
 const SPORE_PUSH: f32 = 4.0;
 const SPORE_UP: f32 = 3.0;
-/// 两个身体中心相距这么近（格）时点燃引信。
-const FUSE_LIGHT: f32 = 3.0;
-/// 引信烧着时，玩家跑到这么远（格）以外就熄灭。
-const FUSE_OUT: f32 = 7.0;
-/// 引信烧多久（秒）爆炸。
-const FUSE_TIME: f32 = 1.5;
-/// 烧的时候每隔多久（秒）闪一次白：前一半白，后一半不白。
-const FLASH_PERIOD: f32 = 0.2;
-/// 爆炸前身体变到多大（倍）。
-const MAX_SWELL: f32 = 1.2;
-
-/// 每隔多久（秒）试一次生成。
-const SPAWN_INTERVAL: f32 = 2.0;
-/// 生成点离玩家的水平距离范围（格）：太近会凭空出现在眼前，太远还没走过来就被移除了。
-const SPAWN_MIN: f32 = 20.0;
-const SPAWN_MAX: f32 = 36.0;
-/// 离玩家水平超过这么远（格）就移除。
-const DESPAWN_DISTANCE: f32 = 80.0;
-/// 刷怪点水平这么多格以内有人时不出怪（不在人脸上冒出来）。
-const NEST_CLEAR: f32 = 4.0;
 /// 泥巴人打一下：伤害、水平击退速度、向上的速度（格/秒）。
 const HIT_DAMAGE: u32 = 2;
 const HIT_PUSH: f32 = 6.0;
 const HIT_UP: f32 = 5.0;
-
-/// 被砍中以后身体红多久（秒）。
-const RED_TIME: f32 = 0.3;
-/// 死了以后倒下要多久（秒），倒完就移除。
-const FALL_TIME: f32 = 0.5;
-
-/// 怪物的种类。联机时原样发给别人（变体的顺序不能改，只能往后加）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MobKind {
-    /// 泥巴人：近战，贴身打人。
-    Mudling,
-    /// 火药桶：走到身边点燃引信，1.5 秒后爆炸。
-    Keg,
-    /// 紫蘑菇（M9h）：远程，离玩家 8–14 格，每 3 秒吐一个孢子球（M9i 以前是 2 秒）。
-    Mushroom,
-}
-
-/// 一种怪物的数值：碰撞盒的宽和高、生命值、追击速度（格/秒）。
-struct Stats {
-    width: f32,
-    height: f32,
-    health: u32,
-    chase_speed: f32,
-}
-
-/// 泥巴人：0.7 × 1.6 的碰撞盒，20 点血（4 剑），追击 3 格/秒（比玩家走路的 4.3 慢，跑得掉）。
-const MUDLING: Stats = Stats {
-    width: 0.7,
-    height: 1.6,
-    health: 20,
-    chase_speed: 3.0,
-};
-/// 火药桶：0.8 × 1.2 的碰撞盒，10 点血（2 剑），追击 2.5 格/秒。
-const KEG: Stats = Stats {
-    width: 0.8,
-    height: 1.2,
-    health: 10,
-    chase_speed: 2.5,
-};
-/// 紫蘑菇：0.8 × 1.4 的碰撞盒，12 点血（3 剑，或者 2 支拉满的箭），走近和后退都是 2 格/秒。
-const MUSHROOM: Stats = Stats {
-    width: 0.8,
-    height: 1.4,
-    health: 12,
-    chase_speed: 2.0,
-};
-
-/// 每种怪物的数值（spec 第 6 节的表）。
-fn stats(kind: MobKind) -> &'static Stats {
-    match kind {
-        MobKind::Mudling => &MUDLING,
-        MobKind::Keg => &KEG,
-        MobKind::Mushroom => &MUSHROOM,
-    }
-}
-
-/// 一个怪物走一步时做了什么（大多数时候什么也没做，是 `None`）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Act {
-    /// 泥巴人贴身打了玩家一下。
-    Hit,
-    /// 火药桶的引信烧完，炸了。
-    Explode,
-    /// 紫蘑菇吐了一个孢子球：从 `from`（它的嘴）对准 `at`（它看得见的那一点：玩家身体的中心，
-    /// 或者玩家的眼睛，见 `Mob::sees`）。瞄的永远是刚看见的那一点。
-    Spit { from: Vec3, at: Vec3 },
-}
 
 /// 这一步怪物们做了什么、在哪儿（`Mobs::update` 返回）。调用方拿它去炸方块、放声音（M10）。
 /// 联机时主机把它们连同"怪物的样子"发给加入的人（M11c；变体的顺序不能改，只能往后加）。
@@ -382,22 +275,6 @@ pub struct Strike {
     pub dir: Vec3,
 }
 
-/// 怪物现在在干什么。
-enum Behavior {
-    /// 直线朝玩家走（不寻路）。
-    Chase,
-    /// 游荡：这次决定还剩 `left` 秒，这段时间按 `velocity` 走（站着时是 0）。
-    Wander { left: f32, velocity: Vec3 },
-}
-
-impl Behavior {
-    /// 游荡、这次决定还剩 0 秒：下一步马上重新做决定。
-    const DECIDE_NOW: Behavior = Behavior::Wander {
-        left: 0.0,
-        velocity: Vec3::ZERO,
-    };
-}
-
 /// 一个怪物此刻的样子（M11c）：主机画它、发给加入的人画它，都从这里来（见 `pose_of`）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MobState {
@@ -419,8 +296,8 @@ pub struct MobState {
 }
 
 impl MobState {
-    /// 它这一刻的碰撞盒（加入的一方挥剑时对着它算，见 remote.rs 的 `aim`）。
-    fn aabb(&self) -> Aabb {
+    /// 它这一刻的碰撞盒（加入的一方挥剑时对着它算，见 net/remote.rs 的 `aim`）。
+    pub(crate) fn aabb(&self) -> Aabb {
         let stats = stats(self.kind);
         Body::new(self.feet, stats.width, stats.height).aabb()
     }
@@ -436,345 +313,6 @@ pub struct MobsFrame {
     pub blasts: Vec<(Vec3, f32)>,
     /// 上一次发了以后这几步里发生的事（`Mobs::update` 返回的；由联机那边攒着放进来）。
     pub events: Vec<Event>,
-}
-
-/// 一个怪物。
-struct Mob {
-    /// 编号（见 `MobState::id`）。`Mob::new` 先给 0，`Mobs::add` 再给它一个新的。
-    id: u32,
-    kind: MobKind,
-    body: Body,
-    /// 面朝的方向，和相机同一个约定：`camera::heading(yaw)` 是前方。
-    yaw: f32,
-    behavior: Behavior,
-    /// 上一步想往前走却被方块挡住了：这一步着地时起跳。
-    bumped: bool,
-    /// 攻击（泥巴人打一下、紫蘑菇吐一个孢子球）还要冷却多久（秒）。
-    cooldown: f32,
-    /// 还剩多少点血。
-    health: u32,
-    /// 被砍中以后还要红多久（秒）。
-    red_left: f32,
-    /// 死了以后倒下了多久（秒）；活着时是 `None`。
-    dying: Option<f32>,
-    /// 火药桶的引信烧了多久（秒）；没在烧（还有泥巴人）是 `None`。
-    /// 烧满 `FUSE_TIME` 就是炸了（见 `exploded`）。
-    fuse: Option<f32>,
-    /// 哪个刷怪点（地图里的第几个）出的；到处乱出的是 `None`。
-    nest: Option<usize>,
-    /// 人在这么近（水平，格）以内时开始追：平常 20，刷怪点出的是它的 `wake`。
-    /// 追的时候人跑到再远 8 格（`CHASE_SLACK`）以外才跟丢。
-    chase: f32,
-}
-
-impl Mob {
-    /// 脚底在 `feet` 的新怪物。一开始是"游荡、这次决定还剩 0 秒"，第一步就会做决定。
-    fn new(kind: MobKind, feet: Vec3) -> Mob {
-        let &Stats {
-            width,
-            height,
-            health,
-            ..
-        } = stats(kind);
-        Mob {
-            id: 0,
-            kind,
-            body: Body::new(feet, width, height),
-            yaw: 0.0,
-            behavior: Behavior::DECIDE_NOW,
-            bumped: false,
-            cooldown: 0.0,
-            health,
-            red_left: 0.0,
-            dying: None,
-            fuse: None,
-            nest: None,
-            chase: CHASE_START,
-        }
-    }
-
-    fn feet(&self) -> Vec3 {
-        self.body.feet()
-    }
-
-    /// 身体（碰撞盒）的中心：火药桶点燃引信、爆炸都按它量距离。
-    fn center(&self) -> Vec3 {
-        self.body.aabb().center()
-    }
-
-    /// 紫蘑菇的嘴（世界坐标）：脚底往上 0.55 格、往前（面朝的方向）0.35 格，菌柄的正面。
-    fn mouth(&self) -> Vec3 {
-        self.feet() + Vec3::Y * MOUTH_HEIGHT + heading(self.yaw) * MOUTH_FORWARD
-    }
-
-    /// 紫蘑菇两只眼睛中间（见 `EYES_HEIGHT`）。
-    fn eyes(&self) -> Vec3 {
-        self.feet() + Vec3::Y * EYES_HEIGHT + heading(self.yaw) * EYES_FORWARD
-    }
-
-    /// 紫蘑菇看得见玩家（碰撞盒 `player`）身上的哪一点：先看身体的中心，看不见再看眼睛。
-    /// 从它两只眼睛中间连一条线过去，线段上没有实心方块（`is_solid`）就算看得见；都看不见是 `None`。
-    /// 和孢子球飞的时候查方块用同一个 `sweep`（体素 DDA：线段经过的每一格按顺序查，一格也不漏；
-    /// 起点所在的那一格不查）。
-    fn sees(&self, player: &Aabb, is_solid: impl Fn(IVec3) -> bool) -> Option<Vec3> {
-        let eye = player.center().with_y(player.min.y + EYE_HEIGHT);
-        [player.center(), eye]
-            .into_iter()
-            .find(|&at| sweep(self.eyes(), at, &is_solid).is_none())
-    }
-
-    /// 火药桶已经炸了：不再动，这一步结束时移除。
-    fn exploded(&self) -> bool {
-        self.fuse.is_some_and(|time| time >= FUSE_TIME)
-    }
-
-    fn is_chasing(&self) -> bool {
-        matches!(self.behavior, Behavior::Chase)
-    }
-
-    /// 倒完了，该移除了。
-    fn fallen(&self) -> bool {
-        self.dying.is_some_and(|time| time >= FALL_TIME)
-    }
-
-    /// 被 `by` 号用 `hit` 打中（`dir` 是剑的视线、箭的飞行方向）：扣血、变红、击退。
-    /// 返回"打中了"这件事（在哪儿挨的打按挨打前身体的中心）。
-    fn struck(&mut self, by: u8, hit: Hit, dir: Vec3) -> Event {
-        let at = self.center();
-        // 剑、箭打一下有多重、往哪儿推，按 `combat::on_mob` 算（数值都在 combat.rs）。
-        let blow = on_mob(hit, dir);
-        let health = self.hurt(blow.damage, blow.push, blow.up);
-        Event::Struck { by, at, health }
-    }
-
-    /// 受伤（被剑砍、被箭射、被炸）：扣 `amount` 点血、变红、击退 `push`（水平，格/秒）、向上 `up`（格/秒），
-    /// 血到 0 就开始倒下。返回还剩多少血。
-    fn hurt(&mut self, amount: u32, push: Vec3, up: f32) -> u32 {
-        self.health = self.health.saturating_sub(amount);
-        self.red_left = RED_TIME;
-        self.body.knock(push, up);
-        if self.health == 0 {
-            self.dying = Some(0.0);
-        }
-        self.health
-    }
-
-    /// 此刻的样子（见 `MobState`）。
-    fn state(&self) -> MobState {
-        MobState {
-            id: self.id,
-            kind: self.kind,
-            feet: self.body.feet(),
-            yaw: self.yaw,
-            walked: self.body.walked(),
-            red: self.red_left > 0.0,
-            dying: self.dying,
-            fuse: self.fuse,
-        }
-    }
-
-    /// 画这个怪物用的姿势：位置在上一步和这一步之间按 `alpha`（0..1）插值，画面才平滑。
-    fn pose(&self, alpha: f32) -> Pose {
-        let state = MobState {
-            feet: self.body.interpolated_feet(alpha),
-            ..self.state()
-        };
-        pose_of(&state, self.body.horizontal_step())
-    }
-
-    /// 走一个物理步。`target` 是可以追、可以打的玩家的碰撞盒：玩家死了或者在飞时是 `None`。
-    /// 返回这一步做了什么：泥巴人打玩家（贴身并且冷却好了）、火药桶爆炸、
-    /// 紫蘑菇吐孢子球（16 格以内、冷却好了、看得见玩家），或者 `None`。
-    fn step(
-        &mut self,
-        target: Option<&Aabb>,
-        rng: &mut Rng,
-        dt: f32,
-        is_solid: impl Fn(IVec3) -> bool,
-    ) -> Option<Act> {
-        if self.exploded() {
-            return None;
-        }
-        // 先记下现在的位置：渲染时从这里插值到这一步走完的位置（见 `pose`）。
-        self.body.begin_step();
-        // 倒下的时候自己不走、不打、引信也不管（砍死的火药桶不会爆炸），只受重力和击退。
-        if let Some(time) = &mut self.dying {
-            *time += dt;
-            self.body.walk(Vec3::ZERO, false, dt, is_solid);
-            return None;
-        }
-        self.red_left = (self.red_left - dt).max(0.0);
-        // 怪物指向玩家的水平向量。
-        let to_player = target.map(|player| horizontal(feet_of(player) - self.body.feet()));
-        // 已经够得着玩家了（见 `touches`）：追的时候就站住打，不往玩家身体里钻。
-        let in_reach = target.is_some_and(|player| touches(&self.body.aabb(), player));
-        // 火药桶的引信烧着时站住不走（见模块注释"火药桶的引信"）。
-        let burning = self.kind == MobKind::Keg && self.tend_fuse(target, dt);
-        let velocity = if burning {
-            Vec3::ZERO
-        } else {
-            self.decide(to_player, in_reach, rng, dt)
-        };
-        // 追的时候面朝玩家（站住打人、站住烧引信时也是），溜达时面朝移动的方向；
-        // 方向是 0（站着不动、或者正好站在玩家的位置上）时保持原来的朝向。
-        // heading(yaw) = (sin, 0, −cos)，所以 yaw = atan2(x, −z)。
-        let facing = match to_player {
-            Some(to_player) if self.is_chasing() || burning => to_player,
-            _ => velocity,
-        };
-        if facing != Vec3::ZERO {
-            self.yaw = facing.x.atan2(-facing.z);
-        }
-
-        let blocked = self.body.walk(velocity, self.bumped, dt, &is_solid);
-        self.bumped = (blocked.x || blocked.z) && velocity != Vec3::ZERO;
-
-        if self.exploded() {
-            return Some(Act::Explode);
-        }
-
-        // 只有泥巴人贴身打人；紫蘑菇离玩家 16 格以内时吐孢子球（16 比开始追的 20 近，
-        // 上面的 `decide` 已经让它追起来了）。两个都按冷却来。
-        // 紫蘑菇还要看得见玩家（`sees`；M10b，以前隔着墙也吐，孢子球走的是弧线，会从墙上面
-        // 飞过去打中人）。看不见时冷却照样走，一看得见马上吐。
-        self.cooldown = (self.cooldown - dt).max(0.0);
-        if self.cooldown > 0.0 {
-            return None;
-        }
-        match (self.kind, target, to_player) {
-            (MobKind::Mudling, Some(player), _) if touches(&self.body.aabb(), player) => {
-                self.cooldown = ATTACK_COOLDOWN;
-                Some(Act::Hit)
-            }
-            // 从嘴吐，瞄它看得见的那一点：孢子球的弧线在这条直线上面，直线下面的土坎挡不住它。
-            (MobKind::Mushroom, Some(player), Some(to_player))
-                if to_player.length() <= SPIT_RANGE =>
-            {
-                let at = self.sees(player, &is_solid)?;
-                self.cooldown = SPIT_INTERVAL;
-                Some(Act::Spit {
-                    from: self.mouth(),
-                    at,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// 火药桶的引信：点燃、烧、熄灭（见模块注释）。返回这一步引信是不是烧着。
-    fn tend_fuse(&mut self, target: Option<&Aabb>, dt: f32) -> bool {
-        // 两个身体中心的距离；看不到玩家（死了、在飞）时是 `None`。
-        let distance = target.map(|player| player.center().distance(self.center()));
-        match self.fuse {
-            Some(_) if distance.is_some_and(|d| d > FUSE_OUT) => {
-                self.fuse = None;
-                log::info!("A powder keg's fuse went out");
-            }
-            Some(time) => self.fuse = Some(time + dt),
-            None if distance.is_some_and(|d| d <= FUSE_LIGHT) => {
-                self.fuse = Some(0.0);
-                log::info!("A powder keg's fuse is lit");
-            }
-            None => {}
-        }
-        self.fuse.is_some()
-    }
-
-    /// 更新追击 / 游荡的状态（见模块注释），返回这一步想走的水平速度。
-    /// `in_reach`：已经贴身、够得着玩家了。
-    fn decide(&mut self, to_player: Option<Vec3>, in_reach: bool, rng: &mut Rng, dt: f32) -> Vec3 {
-        let range = if self.is_chasing() {
-            self.chase + CHASE_SLACK
-        } else {
-            self.chase
-        };
-        match to_player {
-            Some(to_player) if to_player.length() <= range => {
-                self.behavior = Behavior::Chase;
-                // 正好站在玩家的位置上时方向是 0：原地不动，不会算出 NaN。
-                let toward = to_player.normalize_or_zero() * stats(self.kind).chase_speed;
-                // 紫蘑菇不贴身：远了走近、近了后退、中间站住（见模块注释"紫蘑菇"）。
-                if self.kind == MobKind::Mushroom {
-                    let distance = to_player.length();
-                    return if distance > KEEP_FAR {
-                        toward
-                    } else if distance < KEEP_NEAR {
-                        -toward
-                    } else {
-                        Vec3::ZERO
-                    };
-                }
-                // 贴身了就站住。要是一直往玩家的中心走，每步 0.05 格，会走过头、掉头、又走过头，
-                // 在玩家身体中间来回抖：脸一会儿朝这边一会儿朝那边，打人往哪推也成了随机的。
-                if in_reach {
-                    return Vec3::ZERO;
-                }
-                return toward;
-            }
-            // 刚跟丢：马上重新做一次游荡的决定。
-            _ if self.is_chasing() => self.behavior = Behavior::DECIDE_NOW,
-            _ => {}
-        }
-        let Behavior::Wander { left, velocity } = &mut self.behavior else {
-            unreachable!("not chasing means wandering");
-        };
-        if *left <= 0.0 {
-            *left = rng.range(WANDER_MIN, WANDER_MAX);
-            *velocity = if rng.next_f32() < 0.5 {
-                Vec3::ZERO
-            } else {
-                heading(rng.range(0.0, TAU)) * WANDER_SPEED
-            };
-        }
-        *left -= dt;
-        *velocity
-    }
-}
-
-/// 按样子 `state` 画怪物的姿势：主机画自己的怪物、加入的一方画主机发来的，都用它，两边画得一样。
-/// `step` 是这一步（加入的一方：前后两个样子之间）走了多远：四肢摆动的相位跟着走过的距离走，
-/// 所以走得快摆得也快，站着时四肢是直的。
-fn pose_of(state: &MobState, step: f32) -> Pose {
-    let swing = model::limb_swing(state.walked, step);
-    // 倒下的时候一直是红的，四肢不摆（就算被击退推着滑）。
-    let (red, fall, swing) = match state.dying {
-        Some(time) => (true, (time / FALL_TIME).min(1.0), 0.0),
-        None => (state.red, 0.0, swing),
-    };
-    // 引信烧着（并且没在倒下）时：每 0.2 秒的前一半闪白；
-    // 身体从 1 倍慢慢变到 1.2 倍，正好在爆炸时变满。
-    let (white, scale) = match state.fuse.filter(|_| state.dying.is_none()) {
-        Some(time) => (
-            time % FLASH_PERIOD < FLASH_PERIOD / 2.0,
-            1.0 + (MAX_SWELL - 1.0) * (time / FUSE_TIME).min(1.0),
-        ),
-        None => (false, 1.0),
-    };
-    Pose {
-        kind: state.kind,
-        feet: state.feet,
-        yaw: state.yaw,
-        swing,
-        red,
-        fall,
-        white,
-        scale,
-    }
-}
-
-/// 怪物的碰撞盒（`mob`）向四周扩大 0.3 格以后和玩家的碰撞盒重叠：够得着，算贴身。
-fn touches(mob: &Aabb, player: &Aabb) -> bool {
-    mob.expand(REACH_MARGIN).intersects(player)
-}
-
-/// 去掉竖直分量。
-fn horizontal(v: Vec3) -> Vec3 {
-    v.with_y(0.0)
-}
-
-/// 碰撞盒的脚底中心。
-fn feet_of(aabb: &Aabb) -> Vec3 {
-    aabb.center().with_y(aabb.min.y)
 }
 
 /// 所有怪物，和生成它们要用的东西。
@@ -967,90 +505,13 @@ impl Mobs {
         out
     }
 
-    /// 到处乱出：每 2 秒给每个人（按编号）试一次，他周围的怪物还不到 `max_near` 个，就在他周围找生成点。
-    fn roam(&mut self, roaming: Roaming, world: &World, players: &[Target], dt: f32) {
-        self.spawn_timer += dt;
-        if self.spawn_timer < SPAWN_INTERVAL {
-            return;
-        }
-        self.spawn_timer -= SPAWN_INTERVAL;
-        for player in players {
-            let around = self
-                .list
-                .iter()
-                .filter(|mob| near(mob.feet(), player.feet, DESPAWN_DISTANCE))
-                .count();
-            if around < roaming.max_near
-                && let Some(feet) = spawn_spot(world, player.feet, &mut self.rng)
-                && clear_of_others(feet, player, players)
-            {
-                let kind = roaming.weights.pick(self.rng.next_f32());
-                self.add(kind, feet);
-            }
-        }
-    }
-
-    /// 刷怪点（按地图里的顺序，见模块注释"刷怪点"）：醒着才计时，到点了、条件都满足就出一个。
-    fn nests(&mut self, world: &World, players: &[Target], dt: f32) {
-        for i in 0..self.monsters.nests.len() {
-            let nest = self.monsters.nests[i];
-            let center = player::spawn_column(nest.column, 0.0);
-            let awake = players
-                .iter()
-                .any(|player| player.alive && near(player.feet, center, nest.wake));
-            if !awake {
-                self.nest_timers[i] = 0.0;
-                continue;
-            }
-            self.nest_timers[i] += dt;
-            if self.nest_timers[i] < nest.every {
-                continue;
-            }
-            self.nest_timers[i] -= nest.every;
-            let alive = self.list.iter().filter(|mob| mob.nest == Some(i)).count();
-            let crowded = players
-                .iter()
-                .any(|player| near(player.feet, center, NEST_CLEAR));
-            if alive < nest.max_alive
-                && !crowded
-                && let Some(y) = world.highest_solid(nest.column.x, nest.column.y)
-            {
-                let kind = nest.weights.pick(self.rng.next_f32());
-                let id = self.next_id();
-                self.list.push(Mob {
-                    id,
-                    nest: Some(i),
-                    chase: nest.wake,
-                    ..Mob::new(kind, player::spawn_column(nest.column, (y + 1) as f32))
-                });
-            }
-        }
-    }
-
     /// 走一个物理步，在 `player::update` 之后调用（怪物追的是玩家这一步走到的位置）。
     /// `players` 是所有的人：一个人玩时只有自己，主机上还有每个加入的人（M11c）。
     /// 返回这一步发生的事（大多数时候是空的）：炸方块、放声音、打在谁身上由调用方去做。
     pub fn update(&mut self, world: &World, players: &[Target], dt: f32) -> Vec<Event> {
-        for (_, age) in &mut self.blasts {
-            *age += dt;
-        }
-        self.blasts.retain(|&(_, age)| age < BLAST_TIME);
-
-        // 刚复活的人：移除他复活点周围（地图定多远，`hills` 是 16 格）的怪物。
-        let clear = self.monsters.respawn_clear;
-        for player in players {
-            if player.alive && self.dead.contains(&player.id) {
-                self.list
-                    .retain(|mob| !near(mob.feet(), player.feet, clear));
-            }
-        }
-
-        if self.enabled {
-            if let Some(roaming) = self.monsters.roaming {
-                self.roam(roaming, world, players, dt);
-            }
-            self.nests(world, players, dt);
-        }
+        self.age_blasts(dt);
+        self.clear_around_respawned(players);
+        self.spawn(world, players, dt);
 
         // 能被打的人（活着、在行走）：死了、在飞（相当于创造模式）的不追、不打（见 `Player::vulnerable`）。
         let targets: Vec<(u8, Aabb)> = players
@@ -1062,8 +523,45 @@ impl Mobs {
         // 上一步以后砍中、射中的最先交出去；
         // 孢子球先走，怪物后走：这一步刚吐出来的，下一步才开始飞（见模块注释"孢子球"）。
         let mut events = std::mem::take(&mut self.pending);
+        self.step_spores(world, &targets, dt, &mut events);
+        let centers = self.step_mobs(world, &targets, dt, &mut events);
+        self.explode(&centers, &targets, &mut events);
+        self.despawn(world, players);
+        self.remember_dead(players);
+        events.extend(centers.into_iter().map(Event::Exploded));
+        events
+    }
+
+    /// `update` 的第一件事：爆炸的立方体长大，长完的不画了。
+    fn age_blasts(&mut self, dt: f32) {
+        for (_, age) in &mut self.blasts {
+            *age += dt;
+        }
+        self.blasts.retain(|&(_, age)| age < BLAST_TIME);
+    }
+
+    /// 刚复活的人（上一步还死着、这一步活了）：清掉他复活点附近的怪物。
+    fn clear_around_respawned(&mut self, players: &[Target]) {
+        // 刚复活的人：移除他复活点周围（地图定多远，`hills` 是 16 格）的怪物。
+        let clear = self.monsters.respawn_clear;
+        for player in players {
+            if player.alive && self.dead.contains(&player.id) {
+                self.list
+                    .retain(|mob| !near(mob.feet(), player.feet, clear));
+            }
+        }
+    }
+
+    /// 孢子球先走一步：打中人的，那个人挨一下（放进 `events`）。
+    fn step_spores(
+        &mut self,
+        world: &World,
+        targets: &[(u8, Aabb)],
+        dt: f32,
+        events: &mut Vec<Event>,
+    ) {
         self.spores.retain_mut(
-            |spore| match spore.step(&targets, dt, |pos| world.is_solid(pos)) {
+            |spore| match spore.step(targets, dt, |pos| world.is_solid(pos)) {
                 Fate::Flying => true,
                 Fate::Gone => false,
                 Fate::HitPlayer { id, dir } => {
@@ -1079,14 +577,23 @@ impl Mobs {
                 }
             },
         );
+    }
 
+    /// 每个怪物走一步：贴身打、吐孢子、点引信放进 `events`；这一步吐出的孢子球走完了再放进去。返回这一步炸了的火药桶的中心。
+    fn step_mobs(
+        &mut self,
+        world: &World,
+        targets: &[(u8, Aabb)],
+        dt: f32,
+        events: &mut Vec<Event>,
+    ) -> Vec<Vec3> {
         let mut centers = Vec::new();
         // 这一步吐出来的孢子球：怪物都走完了再放进去（要给它们编号，走的时候借着 `self.list`）。
         let mut spits = Vec::new();
         for mob in &mut self.list {
             let was_lit = mob.fuse.is_some();
             // 追离它最近的那个能被打的人（水平距离）。
-            let target = nearest_target(mob.feet(), &targets);
+            let target = nearest_target(mob.feet(), targets);
             let act = mob.step(target.map(|(_, body)| body), &mut self.rng, dt, |pos| {
                 is_solid_for_collision(world, pos)
             });
@@ -1121,10 +628,14 @@ impl Mobs {
             let id = self.next_id();
             self.spores.push(Spore::launch(id, from, at));
         }
+        centers
+    }
 
+    /// 炸：`centers` 是这一步炸了的火药桶，伤到的人和怪物都在这里算。
+    fn explode(&mut self, centers: &[Vec3], targets: &[(u8, Aabb)], events: &mut Vec<Event>) {
         // 所有怪物都走完了再炸：这一步谁先走谁后走，受的伤都一样（见模块注释"爆炸"）。
-        for &center in &centers {
-            for &(id, body) in &targets {
+        for &center in centers {
+            for &(id, body) in targets {
                 if let Some(Blow { damage, push, up }) = blast(center, body.center()) {
                     events.push(Event::Hurt {
                         id,
@@ -1148,16 +659,10 @@ impl Mobs {
             }
             self.blasts.push((center, 0.0));
         }
+    }
 
-        // 离每个人都超过 80 格、或者所在的区块没有网格的，移除。
-        self.list.retain(|mob| {
-            !mob.fallen()
-                && !mob.exploded()
-                && players
-                    .iter()
-                    .any(|player| near(mob.feet(), player.feet, DESPAWN_DISTANCE))
-                && world.is_meshed(mob.body.chunk())
-        });
+    /// 记下这一步谁死着：下一步活了就是刚复活（见 `clear_around_respawned`）。
+    fn remember_dead(&mut self, players: &[Target]) {
         self.dead.clear();
         self.dead.extend(
             players
@@ -1165,8 +670,6 @@ impl Mobs {
                 .filter(|player| !player.alive)
                 .map(|player| player.id),
         );
-        events.extend(centers.into_iter().map(Event::Exploded));
-        events
     }
 }
 
@@ -1178,51 +681,14 @@ fn nearest_target(feet: Vec3, targets: &[(u8, Aabb)]) -> Option<&(u8, Aabb)> {
     })
 }
 
-/// `a` 和 `b` 水平相距不超过 `distance`。
-fn near(a: Vec3, b: Vec3, distance: f32) -> bool {
-    horizontal(a - b).length() <= distance
-}
-
-/// 在 `player` 周围找到的生成点 `spot` 离别的人都至少 20 格（`SPAWN_MIN`）：
-/// 不然可能就生成在另一个人眼前。离 `player` 自己的距离不再看（取整到列中心，可能差一点不到 20）。
-fn clear_of_others(spot: Vec3, player: &Target, players: &[Target]) -> bool {
-    players
-        .iter()
-        .filter(|other| other.id != player.id)
-        .all(|other| horizontal(spot - other.feet).length() >= SPAWN_MIN)
-}
-
-/// 在 `around` 周围水平 20–36 格的随机一列找生成点（见 `spawn_feet`）。
-fn spawn_spot(world: &World, around: Vec3, rng: &mut Rng) -> Option<Vec3> {
-    let angle = rng.range(0.0, TAU);
-    let distance = rng.range(SPAWN_MIN, SPAWN_MAX);
-    let spot = around + heading(angle) * distance;
-    spawn_feet(world, spot.x.floor() as i32, spot.z.floor() as i32)
-}
-
-/// 在 (x, z) 这一列生成时怪物的脚底：站在最高的方块上，在这一列的中心。
-/// 这一列没有网格、或者最高的方块不是天然的地面（树、玩家盖的木板）时返回 `None`。
-/// （区块没有网格时 `World::block` 把它当作没加载，`highest_solid` 就是 `None`。）
-///
-/// 不用再检查"身体放不放得下"：最高的方块上面全是空气，
-/// 而身体比一格窄、站在这一列的中心，碰不到旁边的列，所以一定放得下。
-fn spawn_feet(world: &World, x: i32, z: i32) -> Option<Vec3> {
-    let y = world.highest_solid(x, z)?;
-    let natural = matches!(
-        world.block(IVec3::new(x, y, z)),
-        Some(Block::Grass | Block::Dirt | Block::Sand | Block::Stone)
-    );
-    natural.then(|| Vec3::new(x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::testing::*;
     use super::*;
     use crate::combat::sword_reach;
     use crate::combat::{self, SWORD_REACH};
-    use crate::maps::{Nest, Weights};
     use crate::player::{MoveInput, spawn_point};
-    use glam::IVec2;
+    use glam::IVec3;
     use std::f32::consts::FRAC_PI_2;
 
     /// 平常的一剑（不是跳劈）。
@@ -1268,24 +734,6 @@ mod tests {
         assert!(mobs.enabled());
     }
 
-    const DT: f32 = crate::timestep::PHYSICS_DT;
-
-    /// 地面顶面在 y = 64。
-    fn ground(p: IVec3) -> bool {
-        p.y <= 63
-    }
-
-    /// 一个人玩时的一步（M11c 以前的 `update`）：只有这一个人（0 号），打他的马上打在他身上
-    /// （`apply_hurts`）。返回除了"谁挨了打"以外的事。
-    fn step_alone(mobs: &mut Mobs, world: &World, player: &mut Player) -> Vec<Event> {
-        let events = mobs.update(world, &[Target::of(0, player)], DT);
-        apply_hurts(&events, 0, player);
-        events
-            .into_iter()
-            .filter(|event| !matches!(event, Event::Hurt { .. }))
-            .collect()
-    }
-
     /// 别人打的（M13）最多打到剩 1 点；怪物打的照旧能打死人。
     #[test]
     fn hurts_by_players_spare_the_last_point() {
@@ -1305,16 +753,6 @@ mod tests {
         assert!(player.health().is_dead());
     }
 
-    /// 脚底在 `feet` 的一个人：活着、在行走（能被打）。
-    fn walker(id: u8, feet: Vec3) -> Target {
-        Target {
-            id,
-            feet,
-            alive: true,
-            vulnerable: true,
-        }
-    }
-
     /// 这一步的事件里，"谁挨了打"的那些：(编号, 掉几点血, 水平击退)。
     fn hurts(events: &[Event]) -> Vec<(u8, u32, Vec3)> {
         events
@@ -1328,331 +766,6 @@ mod tests {
             .collect()
     }
 
-    fn mudling_at(x: f32, z: f32) -> Mob {
-        Mob::new(MobKind::Mudling, Vec3::new(x, 64.0, z))
-    }
-
-    /// 脚底在 (x, 64, z) 的玩家的碰撞盒。
-    fn player_at(x: f32, z: f32) -> Aabb {
-        Player::new(Vec3::new(x, 64.0, z)).aabb()
-    }
-
-    #[test]
-    fn a_mudling_chases_a_player_within_20_blocks_at_3_blocks_per_second() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        let player = player_at(15.5, 0.5);
-        for _ in 0..60 {
-            mob.step(Some(&player), &mut rng, DT, ground);
-        }
-        assert!(mob.is_chasing());
-        assert!((mob.feet().x - 3.5).abs() < 0.1, "x {}", mob.feet().x);
-        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
-    }
-
-    #[test]
-    fn a_chasing_mudling_stops_within_reach_and_keeps_facing_the_player() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        let player_feet = Vec3::new(5.5, 64.0, 0.5);
-        let player = Player::new(player_feet).aabb();
-        for i in 0..180 {
-            mob.step(Some(&player), &mut rng, DT, ground);
-            let distance = horizontal(player_feet - mob.feet()).length();
-            // 两个身体的半宽加起来是 0.35 + 0.3 = 0.65：不能钻进玩家的身体里。
-            assert!(distance >= 0.65, "step {i}: {distance}");
-            // 走到了（3 格/秒走 4 格多，1.5 秒内）以后一直面朝 +X（yaw = π/2）。
-            if i >= 90 {
-                assert!(
-                    (mob.yaw - FRAC_PI_2).abs() < 0.1,
-                    "step {i}: yaw {}",
-                    mob.yaw
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_player_21_blocks_away_is_not_noticed() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        mob.step(Some(&player_at(21.5, 0.5)), &mut rng, DT, ground);
-        assert!(!mob.is_chasing());
-    }
-
-    #[test]
-    fn a_chase_continues_to_28_blocks_and_is_lost_beyond() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        mob.step(Some(&player_at(15.5, 0.5)), &mut rng, DT, ground);
-        assert!(mob.is_chasing());
-        let x = mob.feet().x;
-        mob.step(Some(&player_at(x + 27.5, 0.5)), &mut rng, DT, ground);
-        assert!(mob.is_chasing());
-        let x = mob.feet().x;
-        mob.step(Some(&player_at(x + 28.6, 0.5)), &mut rng, DT, ground);
-        assert!(!mob.is_chasing());
-    }
-
-    #[test]
-    fn without_a_target_the_chase_stops_at_once() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        mob.step(Some(&player_at(10.5, 0.5)), &mut rng, DT, ground);
-        assert!(mob.is_chasing());
-        mob.step(None, &mut rng, DT, ground);
-        assert!(!mob.is_chasing());
-    }
-
-    #[test]
-    fn wandering_is_standing_or_walking_at_1_2_and_each_choice_lasts_3_to_6_seconds() {
-        let (mut stood, mut walked) = (false, false);
-        for seed in 1..=20 {
-            let mut rng = Rng::new(seed);
-            let mut mob = mudling_at(0.5, 0.5);
-            // 每一步的水平位移，连续相同的算一段
-            let mut runs: Vec<(Vec3, usize)> = Vec::new();
-            for _ in 0..(40.0 / DT) as usize {
-                let before = mob.feet();
-                mob.step(None, &mut rng, DT, ground);
-                let offset = horizontal(mob.feet() - before);
-                let speed = offset.length() / DT;
-                assert!(
-                    speed < 1e-3 || (speed - 1.2).abs() < 0.01,
-                    "seed {seed}: speed {speed}"
-                );
-                stood |= speed < 1e-3;
-                walked |= speed > 1.0;
-                match runs.last_mut() {
-                    Some((last, count)) if last.distance(offset) < 1e-4 => *count += 1,
-                    _ => runs.push((offset, 1)),
-                }
-            }
-            runs.pop(); // 最后一段被 40 秒截断了
-            for (_, count) in &runs {
-                assert!(
-                    *count >= 179,
-                    "seed {seed}: a choice lasted only {count} steps"
-                );
-            }
-        }
-        assert!(stood && walked);
-    }
-
-    #[test]
-    fn a_blocked_mudling_jumps_onto_a_one_block_step() {
-        let step_up = |p: IVec3| p.y <= 63 || (p.x >= 3 && p.y <= 64);
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        let player = Player::new(Vec3::new(10.5, 65.0, 0.5)).aabb();
-        for _ in 0..180 {
-            mob.step(Some(&player), &mut rng, DT, step_up);
-        }
-        assert!(mob.feet().x > 3.5, "x {}", mob.feet().x);
-        assert!((mob.feet().y - 65.0).abs() < 0.01, "y {}", mob.feet().y);
-    }
-
-    #[test]
-    fn touching_means_the_box_grown_by_0_3_overlaps_the_player() {
-        let mob = mudling_at(0.0, 0.5);
-        assert!(touches(&mob.body.aabb(), &player_at(0.94, 0.5)));
-        assert!(!touches(&mob.body.aabb(), &player_at(0.96, 0.5)));
-    }
-
-    #[test]
-    fn a_mudling_next_to_the_player_attacks_once_a_second() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        let player = player_at(1.4, 0.5);
-        let attacks: Vec<usize> = (1..=150)
-            .filter(|_| mob.step(Some(&player), &mut rng, DT, ground) == Some(Act::Hit))
-            .collect();
-        assert_eq!(attacks.len(), 3, "{attacks:?}");
-        assert_eq!(attacks[0], 1);
-        for pair in attacks.windows(2) {
-            assert!((60..=61).contains(&(pair[1] - pair[0])), "{attacks:?}");
-        }
-    }
-
-    #[test]
-    fn a_mudling_standing_exactly_on_the_player_stays_finite() {
-        let mut rng = Rng::new(1);
-        let mut mob = mudling_at(0.5, 0.5);
-        let player = player_at(0.5, 0.5);
-        for _ in 0..60 {
-            mob.step(Some(&player), &mut rng, DT, ground);
-        }
-        assert!(mob.feet().is_finite());
-        assert!(mob.yaw.is_finite());
-    }
-
-    #[test]
-    fn a_mudling_has_a_0_7_by_1_6_body() {
-        let mob = mudling_at(0.5, 0.5);
-        let aabb = mob.body.aabb();
-        assert!((aabb.max - aabb.min - Vec3::new(0.7, 1.6, 0.7)).length() < 1e-5);
-    }
-
-    #[test]
-    fn a_standing_mudling_has_straight_limbs() {
-        let mut mob = mudling_at(0.5, 0.5);
-        let wander = |mob: &mut Mob, speed: f32, steps: usize| {
-            mob.behavior = Behavior::Wander {
-                left: 5.0,
-                velocity: Vec3::X * speed,
-            };
-            for _ in 0..steps {
-                mob.step(None, &mut Rng::new(1), DT, ground);
-            }
-        };
-        // 以 1.2 格/秒走 24 步（每步 0.02 格，一共 0.48 格），再站住：走过的距离不是 0，四肢也是直的。
-        wander(&mut mob, 1.2, 24);
-        wander(&mut mob, 0.0, 1);
-        assert_eq!(mob.pose(1.0).swing, 0.0);
-        // 再走一步，一共 0.5 格：按走过的距离摆，摆到 0.6 × sin(0.5π) = 0.6。
-        wander(&mut mob, 1.2, 1);
-        assert!(
-            (mob.pose(1.0).swing - 0.6).abs() < 1e-3,
-            "{}",
-            mob.pose(1.0).swing
-        );
-    }
-
-    #[test]
-    fn an_unhurt_mudling_is_neither_red_nor_fallen() {
-        let mut mob = mudling_at(0.5, 0.5);
-        mob.step(None, &mut Rng::new(1), DT, ground);
-        let pose = mob.pose(1.0);
-        assert!(!pose.red);
-        assert_eq!(pose.fall, 0.0);
-    }
-
-    // ---- 火药桶 ----
-
-    fn keg_at(x: f32, z: f32) -> Mob {
-        Mob::new(MobKind::Keg, Vec3::new(x, 64.0, z))
-    }
-
-    /// 火药桶在 (0.5, 0.5)，玩家在 (0.5, 3.3)：两个身体中心相距 √(2.8² + 0.3²) ≈ 2.82，
-    /// 第一步就点燃。返回点燃以后的火药桶、玩家、随机数。
-    fn lit_keg() -> (Mob, Aabb, Rng) {
-        let mut rng = Rng::new(1);
-        let mut keg = keg_at(0.5, 0.5);
-        let player = player_at(0.5, 3.3);
-        assert_eq!(keg.step(Some(&player), &mut rng, DT, ground), None);
-        assert_eq!(keg.fuse, Some(0.0));
-        (keg, player, rng)
-    }
-
-    /// 接着走 `steps` 步（玩家是 `player`），返回第几步（从 1 数）爆炸了。
-    fn steps_until_it_blows(
-        keg: &mut Mob,
-        player: &Aabb,
-        rng: &mut Rng,
-        steps: usize,
-    ) -> Vec<usize> {
-        (1..=steps)
-            .filter(|_| keg.step(Some(player), rng, DT, ground) == Some(Act::Explode))
-            .collect()
-    }
-
-    #[test]
-    fn a_keg_has_a_0_8_by_1_2_body_and_10_health() {
-        let keg = keg_at(0.5, 0.5);
-        let aabb = keg.body.aabb();
-        assert!((aabb.max - aabb.min - Vec3::new(0.8, 1.2, 0.8)).length() < 1e-5);
-        assert_eq!(keg.health, 10);
-    }
-
-    /// `hills` 的怪物（原来的规则）：3 : 1 : 1，和以前一样切。`Weights::only` 只出一种。
-    #[test]
-    fn spawns_are_three_mudlings_to_one_keg_to_one_mushroom() {
-        let weights = Monsters::hills().roaming.unwrap().weights;
-        assert_eq!(weights.pick(0.0), MobKind::Mudling);
-        assert_eq!(weights.pick(0.59), MobKind::Mudling);
-        assert_eq!(weights.pick(0.6), MobKind::Keg);
-        assert_eq!(weights.pick(0.79), MobKind::Keg);
-        assert_eq!(weights.pick(0.8), MobKind::Mushroom);
-        assert_eq!(weights.pick(0.99), MobKind::Mushroom);
-        for r in [0.0, 0.5, 0.999] {
-            assert_eq!(Weights::only(MobKind::Keg).pick(r), MobKind::Keg);
-        }
-    }
-
-    // ---- 紫蘑菇 ----
-
-    fn mushroom_at(x: f32, z: f32) -> Mob {
-        Mob::new(MobKind::Mushroom, Vec3::new(x, 64.0, z))
-    }
-
-    /// 紫蘑菇对着 `player` 走 `steps` 步，返回每一步做了什么。
-    fn mushroom_steps(mob: &mut Mob, player: Option<&Aabb>, steps: usize) -> Vec<Option<Act>> {
-        let mut rng = Rng::new(1);
-        (0..steps)
-            .map(|_| mob.step(player, &mut rng, DT, ground))
-            .collect()
-    }
-
-    /// 地面，再加上 x = 5 那一排 4 格高（y 64..=67）的墙，沿 Z 一直延伸。
-    fn ground_and_wall(p: IVec3) -> bool {
-        ground(p) || (p.x == 5 && (64..=67).contains(&p.y))
-    }
-
-    /// 地面，x = 5 往后的区块还没加载：碰撞的规则里没加载的区块是实心的，
-    /// 从地底一直到天上（`is_solid_for_collision`），也看不过去。
-    fn ground_then_unloaded(p: IVec3) -> bool {
-        ground(p) || p.x >= 5
-    }
-
-    #[test]
-    fn a_mushroom_sees_a_head_over_a_low_bump() {
-        // 平地上正中间一格高的一块方块：挡住了身体的中心，挡不住眼睛对眼睛（M10b 复查：
-        // 以前只看身体中心，你整个上半身露在外面它也不吐）。瞄你的眼睛。
-        let bump = |p: IVec3| ground(p) || (p.x == 5 && p.y == 64 && p.z == 0);
-        let mut rng = Rng::new(1);
-        let mut mob = mushroom_at(0.5, 0.5);
-        let player = player_at(11.5, 0.5);
-        let act = mob.step(Some(&player), &mut rng, DT, bump);
-        let eye = player.center().with_y(64.0 + EYE_HEIGHT);
-        assert!(
-            sweep(mob.mouth(), player.center(), bump).is_some(),
-            "the bump must hide the body centre from the mouth"
-        );
-        let aim = Act::Spit {
-            from: mob.mouth(),
-            at: eye,
-        };
-        assert_eq!(act, Some(aim));
-    }
-
-    fn is_spit(act: &Option<Act>) -> bool {
-        matches!(act, Some(Act::Spit { .. }))
-    }
-
-    #[test]
-    fn a_mushroom_does_not_spit_at_what_it_cannot_see() {
-        let blockers = [
-            ("wall", ground_and_wall as fn(IVec3) -> bool),
-            ("unloaded", ground_then_unloaded),
-        ];
-        for (name, blocked) in blockers {
-            let mut rng = Rng::new(1);
-            let mut mob = mushroom_at(0.5, 0.5);
-            let player = player_at(11.5, 0.5);
-            for _ in 0..60 {
-                let act = mob.step(Some(&player), &mut rng, DT, blocked);
-                assert_eq!(act, None, "{name}");
-            }
-            // 挡着的没了：冷却早就好了（没吐也没白等），马上吐，从嘴对准玩家身体的中心。
-            let act = mob.step(Some(&player), &mut rng, DT, ground);
-            let aim = Act::Spit {
-                from: mob.mouth(),
-                at: player.center(),
-            };
-            assert_eq!(act, Some(aim), "{name}");
-        }
-    }
-
     #[test]
     fn a_mushroom_has_a_0_8_by_1_4_body_and_dies_to_3_sword_hits() {
         let mut mob = mushroom_at(0.5, 0.5);
@@ -1661,170 +774,6 @@ mod tests {
         assert_eq!(strike(&mut mob, Vec3::X), 7);
         assert_eq!(strike(&mut mob, Vec3::X), 2);
         assert_eq!(strike(&mut mob, Vec3::X), 0);
-    }
-
-    #[test]
-    fn a_far_mushroom_walks_closer_at_2_blocks_per_second() {
-        // 玩家在 18.5 格外：比 14 格远，走近；1 秒走 2 格，还在 14 格以外。
-        let mut mob = mushroom_at(0.5, 0.5);
-        mushroom_steps(&mut mob, Some(&player_at(19.0, 0.5)), 60);
-        assert!(mob.is_chasing());
-        assert!((mob.feet().x - 2.5).abs() < 0.1, "x {}", mob.feet().x);
-        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
-    }
-
-    #[test]
-    fn a_near_mushroom_backs_off_facing_the_player() {
-        // 玩家在 +X 方向 5 格外：不到 8 格，往 −X 退，脸还朝着 +X。
-        let mut mob = mushroom_at(0.5, 0.5);
-        mushroom_steps(&mut mob, Some(&player_at(5.5, 0.5)), 60);
-        assert!(
-            (mob.feet().x - (0.5 - 2.0)).abs() < 0.1,
-            "x {}",
-            mob.feet().x
-        );
-        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
-    }
-
-    #[test]
-    fn between_8_and_14_blocks_a_mushroom_stands() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 60);
-        let moved = horizontal(mob.feet() - Vec3::new(0.5, 0.0, 0.5)).length();
-        assert!(moved < 0.05, "{moved}");
-        assert!(heading(mob.yaw).dot(Vec3::X) > 0.99);
-    }
-
-    #[test]
-    fn a_mushroom_spits_at_once_and_then_every_3_seconds() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 186);
-        assert!(is_spit(&acts[0]));
-        assert!(acts[1..=174].iter().all(Option::is_none));
-        // 3 秒是 180 步；冷却按 f32 一步一步减，可能早一步或者晚一步到 0。
-        let again = acts[175..].iter().filter(|act| is_spit(act));
-        assert_eq!(again.count(), 1);
-    }
-
-    #[test]
-    fn a_mushroom_does_not_spit_beyond_16_blocks() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        let acts = mushroom_steps(&mut mob, Some(&player_at(19.0, 0.5)), 30);
-        assert!(mob.is_chasing());
-        assert!(acts.iter().all(Option::is_none));
-    }
-
-    #[test]
-    fn a_mushroom_without_a_target_never_spits() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        let acts = mushroom_steps(&mut mob, None, 300);
-        assert!(acts.iter().all(Option::is_none));
-    }
-
-    #[test]
-    fn a_dying_mushroom_does_not_spit() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        mob.hurt(12, Vec3::ZERO, 0.0);
-        let acts = mushroom_steps(&mut mob, Some(&player_at(11.5, 0.5)), 120);
-        assert!(acts.iter().all(Option::is_none));
-    }
-
-    #[test]
-    fn a_mushroom_on_top_of_the_player_stays_finite() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        mushroom_steps(&mut mob, Some(&player_at(0.5, 0.5)), 60);
-        assert!(mob.feet().is_finite(), "{}", mob.feet());
-        assert!(mob.yaw.is_finite());
-    }
-
-    #[test]
-    fn the_mouth_is_in_front_of_the_face() {
-        let mut mob = mushroom_at(0.5, 0.5);
-        mob.yaw = FRAC_PI_2;
-        let mouth = mob.mouth() - mob.feet();
-        assert!(
-            mouth.abs_diff_eq(Vec3::new(0.35, 0.55, 0.0), 1e-5),
-            "{mouth}"
-        );
-    }
-
-    #[test]
-    fn a_keg_chases_at_2_5_blocks_per_second() {
-        let mut rng = Rng::new(1);
-        let mut keg = keg_at(0.5, 0.5);
-        let player = player_at(15.5, 0.5);
-        for _ in 0..60 {
-            keg.step(Some(&player), &mut rng, DT, ground);
-        }
-        assert!(keg.is_chasing());
-        assert!((keg.feet().x - 3.0).abs() < 0.1, "x {}", keg.feet().x);
-    }
-
-    #[test]
-    fn a_keg_lights_its_fuse_within_3_blocks_and_stands_still() {
-        let (mut keg, player, mut rng) = lit_keg();
-        let feet = keg.feet();
-        for _ in 0..30 {
-            assert_eq!(keg.step(Some(&player), &mut rng, DT, ground), None);
-        }
-        assert!(
-            horizontal(keg.feet() - feet).length() < 1e-4,
-            "{}",
-            keg.feet()
-        );
-        // 脸朝着玩家（+Z）。
-        assert!(heading(keg.yaw).dot(Vec3::Z) > 0.99);
-    }
-
-    #[test]
-    fn a_keg_does_not_light_its_fuse_for_a_player_3_5_blocks_away() {
-        let mut keg = keg_at(0.5, 0.5);
-        // 中心距离 √(3.5² + 0.3²) ≈ 3.51。
-        let player = player_at(0.5, 4.0);
-        keg.step(Some(&player), &mut Rng::new(1), DT, ground);
-        assert_eq!(keg.fuse, None);
-        assert!(keg.feet().z > 0.52, "{}", keg.feet());
-    }
-
-    #[test]
-    fn a_lit_keg_explodes_after_1_5_seconds() {
-        let (mut keg, player, mut rng) = lit_keg();
-        let blows = steps_until_it_blows(&mut keg, &player, &mut rng, 93);
-        assert_eq!(blows.len(), 1, "{blows:?}");
-        // 87 步是 1.45 秒，93 步是 1.55 秒。
-        assert!(blows[0] > 87, "{blows:?}");
-    }
-
-    #[test]
-    fn the_fuse_goes_out_when_the_player_is_beyond_7_and_the_keg_chases_again() {
-        let (mut keg, player, mut rng) = lit_keg();
-        for _ in 0..30 {
-            keg.step(Some(&player), &mut rng, DT, ground);
-        }
-        let before = keg.feet();
-        keg.step(Some(&player_at(0.5, 8.5)), &mut rng, DT, ground);
-        assert_eq!(keg.fuse, None);
-        assert!(
-            keg.feet().z > before.z + 0.02,
-            "{} -> {}",
-            before,
-            keg.feet()
-        );
-        // 玩家又回到身边：重新点燃，计时从 0 开始。
-        keg.step(Some(&player), &mut rng, DT, ground);
-        assert_eq!(keg.fuse, Some(0.0));
-        assert!(steps_until_it_blows(&mut keg, &player, &mut rng, 87).is_empty());
-    }
-
-    #[test]
-    fn a_burning_keg_keeps_burning_while_the_player_is_between_3_and_7() {
-        let (mut keg, _, mut rng) = lit_keg();
-        // 中心距离 ≈ 5.5。
-        let player = player_at(0.5, 6.0);
-        assert_eq!(
-            steps_until_it_blows(&mut keg, &player, &mut rng, 93).len(),
-            1
-        );
     }
 
     #[test]
@@ -1847,20 +796,6 @@ mod tests {
         strike(&mut keg, Vec3::NEG_Z);
         assert_eq!(strike(&mut keg, Vec3::NEG_Z), 0);
         assert!(steps_until_it_blows(&mut keg, &player, &mut rng, 120).is_empty());
-    }
-
-    #[test]
-    fn a_keg_never_hits_the_player_in_melee() {
-        let mut rng = Rng::new(1);
-        let mut keg = keg_at(0.5, 0.5);
-        let player = player_at(0.5, 0.9);
-        // 引信会点着、1.5 秒后爆炸：只看前 80 步。
-        for _ in 0..80 {
-            assert_ne!(
-                keg.step(Some(&player), &mut rng, DT, ground),
-                Some(Act::Hit)
-            );
-        }
     }
 
     #[test]
@@ -1887,16 +822,6 @@ mod tests {
     /// 挥剑的眼睛：地面 64 上方 0.8 格，正好对着泥巴人的身体（64..65.6），
     /// 也不在方块 y = 64..65 的边界上。
     const EYE: Vec3 = Vec3::new(0.5, 64.8, 0.5);
-
-    /// 只有 `list` 这些怪物，编号按顺序从 0 起（和 `Mobs::add` 一样不重复）。
-    fn mobs_with(list: Vec<Mob>) -> Mobs {
-        let mut mobs = Mobs::new(1, Monsters::hills());
-        for mob in list {
-            let id = mobs.next_id();
-            mobs.list.push(Mob { id, ..mob });
-        }
-        mobs
-    }
 
     /// 0 号从 `EYE` 沿 −Z 平视，用一把冷却好了的剑挥一下。
     fn swing_at(mobs: &mut Mobs, reach: f32) -> Swing {
@@ -2360,7 +1285,6 @@ mod tests {
 
     // ---- 所有怪物（Mobs）----
 
-    const SEED: u32 = 2026;
     const STILL: MoveInput = MoveInput {
         forward: 0.0,
         right: 0.0,
@@ -2368,24 +1292,50 @@ mod tests {
         run: false,
     };
 
-    /// 有网格的区块是 −3..=3（方块 x、z 在 −48..64）。
-    fn world() -> World {
-        World::generate(crate::maps::hills_with_seed(SEED), IVec2::ZERO, 3)
-    }
-
-    fn player_at_spawn(world: &World) -> Player {
-        Player::new(spawn_point(world, 0).unwrap())
-    }
-
-    fn flying_player(world: &World) -> Player {
-        let mut player = player_at_spawn(world);
-        crate::player::toggle_mode(&mut player, world);
-        player
-    }
-
-    /// 离玩家脚底 `offset` 的泥巴人。
-    fn mudling_near(player: &Player, offset: Vec3) -> Mob {
-        Mob::new(MobKind::Mudling, player.feet() + offset)
+    /// 拆开 `mobs/mod.rs` 之前钉住的一分钟（整理第二批）：同一个种子、同一个世界、出生点上站着不动的一个人，
+    /// 身边一开始有三种怪各一只，
+    /// 60 秒里发生的每件事（先后、位置、伤害）和最后每只怪物在哪儿，都要和拆之前一模一样。
+    /// 随机数抽取的先后、一步里谁先谁后、浮点运算的顺序，只要变了一点，指纹就对不上。
+    #[test]
+    fn a_seeded_minute_on_the_hills_keeps_its_history() {
+        let world = world();
+        let mut player = player_at_spawn(&world);
+        let mut mobs = Mobs::new(7, Monsters::hills());
+        // 一开始就在身边放三种怪各一只：贴身打、引信和爆炸、吐孢子球都会发生。
+        let feet = player.feet();
+        mobs.add(MobKind::Mudling, feet + Vec3::new(0.0, 0.0, 3.0));
+        mobs.add(MobKind::Keg, feet + Vec3::new(0.0, 0.0, -4.0));
+        mobs.add(MobKind::Mushroom, feet + Vec3::new(-10.0, 0.0, 0.0));
+        let mut history = String::new();
+        for step in 0..60 * 60 {
+            let events = mobs.update(&world, &[Target::of(0, &player)], DT);
+            apply_hurts(&events, 0, &mut player);
+            for event in events {
+                history.push_str(&format!("{step} {event:?}\n"));
+            }
+        }
+        for mob in &mobs.list {
+            history.push_str(&format!("{:?} {:?}\n", mob.kind, mob.feet()));
+        }
+        // FNV-1a：把整段历史压成一个数，测试里只写这一个数。
+        let fingerprint = history
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let count = |name: &str| history.lines().filter(|line| line.contains(name)).count();
+        assert_eq!(
+            (
+                count("Hurt {"),
+                count("Lit("),
+                count("Exploded("),
+                count("Spat("),
+                mobs.list.len(),
+                fingerprint,
+            ),
+            (80, 1, 1, 20, 10, 10324076945264920768),
+            "{history}"
+        );
     }
 
     // ---- 爆炸 ----
@@ -2619,93 +1569,6 @@ mod tests {
         assert!(mobs.vertices(1.0).is_empty());
     }
 
-    fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
-        horizontal(a - b).length()
-    }
-
-    #[test]
-    fn a_spawn_column_needs_natural_ground_and_room_for_the_body() {
-        let mut world = world();
-        let spawn = spawn_point(&world, 0).unwrap();
-        assert_eq!(spawn_feet(&world, 0, 0), Some(spawn));
-
-        // 玩家盖的木板上不生成。
-        let top = spawn.as_ivec3() - IVec3::Y;
-        let above = spawn.as_ivec3();
-        world.set_block(above, Block::Planks).unwrap();
-        assert_eq!(spawn_feet(&world, 0, 0), None);
-        world.set_block(above, Block::Air).unwrap();
-
-        // 树上（最高的是树叶）不生成。
-        world.set_block(top, Block::Leaves).unwrap();
-        assert_eq!(spawn_feet(&world, 0, 0), None);
-    }
-
-    /// 硬石（M12a，地图上的墙、柱子）不算天然的地面：墙头上不乱出怪。
-    #[test]
-    fn nothing_spawns_on_hardstone() {
-        let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
-        builder.set(IVec3::new(0, 60, 0), Block::Hardstone);
-        let map = crate::maps::test_map(builder, IVec2::ZERO);
-        let world = World::generate(std::sync::Arc::new(map), IVec2::ZERO, 1);
-        assert_eq!(spawn_feet(&world, 0, 0), None);
-        assert!(spawn_feet(&world, 1, 0).is_some());
-    }
-
-    #[test]
-    fn no_spawn_spot_in_an_unloaded_column() {
-        assert_eq!(spawn_feet(&world(), 1000, 0), None);
-    }
-
-    #[test]
-    fn spawn_spots_are_20_to_36_blocks_away() {
-        let world = world();
-        let around = spawn_point(&world, 0).unwrap();
-        let mut rng = Rng::new(7);
-        let spots: Vec<Vec3> = (0..200)
-            .filter_map(|_| spawn_spot(&world, around, &mut rng))
-            .collect();
-        assert!(spots.len() >= 20, "only {} spots", spots.len());
-        for spot in spots {
-            // 取整到列中心，最多偏 √2/2 ≈ 0.71。
-            let distance = horizontal_distance(spot, around);
-            assert!((19.2..36.8).contains(&distance), "{distance}");
-        }
-    }
-
-    #[test]
-    fn mobs_appear_at_most_one_per_2_seconds_up_to_10() {
-        let world = world();
-        let mut player = flying_player(&world);
-        let mut mobs = Mobs::new(1, Monsters::hills());
-        let (mut last_spawn, mut previous, mut peak) = (None::<usize>, 0, 0);
-        let mut closest = usize::MAX;
-        for i in 0..120 * 60 {
-            step_alone(&mut mobs, &world, &mut player);
-            let count = mobs.count();
-            assert!(count <= 10, "{count} mobs");
-            if i < 119 {
-                assert_eq!(count, 0, "step {i}");
-            }
-            if count > previous {
-                assert_eq!(count, previous + 1, "step {i}");
-                if let Some(last) = last_spawn {
-                    assert!(i - last >= 119, "spawns at {last} and {i}");
-                    closest = closest.min(i - last);
-                }
-                last_spawn = Some(i);
-            }
-            peak = peak.max(count);
-            previous = count;
-        }
-        assert_eq!(peak, 10, "the cap is never reached");
-        // 有连着两次都找到生成点的时候：最近的两次只隔 2 秒。
-        assert!(
-            closest <= 121,
-            "the closest two spawns are {closest} steps apart"
-        );
-    }
-
     #[test]
     fn toggling_off_removes_every_mob_and_stops_spawning() {
         let world = world();
@@ -2739,41 +1602,12 @@ mod tests {
     }
 
     #[test]
-    fn mobs_beyond_80_blocks_disappear() {
-        let world = world();
-        // 玩家在 x ≈ −40：+81 和 +60 两处都有网格，只有距离不同。
-        let mut player = Player::new(Vec3::new(-39.5, 80.0, 0.5));
-        let mut mobs = Mobs::new(1, Monsters::hills());
-        let far = mudling_near(&player, Vec3::X * 81.0);
-        let near = mudling_near(&player, Vec3::X * 60.0);
-        assert!(world.is_meshed(far.body.chunk()) && world.is_meshed(near.body.chunk()));
-        mobs.list.push(far);
-        mobs.list.push(near);
-        step_alone(&mut mobs, &world, &mut player);
-        assert_eq!(mobs.count(), 1);
-        let left = &mobs.list[0];
-        assert!((horizontal_distance(left.feet(), player.feet()) - 60.0).abs() < 1.0);
-    }
-
-    #[test]
     fn every_mob_is_drawn_into_one_vertex_list() {
         let mut mobs = Mobs::new(1, Monsters::hills());
         assert!(mobs.vertices(0.5).is_empty());
         mobs.list.push(mudling_at(0.5, 0.5));
         mobs.list.push(mudling_at(5.5, 0.5));
         assert_eq!(mobs.vertices(0.5).len(), 2 * model::MAX_VERTICES_PER_MOB);
-    }
-
-    #[test]
-    fn mobs_in_unloaded_chunks_disappear_even_when_close() {
-        let world = world();
-        let mut player = player_at_spawn(&world);
-        let mut mobs = Mobs::new(1, Monsters::hills());
-        // x = 70 在区块 4：有数据，没有网格；离玩家不到 80 格。
-        mobs.list
-            .push(Mob::new(MobKind::Mudling, Vec3::new(70.5, 80.0, 0.5)));
-        step_alone(&mut mobs, &world, &mut player);
-        assert_eq!(mobs.count(), 0);
     }
 
     // ---- 好几个人（M11c）----
@@ -2843,59 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn each_player_gets_mobs_spawned_around_them() {
-        let mut world = World::new(crate::maps::hills_with_seed(SEED));
-        let far_chunk = IVec2::new(18, 0);
-        crate::world::loader::load_around(&mut world, &[IVec2::ZERO, far_chunk], 3);
-        let feet_at = |x: i32, z: i32| {
-            let y = world.highest_solid(x, z).unwrap();
-            Vec3::new(x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5)
-        };
-        // 两个人都在飞：不追不打，只看生成。
-        let players = [0, 1].map(|id| Target {
-            vulnerable: false,
-            ..walker(id, feet_at(id as i32 * 296, 8))
-        });
-        let mut mobs = Mobs::new(1, Monsters::hills());
-        for _ in 0..60 * 60 {
-            mobs.update(&world, &players, DT);
-        }
-        for player in &players {
-            let near = mobs
-                .list
-                .iter()
-                .filter(|mob| horizontal_distance(mob.feet(), player.feet) <= 80.0)
-                .count();
-            assert!(near > 0, "no mob around player {}", player.id);
-        }
-    }
-
-    #[test]
-    fn a_spawn_spot_near_another_player_is_skipped() {
-        let me = walker(0, Vec3::ZERO);
-        let other = walker(1, Vec3::new(30.0, 0.0, 0.0));
-        let players = [me, other];
-        assert!(clear_of_others(Vec3::new(-25.0, 0.0, 0.0), &me, &players));
-        // 离 1 号只有 5 格。
-        assert!(!clear_of_others(Vec3::new(25.0, 0.0, 0.0), &me, &players));
-        // 离自己近一点（取整到列中心）不算：只看别人。
-        assert!(clear_of_others(Vec3::new(-19.6, 0.0, 0.0), &me, &players));
-    }
-
-    #[test]
-    fn mobs_far_from_one_player_stay_near_another() {
-        let world = world();
-        let one = Player::new(Vec3::new(-39.5, 80.0, 0.5));
-        let far = mudling_near(&one, Vec3::X * 81.0);
-        let mut mobs = mobs_with(vec![far]);
-        let other = walker(1, Vec3::new(50.5, 80.0, 0.5));
-        mobs.update(&world, &[Target::of(0, &one), other], DT);
-        assert_eq!(mobs.count(), 1);
-        mobs.update(&world, &[Target::of(0, &one)], DT);
-        assert_eq!(mobs.count(), 0);
-    }
-
-    #[test]
     fn a_respawning_player_clears_mobs_near_them_only() {
         let world = world();
         let spawn = spawn_point(&world, 0).unwrap();
@@ -2919,181 +1700,6 @@ mod tests {
     }
 
     // ---- 地图里的怪物（M12a）----
-
-    /// 平地（地面 y = 60，脚站在 61），有网格的区块是 −3..=3（方块 x、z 在 −48..64）。
-    fn flat_world() -> World {
-        let map = crate::maps::test_map(
-            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
-            IVec2::ZERO,
-        );
-        World::generate(std::sync::Arc::new(map), IVec2::ZERO, 3)
-    }
-
-    /// (10, 0) 这一列的刷怪点：每 `every` 秒、最多 `max_alive` 个火药桶，`wake` 格以内有人就醒着。
-    fn keg_nest(every: f32, max_alive: usize, wake: f32) -> Nest {
-        Nest {
-            column: IVec2::new(10, 0),
-            weights: Weights::only(MobKind::Keg),
-            max_alive,
-            every,
-            wake,
-        }
-    }
-
-    /// 只有这些刷怪点、不乱出怪的怪物。
-    fn nest_mobs(nests: Vec<Nest>) -> Mobs {
-        Mobs::new(
-            1,
-            Monsters {
-                nests,
-                ..Monsters::none()
-            },
-        )
-    }
-
-    /// 飞着的人：活着（叫得醒刷怪点），但不能被打，怪物不追他（不会被火药桶炸掉）。
-    fn flyer(feet: Vec3) -> Target {
-        Target {
-            vulnerable: false,
-            ..walker(0, feet)
-        }
-    }
-
-    /// 走 `seconds` 秒，`players` 站着不动。
-    fn run(mobs: &mut Mobs, world: &World, players: &[Target], seconds: f32) {
-        for _ in 0..(seconds / DT).round() as usize {
-            mobs.update(world, players, DT);
-        }
-    }
-
-    const ORIGIN: Vec3 = Vec3::new(0.5, 61.0, 0.5);
-
-    #[test]
-    fn no_roaming_means_no_random_spawns() {
-        let world = flat_world();
-        let mut mobs = Mobs::new(1, Monsters::none());
-        run(&mut mobs, &world, &[walker(0, ORIGIN)], 60.0);
-        assert_eq!(mobs.count(), 0);
-    }
-
-    #[test]
-    fn a_nest_spawns_after_every_seconds_while_awake() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(3.0, 5, 20.0)]);
-        let players = [flyer(ORIGIN)];
-        run(&mut mobs, &world, &players, 2.95);
-        assert_eq!(mobs.count(), 0);
-        run(&mut mobs, &world, &players, 0.1);
-        assert_eq!(mobs.count(), 1);
-        let mob = &mobs.list[0];
-        assert_eq!(mob.kind, MobKind::Keg);
-        assert_eq!(mob.nest, Some(0));
-        assert!(
-            mob.feet().distance(Vec3::new(10.5, 61.0, 0.5)) < 0.1,
-            "{}",
-            mob.feet()
-        );
-    }
-
-    /// 睡着时不计时，醒来以后重新数 `every` 秒：先醒 2 秒、再睡 10 秒，回来以后还要等满 3 秒。
-    #[test]
-    fn a_sleeping_nest_does_not_count_time() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(3.0, 5, 20.0)]);
-        let players = [flyer(ORIGIN)];
-        run(&mut mobs, &world, &players, 2.0);
-        run(
-            &mut mobs,
-            &world,
-            &[flyer(Vec3::new(40.5, 61.0, 0.5))],
-            10.0,
-        );
-        assert_eq!(mobs.count(), 0);
-        run(&mut mobs, &world, &players, 2.9);
-        assert_eq!(mobs.count(), 0);
-        run(&mut mobs, &world, &players, 0.2);
-        assert_eq!(mobs.count(), 1);
-    }
-
-    #[test]
-    fn a_nest_keeps_at_most_max_alive() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(1.0, 2, 20.0)]);
-        run(&mut mobs, &world, &[flyer(ORIGIN)], 20.0);
-        assert_eq!(mobs.count(), 2);
-        assert!(mobs.list.iter().all(|mob| mob.nest == Some(0)));
-    }
-
-    #[test]
-    fn a_nest_does_not_spawn_next_to_a_player() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(1.0, 5, 20.0)]);
-        run(
-            &mut mobs,
-            &world,
-            &[flyer(Vec3::new(13.5, 61.0, 0.5))],
-            10.0,
-        );
-        assert_eq!(mobs.count(), 0);
-    }
-
-    #[test]
-    fn a_nest_waits_for_its_chunk() {
-        let world = flat_world();
-        let far = Nest {
-            column: IVec2::new(200, 0),
-            ..keg_nest(1.0, 5, 20.0)
-        };
-        let mut mobs = nest_mobs(vec![far]);
-        run(
-            &mut mobs,
-            &world,
-            &[flyer(Vec3::new(190.5, 61.0, 0.5))],
-            10.0,
-        );
-        assert_eq!(mobs.count(), 0);
-    }
-
-    #[test]
-    fn nests_are_quiet_while_mobs_are_off() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(1.0, 5, 20.0)]);
-        mobs.toggle();
-        run(&mut mobs, &world, &[flyer(ORIGIN)], 10.0);
-        assert_eq!(mobs.count(), 0);
-    }
-
-    #[test]
-    fn a_dead_player_does_not_wake_a_nest() {
-        let world = flat_world();
-        let mut mobs = nest_mobs(vec![keg_nest(1.0, 5, 20.0)]);
-        let dead = Target {
-            alive: false,
-            vulnerable: false,
-            ..walker(0, ORIGIN)
-        };
-        run(&mut mobs, &world, &[dead], 10.0);
-        assert_eq!(mobs.count(), 0);
-    }
-
-    /// 刷怪点出的怪冲着人来：`wake` 是 40 时，30 格外的人也追；普通的怪 30 格外不理。
-    #[test]
-    fn a_nest_mob_chases_from_the_nest_wake_distance() {
-        let world = flat_world();
-        let player = walker(0, Vec3::new(-20.5, 61.0, 0.5));
-        let mudlings = Nest {
-            weights: Weights::only(MobKind::Mudling),
-            ..keg_nest(1.0, 1, 40.0)
-        };
-        let mut mobs = nest_mobs(vec![mudlings]);
-        run(&mut mobs, &world, &[player], 1.1);
-        assert_eq!(mobs.count(), 1);
-        assert!(mobs.list[0].is_chasing());
-
-        let mut plain = mobs_with(vec![Mob::new(MobKind::Mudling, Vec3::new(10.5, 61.0, 0.5))]);
-        plain.update(&world, &[player], DT);
-        assert!(!plain.list[0].is_chasing());
-    }
 
     /// 地图定复活时清掉多远的怪：6 格时，3 格外的清掉，10 格外的留着。
     #[test]
@@ -3120,25 +1726,6 @@ mod tests {
         mobs.update(&world, &[player], DT);
         assert_eq!(mobs.count(), 1);
         assert!(horizontal_distance(mobs.list[0].feet(), ORIGIN) > 9.0);
-    }
-
-    /// 城堡（M12a 复查）：有人站在院子正中间时，泥巴人从南边的门洞走进院子
-    /// （怪不寻路：门洞正南的刷怪点出泥巴人，直着走过来正好穿过门洞）。
-    #[test]
-    fn castle_mudlings_come_in_through_the_gate() {
-        let castle = (crate::maps::find("castle").unwrap().build)();
-        let mut mobs = Mobs::new(1, castle.monsters.clone());
-        let world = World::generate(std::sync::Arc::new(castle), IVec2::ZERO, 3);
-        let player = walker(0, Vec3::new(0.5, 61.0, 0.5));
-        let mut inside = false;
-        for _ in 0..(40.0 / DT) as usize {
-            mobs.update(&world, &[player], DT);
-            inside |= mobs.list.iter().any(|mob| {
-                let feet = mob.feet();
-                mob.kind == MobKind::Mudling && feet.x.abs() < 11.0 && feet.z.abs() < 11.0
-            });
-        }
-        assert!(inside, "no mudling got into the courtyard");
     }
 
     // ---- 编号和"怪物的样子"（M11c）----

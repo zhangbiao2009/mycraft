@@ -82,7 +82,7 @@ use crate::world::block::Face;
 use crate::world::mesher::{QUAD_TRIANGLES, face_corners, face_shade};
 
 mod figure;
-pub use figure::{Figure, Held, JACKETS, figure_vertices, hand_vertices};
+pub use figure::{Figure, JACKETS, figure_vertices, hand_vertices};
 
 /// 一个长方体的顶点数：6 个面 × 2 个三角形 × 3 个顶点。
 pub(super) const BOX_VERTICES: usize = 36;
@@ -175,7 +175,7 @@ pub const ARROW_VERTICES: usize = ARROW_BOXES * BOX_VERTICES;
 
 /// 爆炸处的立方体：橙黄色 sRGB (255, 190, 40)，不变暗；0.25 秒内边长从 1 格涨到 4 格，然后消失。
 const BLAST_ORANGE: [f32; 3] = [1.0, 0.515, 0.021];
-pub(super) const BLAST_TIME: f32 = 0.25;
+pub(crate) const BLAST_TIME: f32 = 0.25;
 const BLAST_GROWTH: f32 = 3.0;
 
 /// 被砍中时变红：颜色和纯红各取一半（再按面的朝向变暗）。
@@ -208,7 +208,7 @@ pub struct EntityVertex {
 /// 画一个怪物需要知道的全部：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）、
 /// 是不是红的（刚挨了一剑）、倒下了多少（0 站着，1 躺平）、
 /// 是不是白的（火药桶的引信烧着时一闪一闪）、放大了多少倍（火药桶快爆炸时变大）。
-pub(super) struct Pose {
+pub(crate) struct Pose {
     pub kind: MobKind,
     pub feet: Vec3,
     pub yaw: f32,
@@ -531,7 +531,7 @@ pub fn arrow_vertices(tip: Vec3, dir: Vec3, out: &mut Vec<EntityVertex>) {
 }
 
 /// 把一个怪物的所有长方体加到 `out` 后面（世界坐标）。
-pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
+pub(crate) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
     let parts = match pose.kind {
         MobKind::Mudling => mudling(pose.swing),
         MobKind::Keg => keg(pose.swing),
@@ -561,12 +561,12 @@ pub(super) fn mob_vertices(pose: &Pose, out: &mut Vec<EntityVertex>) {
 
 /// 一个孢子球的 36 个顶点：`center` 处的发光粉紫色小方块，边长 0.3。
 /// 画的大小和打中玩家时用的半径（`spore::RADIUS`）是同一个数，看起来擦到了就是打中了。
-pub(super) fn spore_vertices(center: Vec3, out: &mut Vec<EntityVertex>) {
+pub(crate) fn spore_vertices(center: Vec3, out: &mut Vec<EntityVertex>) {
     glowing_cube(center, SPORE_RADIUS, SPORE, out);
 }
 
 /// 爆炸过了 `age` 秒时，`center` 处那个橙黄色立方体的 36 个顶点。
-pub(super) fn blast_vertices(center: Vec3, age: f32, out: &mut Vec<EntityVertex>) {
+pub(crate) fn blast_vertices(center: Vec3, age: f32, out: &mut Vec<EntityVertex>) {
     let half = (1.0 + BLAST_GROWTH * (age / BLAST_TIME).min(1.0)) / 2.0;
     glowing_cube(center, half, BLAST_ORANGE, out);
 }

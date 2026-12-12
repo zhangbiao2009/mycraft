@@ -47,8 +47,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::combat::draw_from_net;
 use crate::goal::Score;
-use crate::mobs::model::Held;
 use crate::mobs::{MobsFrame, Strike};
+use crate::player::PlayerState;
 use crate::pvp::PlayerHit;
 use crate::world::BlockChange;
 
@@ -66,29 +66,6 @@ use crate::world::BlockChange;
 pub const NET_VERSION: u32 = 10;
 /// 一条消息的内容最多多少字节。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-
-/// 一个人此刻的样子：每个人每秒报 20 次（见 spec「报状态」）。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PlayerState {
-    /// 脚底的中心（世界坐标）。
-    pub feet: Vec3,
-    /// 朝向和抬头低头（弧度，和 `Camera` 一样）。
-    pub yaw: f32,
-    pub pitch: f32,
-    /// 一共走过的水平距离（格）：别的电脑用它算手脚摆到哪儿（`limb_swing`）。
-    pub walked: f32,
-    /// 手里拿着什么、挥到哪儿或者拉了多少。
-    pub held: Held,
-    /// 还活着没有（M11c）：主机看他是不是刚复活（上一步还死着、这一步活了），
-    /// 是就清掉他复活点附近的怪物。
-    pub alive: bool,
-    /// 能不能挨打（M11c，见 `Player::vulnerable`）：活着、并且在行走。死了、在飞的人怪物不追、不打。
-    pub vulnerable: bool,
-    /// 站没站在地上（M11e）：别的电脑按它和走过的距离放他的脚步声（规则和自己的一样，`sound::footstep`）。
-    pub on_ground: bool,
-    /// 还剩多少点血（M11e）：别的电脑看它少了，就在他那里"哎"一声（`sound::hurt_sound`）。
-    pub health: u32,
-}
 
 /// 一批方块改动（见 spec「方块（M11b）」）。两个方向都用它：加入的一方说"我想这样改"，
 /// 主机说"我这样改了"。
@@ -270,7 +247,7 @@ fn bad_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::Hit;
+    use crate::combat::{Held, Hit};
     use crate::goal::{Outcome, Score};
     use crate::mobs::{Event, MobKind, MobState, MobsFrame};
     use crate::world::block::Block;

@@ -24,8 +24,8 @@
 use glam::{IVec2, IVec3};
 
 use crate::goal::Goal;
-use crate::maps::{Builder, Map, Monsters, Nest, Terrain, Weights, mark_nest};
-use crate::mobs::MobKind;
+use crate::maps::{Builder, Map, Terrain, mark_nest};
+use crate::mobs::{MobKind, Monsters, Nest, Weights};
 use crate::world::block::Block;
 
 pub const ID: &str = "castle";

@@ -8,9 +8,11 @@ import re
 import sys
 from collections import defaultdict
 
-# 只看非测试代码：这个项目的测试一律写在文件末尾的 #[cfg(test)] mod tests 里，
-# 所以"第一个 #[cfg(test)] 之前"就是正式代码。结构好不好看的是正式代码，测试多是好事，不算进"太大"。
+# 只看非测试代码：这个项目的测试一律写在文件末尾的 #[cfg(test)] mod tests { ... } 里，
+# 所以"第一个这样的测试模块之前"就是正式代码；整个文件只给测试用的（开头写着 #![cfg(test)]，
+# 比如 mobs/testing.rs）全算测试。结构好不好看的是正式代码，测试多是好事，不算进"太大"。
 TEST_MARK = "#[cfg(test)]"
+TEST_FILE = "#![cfg(test)]"
 LONG_FN = 60  # 超过这么多行的函数列出来：长函数往往一个函数里做了好几件事
 # 这些外部库连着窗口、显卡、声卡、网络和线程。纯逻辑模块用了它们，就说明规则和"接线"混在一起了
 OUTSIDE = ["winit", "wgpu", "cpal", "std::net", "std::thread"]
@@ -34,7 +36,7 @@ def touches(text, outside):
 
 
 def module_of(rel):
-    """src 下的相对路径 → 顶层模块名：net/link.rs → net，app.rs → app。"""
+    """src 下的相对路径 → 顶层模块名：net/link.rs → net，app/frame.rs → app，main.rs → main。"""
     parts = rel.split(os.sep)
     return parts[0][:-3] if len(parts) == 1 else parts[0]
 
@@ -99,10 +101,13 @@ def main():
     rows, uses, outside, fns = [], defaultdict(set), defaultdict(set), []
     for rel in files:
         lines = open(os.path.join(src, rel), encoding="utf-8").read().splitlines()
-        # 测试区从"#[cfg(test)] 下一行就是 mod"开始；只管一行 use 或一个函数的 #[cfg(test)] 不算
+        # 测试区从"#[cfg(test)] 下一行就是 mod 名字 {"开始；只管一行 use、一个函数的 #[cfg(test)] 不算，
+        # 声明一个只给测试用的文件（#[cfg(test)] mod testing;）也不算：那个文件自己开头有 #![cfg(test)]
         cut = next((i for i, l in enumerate(lines)
                     if l.startswith(TEST_MARK) and i + 1 < len(lines)
-                    and re.match(r"(pub(\([^)]*\))?\s+)?mod\s", lines[i + 1])), len(lines))
+                    and re.match(r"(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[i + 1])), len(lines))
+        if TEST_FILE in (l.strip() for l in lines):
+            cut = 0
         code, tests = lines[:cut], lines[cut:]
         comments = sum(1 for l in code if l.strip().startswith("//"))
         n_tests = sum(1 for l in tests if l.strip() == "#[test]")

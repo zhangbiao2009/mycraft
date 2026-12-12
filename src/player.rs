@@ -25,10 +25,12 @@
 //! （见 `request_respawn`、`update`）。
 
 use glam::{IVec2, IVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::body::{Body, is_solid_for_collision};
 use crate::camera::heading;
 use crate::collision::{Aabb, overlaps_solid};
+use crate::combat::Held;
 use crate::health::{Health, fall_damage};
 use crate::raycast::{RayHit, raycast};
 use crate::world::World;
@@ -469,6 +471,29 @@ pub fn place_target(world: &World, hit: RayHit, bodies: &[Aabb]) -> Result<IVec3
         Some(Block::Air) => Ok(pos),
         Some(_) => Err(PlaceError::Occupied),
     }
+}
+
+/// 一个人此刻的样子：每个人每秒报 20 次（见 spec「报状态」）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayerState {
+    /// 脚底的中心（世界坐标）。
+    pub feet: Vec3,
+    /// 朝向和抬头低头（弧度，和 `Camera` 一样）。
+    pub yaw: f32,
+    pub pitch: f32,
+    /// 一共走过的水平距离（格）：别的电脑用它算手脚摆到哪儿（`limb_swing`）。
+    pub walked: f32,
+    /// 手里拿着什么、挥到哪儿或者拉了多少。
+    pub held: Held,
+    /// 还活着没有（M11c）：主机看他是不是刚复活（上一步还死着、这一步活了），
+    /// 是就清掉他复活点附近的怪物。
+    pub alive: bool,
+    /// 能不能挨打（M11c，见 `Player::vulnerable`）：活着、并且在行走。死了、在飞的人怪物不追、不打。
+    pub vulnerable: bool,
+    /// 站没站在地上（M11e）：别的电脑按它和走过的距离放他的脚步声（规则和自己的一样，`sound::footstep`）。
+    pub on_ground: bool,
+    /// 还剩多少点血（M11e）：别的电脑看它少了，就在他那里"哎"一声（`sound::hurt_sound`）。
+    pub health: u32,
 }
 
 #[cfg(test)]

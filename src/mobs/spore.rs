@@ -137,9 +137,8 @@ impl Spore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::testing::{DT, ground};
     use crate::player::Player;
-
-    const DT: f32 = crate::timestep::PHYSICS_DT;
 
     /// 一直飞，直到不是 `Flying`（或者飞满 `steps` 步）：返回最后的结果。
     fn fly_until(
@@ -160,11 +159,6 @@ mod tests {
 
     fn nothing(_: IVec3) -> bool {
         false
-    }
-
-    /// 地面顶面在 y = 64。
-    fn ground(p: IVec3) -> bool {
-        p.y <= 63
     }
 
     /// 脚底在 (6.5, 64, 0.5) 的玩家的碰撞盒。

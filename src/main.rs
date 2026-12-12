@@ -39,9 +39,7 @@ use std::sync::Arc;
 
 use winit::event_loop::EventLoop;
 
-use crate::launch::Launcher;
-use crate::net::{Mode, Session, Start};
-use crate::save::Opened;
+use crate::launch::{Launcher, Mode};
 use crate::watchdog::Heartbeat;
 
 fn main() -> Result<(), winit::error::EventLoopError> {
@@ -51,7 +49,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     let heartbeat = Arc::new(Heartbeat::default());
     watchdog::spawn(heartbeat.clone(), log_file);
     // 参数写错退出码是 2，当不了主机、加入不了是 1（原因写在日志里）。
-    let start = match net::parse_args(std::env::args().skip(1)) {
+    let start = match launch::parse_args(std::env::args().skip(1)) {
         Ok(start) => start,
         Err(usage) => {
             log::error!("{usage}");
@@ -63,38 +61,18 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     let mut launcher = if start.needs_menu() {
         Launcher::menu(heartbeat, start.mode == Mode::Host)
     } else {
-        match start_session(start) {
+        match launch::start_session(start) {
             Ok((session, save)) => Launcher::playing(app::App::new(heartbeat, session, save)),
             Err(code) => std::process::exit(code),
         }
     };
 
     // 事件循环：操作系统把键盘、鼠标、窗口变化等事件放进队列，
-    // winit 逐个取出来，调用 `Launcher`（选好地图以后是 `App`）上对应的方法。程序运行期间一直待在这个循环里。
+    // winit 逐个取出来，调用 `Launcher` 上对应的方法（选好地图以后它转给 `App`）。程序运行期间一直待在这个循环里。
     let event_loop = EventLoop::new()?;
     event_loop.run_app(&mut launcher)?;
     if let Some(code) = launcher.exit_code() {
         std::process::exit(code);
     }
     Ok(())
-}
-
-/// 不用选地图时按启动参数开始：带着 `--map` 一个人玩、当主机（还要读这张地图的存档，M12b，
-/// `--new` 时从头开始），或者找到主机加入（玩主机的世界，没有存档：`None`）。
-/// 失败时日志写明原因，返回退出码。
-fn start_session(start: Start) -> Result<(Session, Option<Opened>), i32> {
-    match start.mode {
-        Mode::Join(target) => {
-            let session = Session::join(target).map_err(|err| {
-                log::error!("{err}");
-                1
-            })?;
-            Ok((session, None))
-        }
-        mode => {
-            let map = Arc::new((start.map.unwrap_or(&maps::MAPS[0]).build)());
-            let (session, opened) = launch::begin(map, mode == Mode::Host, start.new)?;
-            Ok((session, Some(opened)))
-        }
-    }
 }

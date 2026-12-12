@@ -1,6 +1,6 @@
 //! 调试用的开关和统计信息。
 //!
-//! 这里只放状态和计算，不碰 wgpu / winit：按键怎么改开关在 `app.rs` 里，
+//! 这里只放状态和计算，不碰 wgpu / winit：按键怎么改开关在 app/input.rs 里，
 //! 开关怎么影响画面在 `renderer` 里。
 
 use glam::Vec3;

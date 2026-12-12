@@ -221,7 +221,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maps::{Builder, Monsters, Terrain};
+    use crate::maps::{Builder, Terrain};
+    use crate::mobs::Monsters;
 
     /// 一行最多几个字符：真的地图和很长的介绍都不超过（最长的是有存档的一行，69 个）。
     const MENU_WIDTH: usize = 72;

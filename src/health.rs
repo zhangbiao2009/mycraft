@@ -44,7 +44,7 @@ const REGEN_INTERVAL: f32 = 1.0;
 /// 正挥着剑被打死时，手还在连点，不能一下就跳过死亡画面。
 const RESPAWN_DELAY: f32 = 1.0;
 /// 死亡画面上鼠标的左键一亮一暗的周期，单位：秒。前一半亮，后一半暗
-/// （和火药桶闪白的写法一样，见 mobs/mod.rs 的 `FLASH_PERIOD`）。
+/// （和火药桶闪白的写法一样，见 mobs/mob.rs 的 `FLASH_PERIOD`）。
 const BLINK_PERIOD: f32 = 1.0;
 /// 落差不超过这么多格就不掉血。
 const SAFE_FALL: f32 = 3.0;

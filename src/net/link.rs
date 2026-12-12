@@ -194,8 +194,9 @@ fn write_loop<Out: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::model::Held;
-    use crate::net::protocol::{PlayerState, Refusal, ToGuest, ToHost};
+    use crate::combat::Held;
+    use crate::net::protocol::{Refusal, ToGuest, ToHost};
+    use crate::player::PlayerState;
     use glam::Vec3;
     use std::io::Write;
     use std::net::TcpListener;

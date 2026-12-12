@@ -3,7 +3,8 @@
 use glam::IVec2;
 
 use crate::hash::hash;
-use crate::maps::{Builder, Map, Monsters, Terrain};
+use crate::maps::{Builder, Map, Terrain};
+use crate::mobs::Monsters;
 use crate::world::terrain::trunk_height;
 
 pub const ID: &str = "meadow";

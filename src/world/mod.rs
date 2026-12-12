@@ -142,7 +142,7 @@ impl World {
     /// 最外面那一圈只当邻居用、不画，这样要画的每个区块，3×3 邻居都是齐的。
     ///
     /// 启动时用：在主线程上一次做完，不经过后台线程（出生点要先有地面）。
-    /// "记为加载了"在这里先记，网格由调用方紧接着建（见 `app.rs` 的 `resumed`）。
+    /// "记为加载了"在这里先记，网格由调用方紧接着建（见 app/chunks.rs 的 `upload_meshes`，`App::show` 里调）。
     pub fn generate(map: Arc<Map>, center: IVec2, render_distance: i32) -> World {
         let mut world = World::new(map);
         for pos in chunks_in_radius(center, render_distance + 1) {
@@ -373,7 +373,7 @@ impl World {
     }
 
     /// 爆炸会炸掉哪些格：方块中心离 `center` 不超过 `radius`、加载了、不是空气也不是硬石（M12a）的格子。
-    /// 只是列出来，不改世界：由谁来改要看联机的规矩（见 app.rs 的 `change_blocks`）。
+    /// 只是列出来，不改世界：由谁来改要看联机的规矩（见 app/edits.rs 的 `change_blocks`）。
     ///
     /// 距离用方块的**中心**量：格子 `pos` 占 `[pos, pos + 1)`，中心在 `pos + 0.5`。
     /// 用角（`pos` 本身）量的话，坑会往一个方向偏半格。

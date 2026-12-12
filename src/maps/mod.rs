@@ -38,7 +38,7 @@ use std::sync::Arc;
 use glam::{IVec2, IVec3};
 
 use crate::goal::Goal;
-use crate::mobs::MobKind;
+use crate::mobs::Monsters;
 use crate::world::block::Block;
 use crate::world::chunk::Chunk;
 use crate::world::terrain;
@@ -61,98 +61,6 @@ impl Terrain {
         match self {
             Terrain::Hills => terrain::surface_height(seed, x, z),
             Terrain::Flat { height } => height,
-        }
-    }
-}
-
-/// 三种怪物各占多少（按权重随机，见 mobs 的模块注释"按权重随机"）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Weights {
-    pub mudling: f32,
-    pub keg: f32,
-    pub mushroom: f32,
-}
-
-impl Weights {
-    /// 只出 `kind` 这一种。
-    pub fn only(kind: MobKind) -> Weights {
-        let one = |k| if k == kind { 1.0 } else { 0.0 };
-        Weights {
-            mudling: one(MobKind::Mudling),
-            keg: one(MobKind::Keg),
-            mushroom: one(MobKind::Mushroom),
-        }
-    }
-
-    /// 按权重选一种：`r` 是 0..1 的随机数。把 0..1 按权重切成三段，依次是泥巴人、火药桶、紫蘑菇。
-    pub fn pick(&self, r: f32) -> MobKind {
-        let x = r * (self.mudling + self.keg + self.mushroom);
-        if x < self.mudling {
-            MobKind::Mudling
-        } else if x < self.mudling + self.keg {
-            MobKind::Keg
-        } else {
-            MobKind::Mushroom
-        }
-    }
-}
-
-/// 到处乱出：每 2 秒给每个人试一次，他周围 80 格以内不到 `max_near` 个，就在 20–36 格外找一列生成。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Roaming {
-    pub max_near: usize,
-    pub weights: Weights,
-}
-
-/// 刷怪点：地图上固定的一列（见 spec「地图里的怪物」）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Nest {
-    /// 哪一列 (x, z)：怪出在这一列最高的方块上面、这一格的中心。
-    pub column: IVec2,
-    pub weights: Weights,
-    /// 它出的、还在的怪最多几个。
-    pub max_alive: usize,
-    /// 醒着时每过几秒试一次。
-    pub every: f32,
-    /// 有活着的人在它水平这么多格以内时醒着；它出的怪也从这么远开始追人。
-    pub wake: f32,
-}
-
-/// 地图里的怪物。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Monsters {
-    /// 到处乱出；`None` 就是不乱出。
-    pub roaming: Option<Roaming>,
-    /// 刷怪点，按这个顺序试。
-    pub nests: Vec<Nest>,
-    /// 有人复活时，清掉复活点水平这么多格以内的怪物。
-    pub respawn_clear: f32,
-}
-
-impl Monsters {
-    /// 原来的规则（`hills` 用）：到处乱出，每人周围最多 10 个，泥巴人 : 火药桶 : 紫蘑菇 = 3 : 1 : 1；
-    /// 没有刷怪点；复活清 16 格。
-    pub fn hills() -> Monsters {
-        Monsters {
-            roaming: Some(Roaming {
-                max_near: 10,
-                weights: Weights {
-                    mudling: 3.0,
-                    keg: 1.0,
-                    mushroom: 1.0,
-                },
-            }),
-            nests: Vec::new(),
-            respawn_clear: 16.0,
-        }
-    }
-
-    /// 没有怪物（复活照样清 16 格，反正没有怪可清）。
-    pub fn none() -> Monsters {
-        Monsters {
-            roaming: None,
-            nests: Vec::new(),
-            respawn_clear: 16.0,
         }
     }
 }

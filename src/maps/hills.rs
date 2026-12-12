@@ -3,7 +3,8 @@
 
 use glam::IVec2;
 
-use crate::maps::{Builder, Map, Monsters, Terrain};
+use crate::maps::{Builder, Map, Terrain};
+use crate::mobs::Monsters;
 
 pub const ID: &str = "hills";
 /// 原来写在 main.rs 里的世界种子。

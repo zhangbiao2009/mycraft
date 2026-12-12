@@ -24,7 +24,7 @@
 //! 每个人收到的也是同样的先后（TCP 保证顺序），所以大家的世界永远一样：
 //! 两个人同时往同一格放方块，后到主机的那个算数，每个人看到的都是它。
 //!
-//! 游戏这边只有一条路（app.rs）：想改方块先问 `propose`（我说了算就马上改），
+//! 游戏这边只有一条路（app/edits.rs 的 `change_blocks`、`receive`）：想改方块先问 `propose`（我说了算就马上改），
 //! 改完 `share`（主机告诉大家）；`poll` 送回来要改的（主机收到的请求、加入的一方收到的决定），
 //! 照样改、再 `share`。
 //!
@@ -37,7 +37,7 @@
 //! ```text
 //!  主机：每一步 Mobs::update ──事件──→ step(me, mobs, events) 攒着
 //!        每 3 步 ──"怪物的样子"（所有怪物、孢子球、爆炸 + 这 3 步的事件）──→ 每个加入的人
-//!  加入的一方：poll 收下放进 Remote（mobs/remote.rs）──→ 晚 0.1 秒画（mob_vertices）、
+//!  加入的一方：poll 收下放进 Remote（remote.rs）──→ 晚 0.1 秒画（mob_vertices）、
 //!        到时候交出事件（mob_events）：和自己算的一样放声音、闪白，只是不再炸一遍方块
 //! ```
 //!
@@ -54,9 +54,9 @@
 //!  收到的一方：晚 0.1 秒交出去（take_acts）："嗖"，射的箭这边也飞一支（碰到怪物、射箭的人以外的玩家只消失，见 `arrow_touches`）
 //! ```
 //!
-//! ## 启动的顺序（main.rs）
+//! ## 启动的顺序（main.rs、launch.rs）
 //!
-//! 1. 看启动参数（`parse_args`）：不加参数一个人玩，`--host` 当主机，`--join` 加入；
+//! 1. 看启动参数（`launch::parse_args`）：不加参数一个人玩，`--host` 当主机，`--join` 加入；
 //!    一个人玩和当主机可以用 `--map ID` 选地图（M12a），不选就是 `hills`；
 //! 2. 主机：绑好 TCP、UDP 41730（`Session::host`）；后台一个线程等人连进来、握手，
 //!    另一个线程回答"主机在哪"（find.rs）；
@@ -79,12 +79,13 @@ mod acts;
 pub mod find;
 pub mod link;
 pub mod protocol;
+mod remote;
 pub mod track;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -95,18 +96,18 @@ use glam::Vec3;
 use crate::collision::Aabb;
 use crate::combat::{self, Aim, Hit, Striker, Swing, Sword};
 use crate::goal::Score;
-use crate::maps::{self, Map, MapInfo};
+use crate::maps::{self, Map};
 use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
-use crate::mobs::remote::Remote;
 use crate::mobs::{Event, Mobs, Strike};
-use crate::player;
+use crate::player::{self, PlayerState};
 use crate::pvp::{self, PlayerHit};
 use crate::sound::Sound;
 use crate::world::{BlockChange, World};
 use acts::Acts;
 use find::{Answerer, find_host};
 use link::{Link, Received};
-use protocol::{Act, Edits, NET_VERSION, PlayerState, Refusal, ToGuest, ToHost};
+use protocol::{Act, Edits, NET_VERSION, Refusal, ToGuest, ToHost};
+use remote::Remote;
 use track::Track;
 
 /// 游戏用的端口：TCP 用来玩，UDP 用来找主机（TCP 和 UDP 的端口号是分开的两套，可以用同一个数）。
@@ -124,104 +125,6 @@ const CATCH_UP_BATCH: usize = 4096;
 const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 连主机、握手最多等多久。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// 启动参数写错时日志里的那一行。
-pub const USAGE: &str =
-    "usage: mycraft [--map ID [--new]] [--host] | mycraft --join [ADDRESS[:PORT]]";
-
-/// 怎么玩：启动参数决定。
-#[derive(Debug, PartialEq)]
-pub enum Mode {
-    /// 一个人玩，不开任何端口。
-    Alone,
-    /// 一边玩一边当主机。
-    Host,
-    /// 加入：没给地址就在局域网里找。
-    Join(Option<SocketAddr>),
-}
-
-/// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`：先出选地图的画面，M12c；加入的人一定是 `None`），
-/// 要不要从头开始（`--new`，M12b：不读存档，原来的存档留成 `.old`；只能和 `--map` 一起）。
-pub struct Start {
-    pub mode: Mode,
-    pub map: Option<&'static MapInfo>,
-    pub new: bool,
-}
-
-impl Start {
-    /// 要不要先出选地图的画面（M12c）：没带 `--map`、又不是加入（加入的人玩主机的地图）。
-    pub fn needs_menu(&self) -> bool {
-        self.map.is_none() && !matches!(self.mode, Mode::Join(_))
-    }
-}
-
-/// 看启动参数（不含程序名）：`--host`、`--join`、`--join 地址[:端口]`，或者什么都不加；
-/// 一个人玩和当主机还可以加一个 `--map ID`、一个 `--new`，写在前面、后面都行。
-/// 写错了是 `Err`，里面是给日志的一行话。
-pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, String> {
-    let args: Vec<String> = args.into_iter().collect();
-    let mut rest: Vec<&str> = args.iter().map(String::as_str).collect();
-    // 先把 `--map ID` 拿出来（只能有一个），剩下的和以前一样看。
-    let map = match rest.iter().position(|&arg| arg == "--map") {
-        None => None,
-        Some(i) => {
-            let id = *rest.get(i + 1).ok_or_else(|| USAGE.to_string())?;
-            rest.drain(i..=i + 1);
-            if rest.contains(&"--map") {
-                return Err(USAGE.to_string());
-            }
-            let info = maps::find(id)
-                .ok_or_else(|| format!("no map called {id}; the maps are: {}", maps::ids()))?;
-            Some(info)
-        }
-    };
-    // 再把 `--new` 拿出来（也只能有一个）。
-    let new = match rest.iter().position(|&arg| arg == "--new") {
-        None => false,
-        Some(i) => {
-            rest.remove(i);
-            if rest.contains(&"--new") {
-                return Err(USAGE.to_string());
-            }
-            true
-        }
-    };
-    let mode = match rest[..] {
-        [] => Mode::Alone,
-        ["--host"] => Mode::Host,
-        ["--join"] => Mode::Join(None),
-        ["--join", address] => parse_address(address)
-            .map(|addr| Mode::Join(Some(addr)))
-            .ok_or_else(|| format!("not an address: {address}; {USAGE}"))?,
-        _ => return Err(USAGE.to_string()),
-    };
-    if map.is_some() && matches!(mode, Mode::Join(_)) {
-        return Err(format!(
-            "--map does not go with --join: a guest plays the host's map; {USAGE}"
-        ));
-    }
-    if new && matches!(mode, Mode::Join(_)) {
-        return Err(format!(
-            "--new does not go with --join: a guest plays the host's world; {USAGE}"
-        ));
-    }
-    // 不带 `--map` 时先出选地图的画面，那里自己会问接着玩还是从头开始（M12c）。
-    if new && map.is_none() {
-        return Err(format!(
-            "--new goes with --map: it starts that map over (without --map the menu asks); {USAGE}"
-        ));
-    }
-    Ok(Start { mode, map, new })
-}
-
-/// `192.168.1.5`（用游戏的端口）或者 `192.168.1.5:5000`。
-fn parse_address(text: &str) -> Option<SocketAddr> {
-    text.parse().ok().or_else(|| {
-        text.parse::<IpAddr>()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, PORT))
-    })
-}
-
 /// 加入失败的原因（写进日志）。
 #[derive(Debug)]
 pub enum JoinError {
@@ -1218,11 +1121,11 @@ fn greet(stream: TcpStream) -> io::Result<Option<Link<ToGuest, ToHost>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::Held;
     use crate::combat::{Hit, Swing};
     use crate::combat::{SWORD_REACH, Sword};
     use crate::goal::Outcome;
     use crate::health::MAX_HEALTH;
-    use crate::mobs::model::Held;
     use crate::mobs::{Event, MobKind, Mobs, Strike};
     use crate::world::block::Block;
     use glam::IVec3;
@@ -1247,139 +1150,9 @@ mod tests {
         World::new(crate::maps::hills_with_seed(77))
     }
 
-    /// 看启动参数，交出怎么玩和选了哪张地图的 id（没选是 `None`）。
-    fn args(list: &[&str]) -> Result<(Mode, Option<&'static str>), String> {
-        parse_args(list.iter().map(|arg| arg.to_string()))
-            .map(|start| (start.mode, start.map.map(|info| info.id)))
-    }
-
     /// 本机的一张地图（`id` 一定有）。
     fn map(id: &str) -> Arc<Map> {
         Arc::new((crate::maps::find(id).unwrap().build)())
-    }
-
-    #[test]
-    fn no_arguments_is_alone() {
-        assert_eq!(args(&[]), Ok((Mode::Alone, None)));
-    }
-
-    #[test]
-    fn host_and_join() {
-        assert_eq!(args(&["--host"]), Ok((Mode::Host, None)));
-        assert_eq!(args(&["--join"]), Ok((Mode::Join(None), None)));
-        assert_eq!(
-            args(&["--join", "192.168.1.5"]),
-            Ok((
-                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], PORT)))),
-                None
-            ))
-        );
-        assert_eq!(
-            args(&["--join", "192.168.1.5:5000"]),
-            Ok((
-                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], 5000)))),
-                None
-            ))
-        );
-    }
-
-    /// `--map` 选地图：一个人玩、当主机都行，写在 `--host` 前面、后面都行。
-    #[test]
-    fn map_chooses_the_map() {
-        assert_eq!(args(&["--map", "arena"]), Ok((Mode::Alone, Some("arena"))));
-        assert_eq!(
-            args(&["--host", "--map", "castle"]),
-            Ok((Mode::Host, Some("castle")))
-        );
-        assert_eq!(
-            args(&["--map", "castle", "--host"]),
-            Ok((Mode::Host, Some("castle")))
-        );
-    }
-
-    /// `--new`（M12b）：一个人玩、当主机都能加，写在哪儿都行；不加就是接着玩。
-    #[test]
-    fn new_starts_over() {
-        for list in [
-            &["--map", "arena", "--new"][..],
-            &["--new", "--map", "castle", "--host"],
-            &["--host", "--new", "--map", "meadow"],
-        ] {
-            let start = parse_args(list.iter().map(|arg| arg.to_string())).unwrap();
-            assert!(start.new, "{list:?}");
-        }
-        assert!(!parse_args(Vec::<String>::new()).unwrap().new);
-    }
-
-    /// 加入的人玩的是主机的世界，不能 `--new`；`--new` 写两次也不行。
-    #[test]
-    fn new_does_not_go_with_join() {
-        for wrong in [
-            &["--join", "--new"][..],
-            &["--new", "--join", "1.2.3.4"],
-            &["--new", "--new"],
-        ] {
-            assert!(args(wrong).is_err(), "{wrong:?}");
-        }
-    }
-
-    /// 没有 `--map`、不是加入时先选地图（M12c）。
-    #[test]
-    fn the_menu_shows_without_a_map_and_not_when_joining() {
-        let start = |list: &[&str]| parse_args(list.iter().map(|arg| arg.to_string())).unwrap();
-        for list in [&[][..], &["--host"]] {
-            assert!(start(list).needs_menu(), "{list:?}");
-        }
-        for list in [
-            &["--map", "arena"][..],
-            &["--host", "--map", "castle"],
-            &["--join"],
-            &["--join", "1.2.3.4"],
-        ] {
-            assert!(!start(list).needs_menu(), "{list:?}");
-        }
-    }
-
-    /// `--new` 要和 `--map` 一起：不选地图时，菜单自己会问接着玩还是从头开始（M12c）。
-    #[test]
-    fn new_needs_a_map() {
-        for wrong in [&["--new"][..], &["--new", "--host"]] {
-            let err = args(wrong).unwrap_err();
-            assert!(err.contains("--new goes with --map"), "{err}");
-        }
-    }
-
-    /// 没有的地图：说清楚有哪些。
-    #[test]
-    fn an_unknown_map_lists_the_maps() {
-        let err = args(&["--map", "nosuch"]).unwrap_err();
-        assert!(err.contains("no map called nosuch"), "{err}");
-        assert!(err.contains(&crate::maps::ids()), "{err}");
-    }
-
-    /// 加入的人玩主机的地图，自己不能选；`--map` 后面没写、写了两次也不行。
-    #[test]
-    fn map_does_not_go_with_join() {
-        for wrong in [
-            &["--join", "--map", "arena"][..],
-            &["--map", "arena", "--join", "1.2.3.4"],
-            &["--map"],
-            &["--map", "arena", "--map", "castle"],
-        ] {
-            assert!(args(wrong).is_err(), "{wrong:?}");
-        }
-    }
-
-    #[test]
-    fn unknown_arguments_are_an_error() {
-        for wrong in [
-            &["--hots"][..],
-            &["--join", "nonsense"],
-            &["--host", "extra"],
-            &["--join", "1.2.3.4", "extra"],
-        ] {
-            assert!(args(wrong).is_err(), "{wrong:?}");
-        }
     }
 
     #[test]
@@ -1389,7 +1162,7 @@ mod tests {
         for _ in 0..3 {
             alone.step(
                 state_at(1.0),
-                &Mobs::new(1, crate::maps::Monsters::hills()),
+                &Mobs::new(1, crate::mobs::Monsters::hills()),
                 &[],
             );
         }
@@ -1503,7 +1276,7 @@ mod tests {
 
     fn steps(session: &mut Session, state: PlayerState) {
         for _ in 0..SEND_EVERY {
-            session.step(state, &Mobs::new(1, crate::maps::Monsters::hills()), &[]);
+            session.step(state, &Mobs::new(1, crate::mobs::Monsters::hills()), &[]);
         }
     }
 
@@ -1513,7 +1286,7 @@ mod tests {
     fn the_host_sends_mob_frames_to_guests() {
         let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
-        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
+        let mut mobs = Mobs::new(1, crate::mobs::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         let lit = Event::Lit(Vec3::new(1.0, 65.0, 2.0));
         let hurt = Event::Hurt {
@@ -1556,7 +1329,7 @@ mod tests {
     fn guest_sees_a_mudling() -> (Session, Mobs, Session, Instant) {
         let (mut host, addr) = host_for_test("hills");
         let mut guest = join_test(&mut host, addr).unwrap();
-        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
+        let mut mobs = Mobs::new(1, crate::mobs::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         // 主机站在 x = -5：不在加入的人挥剑、射箭的那条线上（M13 起人也挡剑、挡箭）。
         for _ in 0..3 {
@@ -1571,7 +1344,7 @@ mod tests {
 
     /// 加入的人自己的 `Mobs`：从来不走、一直是空的（怪物在主机上），挥剑、射箭都不碰它。
     fn not_run() -> Mobs {
-        Mobs::new(1, crate::maps::Monsters::hills())
+        Mobs::new(1, crate::mobs::Monsters::hills())
     }
 
     /// 主机收到的"打中了"里加入的人说了什么（谁说的, 说了什么），不看主机知道的他的样子。
@@ -1722,7 +1495,7 @@ mod tests {
             guest.poll(&no_edits());
             matches!(guest.role, Role::Alone)
         });
-        let mut own = Mobs::new(1, crate::maps::Monsters::hills());
+        let mut own = Mobs::new(1, crate::mobs::Monsters::hills());
         own.add(MobKind::Mudling, Vec3::new(3.0, 70.0, 5.0));
         let now = Instant::now();
         let mut sword = Sword::default();
@@ -2209,7 +1982,7 @@ mod tests {
     }
 
     /// 主机的窗口最小化了：不画、不走物理步，只每隔一会儿 `poll` 一次、再 `idle` 一次
-    /// （见 app.rs 的 `about_to_wait`）。
+    /// （见 app/mod.rs 的 `about_to_wait`）。
     fn hidden(host: &mut Session) {
         host.poll(&no_edits());
         host.idle(Instant::now());

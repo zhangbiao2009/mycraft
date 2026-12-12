@@ -46,8 +46,9 @@ use std::time::{Duration, Instant};
 
 use glam::{FloatExt, Vec3};
 
-use crate::mobs::model::{Figure, Held, limb_swing};
-use crate::net::protocol::PlayerState;
+use crate::combat::Held;
+use crate::mobs::model::{Figure, limb_swing};
+use crate::player::PlayerState;
 use crate::player::eye_above_feet;
 use crate::sound::{self, Sound, Stride};
 
@@ -55,7 +56,7 @@ use crate::sound::{self, Sound, Stride};
 pub const DELAY: Duration = Duration::from_millis(100);
 /// 比显示的时刻还早这么久的事不做了（窗口看不见了一阵子、刚回来：不一下子响一串以前的"轰""嘶"、
 /// 也不为早就炸完的爆炸闪白，不一下子射出一串箭）。卡一下（几十、一两百毫秒）的还照样做。
-/// 主机发来的怪物的事（mobs/remote.rs）和别人挥剑、射箭（acts.rs）都按它（见 `due`）。
+/// 主机发来的怪物的事（remote.rs）和别人挥剑、射箭（acts.rs）都按它（见 `due`）。
 pub(crate) const STALE: Duration = Duration::from_millis(500);
 /// 最多留多少个状态（每秒 20 个，1.6 秒）：插值只用得到 0.1 秒以前前后的两个，多留一点就够了。
 const MAX_SAMPLES: usize = 32;
@@ -156,7 +157,7 @@ impl Track {
     }
 }
 
-/// 显示的时刻（`now − DELAY`）落在哪儿。画别人（`Track`）和画怪物（mobs/remote.rs 的 `Remote`）
+/// 显示的时刻（`now − DELAY`）落在哪儿。画别人（`Track`）和画怪物（remote.rs 的 `Remote`）
 /// 共用这一套，两边永远是同一个时刻：前一个的下标 `a`，后一个的下标 `b`（显示的时刻比最早的还早、
 /// 比最新的还晚时没有，停在 `a` 上），两个之间的比例 `u`（0..1），离 `a` 过了多少秒 `since`
 /// （比最早的还早时是 0）。

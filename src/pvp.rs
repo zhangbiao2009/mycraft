@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::collision::Aabb;
 use crate::combat::{Hit, Striker, Swing, Sword, checked, on_player, ray_aabb};
 use crate::mobs::Event;
-use crate::net::protocol::PlayerState;
+use crate::player::PlayerState;
 use crate::player::{aabb_at, eye_above_feet};
 
 /// 加入的人说"我打中了 `id` 号人"（`ToHost::HitPlayer`）：用 `hit` 打的，`dir` 是剑的视线方向、
@@ -113,7 +113,7 @@ pub fn swing(mob: Swing, player: Option<u8>, sword: &mut Sword) -> Swing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::model::Held;
+    use crate::combat::Held;
     use crate::player;
 
     /// 站在 `feet` 的一个人报来的样子（能不能挨打：`vulnerable`）。

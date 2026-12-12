@@ -18,26 +18,29 @@
 | 联机、存档 | `net/`、`save` | 收发消息、谁说了算；写盘读盘 |
 | 声音 | `sound/` | 合成声音、混音、声卡 |
 | 界面（纯逻辑，有测试） | `menu`、`debug` | 选地图画面的状态；调试开关、标题栏的统计 |
-| 地图 | `maps/` | 每张地图：地形、出生点、目标、摆的方块、出怪设置 |
+| 地图 | `maps/` | 每张地图：地形、出生点、目标、摆的方块、用哪些出怪设置（设置的类型在 `mobs/spawn.rs`） |
 | 规则（纯逻辑，有测试） | `player`、`body`、`health`、`combat`、`projectile`、`arrows`、`mobs/`、`pvp`、`goal` | 怎么动、挨打、伤害、输赢、能不能做某件事；`mobs/model/` 把长方体模型算成顶点（纯函数），renderer 只负责把它们交给 GPU |
 | 世界 | `world/` | 方块、区块、地形生成、网格、后台加载 |
 | 底层工具 | `collision`、`raycast`、`frustum`、`camera`、`hash`、`rng`、`timestep`、`workers`、`logging`、`watchdog` | 盒子和射线、相机矩阵、随机数、固定步长、后台线程、日志、看门狗 |
 
 ## 二、一帧里发生什么
 
-都在 `app.rs` 的 `window_event` 收到 `RedrawRequested` 时。为什么物理用固定步长、画面要插值，见规格第 5 节"主循环"。
+都在 `app/frame.rs`：`window_event` 收到 `RedrawRequested` 时调 `App::frame`，它按下面的顺序一步调一个方法，
+一步算出来、后面要用的（这一刻、别人的样子、怪物那边的事）当返回值和参数往下传。
+为什么物理用固定步长、画面要插值，见规格第 5 节"主循环"。
 
-1. 帧时间，标题栏的统计。
-2. 联机：收别人发来的消息（不等网络），要改的方块马上改；主机检查加入的人说打中了的怪物；别人的脚步、挥剑、射箭。
-3. 固定步长：这一帧的时间攒够几步就跑几步（每步 1/60 秒，最多 5 步）。每一步里依次是：
+1. `clock_and_title`：帧时间，标题栏的统计。
+2. `network`：联机：收别人发来的消息（不等网络），要改的方块马上改；主机检查加入的人说打中了的怪物；别人的脚步、挥剑、射箭。
+3. `physics`：固定步长：这一帧的时间攒够几步就跑几步（每步 1/60 秒，最多 5 步）。每一步里依次是：
    玩家 → 脚步声 → 怪物（追的是玩家这一步走到的位置）→ 一局的输赢 → 自己的箭、别人的箭 → 联机这一步。
-4. 物理步之后：主机那边发生的事、要不要存档、弓能不能拉、跑步时的视野、受伤的声音。
-5. 闪白、爆炸、各种事件的声音。
-6. 目标的文字，剑和弓的动画（按帧走，不进物理步，动画才平滑）。
-7. 区块：跟着玩家加载、卸载，改了的区块重建网格。
-8. 相机按 alpha 插值；听声音的人放在眼睛那里。
-9. 怪物、箭、别的玩家、自己的手拼成一个顶点数组；准星和选中框。
-10. 画出来，请求下一帧，给看门狗记一次心跳。
+4. `after_physics`：物理步之后：主机那边发生的事、要不要存档、弓能不能拉、跑步时的视野、受伤的声音
+   （和物理步之前 `frame` 记下的生命值、跑没跑比）。
+5. `flash_and_events`：闪白、爆炸、各种事件的声音。
+6. `goal_text`、`animate_weapons`：目标的文字，剑和弓的动画（按帧走，不进物理步，动画才平滑）。
+7. `load_and_remesh`：区块：跟着玩家加载、卸载，改了的区块重建网格。
+8. `camera_and_listener`：相机按 alpha 插值；听声音的人放在眼睛那里。
+9. `build_scene`：怪物、箭、别的玩家、自己的手拼成一个顶点数组；准星和选中框。
+10. `render_and_beat`：画出来，请求下一帧，给看门狗记一次心跳。
 
 ## 三、联机和存档
 
@@ -47,11 +50,12 @@
 
   | 文件 | 类型 |
   |---|---|
-  | `net/protocol.rs` | `ToHost`、`ToGuest`、`PlayerState`、`Edits`、`Act`、`Refusal` |
+  | `net/protocol.rs` | `ToHost`、`ToGuest`、`Edits`、`Act`、`Refusal` |
+  | `player.rs` | `PlayerState` |
   | `net/find.rs` | `Find` |
-  | `mobs/mod.rs` | `MobKind`、`Event`、`Strike`、`MobState`、`MobsFrame` |
-  | `combat.rs` | `Hit` |
-  | `mobs/model/figure.rs` | `Held` |
+  | `mobs/kind.rs` | `MobKind` |
+  | `mobs/mod.rs` | `Event`、`Strike`、`MobState`、`MobsFrame` |
+  | `combat.rs` | `Hit`、`Held` |
   | `goal.rs` | `Outcome`、`Score` |
   | `pvp.rs` | `PlayerHit` |
   | `world/block.rs`、`world/mod.rs` | `Block`、`BlockChange`（也存进存档） |
@@ -69,7 +73,7 @@
 | 新方块、新的方块性质 | `world/block.rs`；贴图图案在 `renderer/texture.rs` |
 | 新地形 | `world/terrain.rs` |
 | 新地图 | `maps/` 下加一个文件，再登记到 `MAPS`；盖东西的工具在 `maps/builder.rs` |
-| 新怪物、怪物的行为、出怪规则 | `mobs/mod.rs`；怪物扔出去的东西照 `mobs/spore.rs`；样子在 `mobs/model/` |
+| 新怪物、怪物的行为、出怪规则 | 种类和数值 `mobs/kind.rs`；一只怪怎么走、怎么打 `mobs/mob.rs`；出怪、消失和地图的出怪设置 `mobs/spawn.rs`；所有怪物一起走一步的先后 `mobs/mod.rs`；怪物扔出去的东西照 `mobs/spore.rs`；样子在 `mobs/model/` |
 | 武器、武器的数值、打一下的效果 | `combat.rs`：`Hit`、`Swing`、`Aim`；打怪、打人各掉几点血和击退（`on_mob`、`on_player`、`knockback`），所有武器的数值都在这里 |
 | 玩家对玩家的规则 | `pvp.rs`：瞄准别人、挥剑先打怪还是先打人（`swing`）、主机认不认（`check`） |
 | 主机检查加入的人说的"我打中了" | 够不够得着、跳劈算不算、数对不对：`combat::checked`（打的人 `combat::Striker` 从他最新报来的样子来，`pvp::striker`）；打怪的在 `Mobs::apply_strikes`，打人的在 `pvp::check`。`net` 只转交 |
@@ -82,11 +86,11 @@
 | 存档里的新东西 | `save.rs`，`FORMAT` 加 1，`a_save_keeps_its_bytes` 换上新字节 |
 | 屏幕上的平面元素（心、条、字） | `renderer/hud.rs`、`renderer/text.rs` |
 | 新的一层画面 | `renderer/` 下新文件，做成"建、交数据、画"三步，在 `renderer/mod.rs` 接上 |
-| 新按键 | `input.rs`（例外：现在只有移动键在这里，别的键在 `app.rs`，菜单的键在 `menu.rs`） |
-| 新的启动参数、开局方式 | `launch.rs`（例外：参数解析现在在 `net/mod.rs`） |
+| 新按键 | `input.rs`（例外：现在只有移动键在这里，别的键在 `app/input.rs`，菜单的键在 `menu.rs`） |
+| 新的启动参数、开局方式 | `launch.rs` |
 | 调试开关、标题栏统计 | `debug.rs` |
 | 主线程新的阶段 | `watchdog.rs` 的 `Stage` |
-| `app.rs` 里 | 只加"把 A 接到 B"的几行；判断写进上面对应的模块 |
+| `app/` 里 | 只加"把 A 接到 B"的几行；判断写进上面对应的模块 |
 
 ## 五、谁不能用谁
 
@@ -101,22 +105,30 @@
 
 和上面几节对不上的地方，M15 前的整体检查（`docs/notes/structure-M15.md`）找到的，理顺一条删一条：
 
-- `net/mod.rs` 里有启动参数的解析（跟网络无关）。
 - `goal`、`menu` 用 `renderer` 的 `Line` 和颜色（规则 → 画面）。
-- `pvp` 用 `net::protocol::PlayerState`，`net` 又用 `pvp`：互相引用。
-- `mobs/remote.rs` 用 `net::track`，`net` 又用 `mobs`：互相引用。
-- `mobs` 用 `maps` 的出怪设置，`maps` 又用 `mobs::MobKind`：互相引用。
 - `world` 拿着整张 `Map`（世界 → 地图）。
 - `renderer/hud.rs` 和 `renderer/text.rs` 互相引用。
-- `mobs/model/` 不只是怪物的模型：玩家的手和人形、剑、弓、箭都在这里，联机发的 `Held` 也在这里。
+- `mobs/model/` 不只是怪物的模型：玩家的手和人形、剑、弓、箭都在这里。
+- `net/remote.rs`（加入的人画主机发来的怪物）用了 `mobs/model/` 里画怪物的几样东西（`Pose`、`pose_of`、`mob_vertices` 这些因此放宽成 `pub(crate)`），
+  画怪物、孢子球、爆炸的那个循环和 `Mobs::vertices` 各写了一遍。
+
+第 3 条和文件大小有测试盯着（`tests/structure.rs`，`cargo test` 时一起跑）：规则和界面模块（从第一节那张表里"纯逻辑"的两行读）
+用了上层模块或 wgpu、cpal，或者一个文件的正式代码超过 800 行（已经超过的在 `CAPS` 里各有上限），测试就失败。
+它的 `ALLOWED` 就是上面第一条：这里删了，那边也删；那边的例外不再出现、大文件变短了，测试也会失败，提醒删掉、调低。
+每个顶层模块都要在第一节那张表里有一行，不在表里的测试也会失败（不然新模块是哪一层没人知道，就查不到它）。
+别的几条还靠整体检查（`measure.py`）。
 
 ## 六、每个文件管什么
 
 ### 接线
 
-- `main.rs`：程序入口。声明所有模块，初始化日志和看门狗，读启动参数；没带 `--map`、不是加入就先出选地图的画面，否则直接开游戏。
-- `launch.rs`：开游戏的过程。菜单阶段拿着窗口和渲染器，选好地图后当主机、读存档，建 `App` 并把窗口交给它。
-- `app.rs`：接线中心。`App` 拿着世界、玩家、怪物、武器、联机、声音、存档、渲染器；`window_event` 处理所有鼠标键盘，每帧做"一帧里发生什么"那十件事；还有改方块、上传网格、开窗口的函数。
+- `main.rs`：程序入口。声明所有模块，初始化日志和看门狗，用 `launch` 看启动参数；没带 `--map`、不是加入就先出选地图的画面，否则直接开游戏。
+- `launch.rs`：开游戏的过程。看启动参数（`parse_args`），带 `--map`、`--join` 时直接开始（`start_session`）；菜单阶段拿着窗口和渲染器，选好地图后当主机、读存档，建 `App` 并把窗口交给它。只有这里开窗口（`open_window`），也只有 `Launcher` 是 winit 的 `ApplicationHandler`，事件转给 `App`。
+- `app/mod.rs`：接线中心。`App` 拿着世界、玩家、怪物、武器、联机、声音、存档、渲染器；开局的世界（`start_world`），窗口交过来（`show`），窗口看不见时的收发和存档（`about_to_wait`）。`window_event` 先把渲染器从 `self` 里拿出来（同时可变地借 `self` 和它的字段，Rust 不让），按事件分给下面几个文件的方法，再放回去。
+- `app/input.rs`：鼠标键盘、焦点：挥剑、挖、放、拉弓、射箭，换武器、选方块、调试开关。
+- `app/frame.rs`：画一帧，"一帧里发生什么"那十步各是一个方法。
+- `app/edits.rs`：改方块（挖、放、炸、网上来的），谁说了算按联机的规矩。
+- `app/chunks.rs`：区块的网格：开局上传，每帧加载、卸载，改了的重建。
 - `input.rs`：移动键的状态（WASD、空格、Shift、连按两下 W 跑），锁定和放开鼠标。
 
 ### 画面
@@ -147,30 +159,34 @@
 - `net/find.rs`：用 UDP 广播在局域网里找主机，主机回答；算本机的局域网地址。
 - `net/track.rs`：别人的样子晚 0.1 秒插值着画；别人的脚步和"哎"；画别人、画主机的怪物、别人的动作共用的"晚 0.1 秒"计时。
 - `net/acts.rs`：别人挥剑、射箭的队列：按收到的时刻排好，晚 0.1 秒交出去，太旧的扔掉。
-- `mobs/remote.rs`：加入的一方晚 0.1 秒画主机发来的怪物、孢子球、爆炸，对着画着的怪物瞄准。
+- `net/remote.rs`：加入的一方晚 0.1 秒画主机发来的怪物、孢子球、爆炸，对着画着的怪物瞄准。
 - `save.rs`：存档：文件名、坏存档改名留着、格式版本 `FORMAT`（字节钉在测试里）、每 30 秒在后台线程写一次。
 
 ### 地图
 
-- `maps/mod.rs`：地图是什么（地形、出生点、目标、摆的方块）和地图清单 `MAPS`；出怪设置（`Weights`、`Roaming`、`Nest`、`Monsters`）和刷怪点的柱子。
+- `maps/mod.rs`：地图是什么（地形、出生点、目标、摆的方块、出怪设置 `Monsters`）和地图清单 `MAPS`；刷怪点的柱子。
 - `maps/builder.rs`：做地图的工具：摆方块、填长方体、一圈墙、种树、问地面多高。
 - `maps/hills.rs`、`meadow.rs`、`arena.rs`、`castle.rs`：四张地图，一张一个文件。
 
 ### 规则
 
-- `player.rs`：玩家：按键变成走、跑、飞、跳，摔伤，挨打，死了复活，每个号的出生位置，准星对着哪一格、方块能不能放。
+- `player.rs`：玩家：按键变成走、跑、飞、跳，摔伤，挨打，死了复活，每个号的出生位置，准星对着哪一格、方块能不能放；每秒报给别人 20 次的样子（`PlayerState`）。
 - `body.rs`：玩家和怪物共用的身体物理：重力、碰撞、跳、击退慢慢变小。
 - `health.rs`：生命值和计时：受伤、无敌时间、回血、多久能复活、摔伤公式，以及心和死亡画面该显示什么（怎么画在 `renderer/hud.rs`）。
-- `combat.rs`：武器和"打一下"：`Hit`、`Swing`、`Aim`，剑和箭找目标（`swing_on`、`aim_at`）；所有武器的数值，打怪、打人的效果
+- `combat.rs`：武器和"打一下"：`Hit`、`Swing`、`Aim`，手里拿着什么（`Held`），剑和箭找目标（`swing_on`、`aim_at`）；所有武器的数值，打怪、打人的效果
   （`on_mob`、`on_player`、`knockback`）；射线打盒子、剑能砍多远、剑和弓的计时、能不能拉弓、换武器、跳劈；爆炸的伤害和击退；闪白；
   主机检查网络上来的"打中了"（`Striker` 是打的人，`checked`：够不够得着、跳劈算不算、箭的力度对不对）。
 - `projectile.rs`：抛出去的东西在重力下飞一步，这一步扫过的线段先碰到哪个方块。
 - `arrows.rs`：所有的箭：射出、飞、射中东西、插在方块上、消失，以及画箭的顶点。
-- `mobs/mod.rs`：怪物：种类和数值、追、游荡、贴身打、引信、吐孢子、出怪和消失、挨剑挨箭挨炸、主机检查加入的人打中的怪（`apply_strikes`）、
-  怪物的事件（`Event`，打到 0 血算一次击杀：`is_kill`）、联机快照（`MobState`、`MobsFrame`）、画怪物的姿势。
+- `mobs/kind.rs`：怪物的种类（`MobKind`）和每种的数值：碰撞盒、血、追击速度。
+- `mobs/mob.rs`：一只怪物：追、游荡、贴身打、引信、看人、吐孢子，挨打变红、倒下，画它的姿势（`pose_of`，加入的一方也用）。
+- `mobs/spawn.rs`：出怪和消失：地图的出怪设置（`Monsters`、`Roaming`、`Nest`、`Weights`），到处乱出、刷怪点、出在哪一列。
+- `mobs/testing.rs`：只给测试用（开头 `#![cfg(test)]`）：几个怪物测试文件共用的世界、站着的人、走一步。
+- `mobs/mod.rs`：所有怪物一起：每一步谁先谁后（`update`）、孢子球打人、挨剑挨箭挨炸、主机检查加入的人打中的怪（`apply_strikes`）、
+  怪物的事件（`Event`，打到 0 血算一次击杀：`is_kill`）、联机快照（`MobState`、`MobsFrame`）。
 - `mobs/spore.rs`：紫蘑菇的孢子球：怎么瞄准（抛物线）、怎么飞、打没打中人。
 - `mobs/model/mod.rs`：所有长方体模型变成顶点（纯函数）：三种怪物、孢子球、爆炸立方体、剑、弓、箭；部件、层级变换、四肢摆动。
-- `mobs/model/figure.rs`：玩家的样子：第一人称的手、第三人称的人形、四件外套的颜色、手里拿着什么（`Held`）。
+- `mobs/model/figure.rs`：玩家的样子：第一人称的手、第三人称的人形、四件外套的颜色、按手里拿着什么（`combat::Held`）画手。
 - `pvp.rs`：玩家互相打：瞄准别人的身体、挥剑先打站着的怪还是人（`swing`）、打到人（数值在 `combat::on_player`）、
   主机检查加入的人说的"我打中了几号"（`check`），把一个人报来的样子当成"打的人"（`striker`，打怪物也用）。
 - `goal.rs`：地图目标和一局的输赢：`Round` 数进度、赢、大家都死了算输、输了以后有人活过来就重开；`Rounds` 拿着这一局，

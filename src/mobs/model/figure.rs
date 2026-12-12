@@ -31,13 +31,13 @@
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Affine3A, Quat, Vec3};
-use serde::{Deserialize, Serialize};
 
 use super::{
     ARROW_VERTICES, BOW_BOXES, BOX_VERTICES, EntityVertex, HANDLE_LENGTH, Part, about, bow_hand,
     bow_vertices, bow_with_arrow, parts_vertices, swing_arc, sword_hand, sword_parts, sword_tilt,
     sword_vertices,
 };
+use crate::combat::Held;
 
 /// 人形的颜色（线性值，和怪物一样，见 model/mod.rs）。配色是这个项目自己的：
 /// 外套见 `JACKETS`，深蓝灰的裤子 sRGB (56, 66, 92)，深棕色的靴子 (77, 48, 28)，
@@ -97,16 +97,6 @@ const SLEEVE_HALF: f32 = 0.065;
 const FOREARM: Vec3 = Vec3::new(0.35, -0.55, 0.45);
 /// 剑柄的中间（剑自己的坐标，握柄从 0 往下到 −HANDLE_LENGTH）：拳头握在这里。
 const HANDLE_MIDDLE: Vec3 = Vec3::new(0.0, -HANDLE_LENGTH / 2.0, 0.0);
-
-/// 手里拿着什么，拿着的东西在干什么：剑的挥砍进度（0..1，没在挥时是 `None`），
-/// 或者弓拉了多少（0..=1，没在拉时是 `None`）。
-///
-/// 联机时它也在消息里（`net::protocol::PlayerState`），所以能序列化。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Held {
-    Sword(Option<f32>),
-    Bow(Option<f32>),
-}
 
 /// 第一人称右下角的武器和握着它的手（世界坐标）。`to_world` 是 `Camera::to_world()`。
 /// 先是武器（和 `sword_vertices` / `bow_vertices` 一样），后面接着拳头和袖子；

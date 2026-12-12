@@ -25,12 +25,10 @@ use std::time::Instant;
 
 use glam::{FloatExt, Vec3};
 
-#[cfg(test)]
-use super::model::MAX_VERTICES_PER_MOB;
-use super::model::{self, BLAST_TIME, EntityVertex};
-use super::{Event, MobState, MobsFrame, pose_of};
+use super::track::{Shown, due, shown, turn};
 use crate::combat::{Aim, aim_at};
-use crate::net::track::{Shown, due, shown, turn};
+use crate::mobs::model::{self, BLAST_TIME, EntityVertex};
+use crate::mobs::{Event, MobState, MobsFrame, pose_of};
 
 /// 最多留几条"怪物的样子"：主机每秒发 20 条，40 条是 2 秒。
 pub const MAX_FRAMES: usize = 40;
@@ -195,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_single_frame_draws_what_the_host_draws() {
-        let mut mobs = Mobs::new(1, crate::maps::Monsters::hills());
+        let mut mobs = Mobs::new(1, crate::mobs::Monsters::hills());
         mobs.add(MobKind::Mudling, Vec3::new(2.5, 64.0, 0.5));
         mobs.add(MobKind::Mushroom, Vec3::new(-4.5, 64.0, 3.5));
         let mut remote = Remote::default();
@@ -243,7 +241,7 @@ mod tests {
         remote.push(t0, frame(vec![mudling(1, 0.0), mudling(2, 5.0)]));
         remote.push(t0 + ms(50), frame(vec![mudling(1, 0.0)]));
         let before = drawn(&remote, t0 + DELAY + ms(30));
-        assert_eq!(before.len(), 2 * MAX_VERTICES_PER_MOB);
+        assert_eq!(before.len(), 2 * host_draws(&mudling(1, 0.0)).len());
         assert_eq!(remote.count(t0 + DELAY + ms(30)), 2);
         let after = drawn(&remote, t0 + DELAY + ms(50));
         assert!(close(&after, &host_draws(&mudling(1, 0.0))));

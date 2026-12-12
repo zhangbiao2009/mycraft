@@ -166,6 +166,16 @@ pub(crate) fn within_sword_reach(eye: Vec3, body: &Aabb) -> bool {
     eye.distance(eye.clamp(body.min, body.max)) <= SWORD_REACH + STRIKE_SLACK
 }
 
+/// 手里拿着什么，拿着的东西在干什么：剑的挥砍进度（0..1，没在挥时是 `None`），
+/// 或者弓拉了多少（0..=1，没在拉时是 `None`）。
+///
+/// 联机时它也在消息里（`player::PlayerState`），所以能序列化。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Held {
+    Sword(Option<f32>),
+    Bow(Option<f32>),
+}
+
 /// 剑的两个计时：挥砍动画、攻击冷却。
 ///
 /// 两个是分开的：每次按左键都挥一下（动画从头开始），但只有**砍中**怪物才开始冷却。
