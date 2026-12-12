@@ -41,62 +41,12 @@
 
 use font8x8::legacy::BASIC_LEGACY;
 
-pub use crate::renderer::hud::{GOLD, RED, WHITE};
-use crate::renderer::hud::{HudVertex, OUTLINE, pixel_rect};
+use crate::lines::{Align, Line};
+use crate::renderer::flat::{HudVertex, OUTLINE, pixel_rect};
 
-/// 提示用的浅灰色：sRGB (160, 160, 160) 的线性值。比 HUD 里空心的灰（70）亮，深色底上看得清。
-pub const GREY: [f32; 4] = [0.352, 0.352, 0.352, 1.0];
-
-/// 一行字在整块字里怎么摆。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    Center,
-}
-
-/// 一行字。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Line {
-    pub text: String,
-    /// 线性空间的 RGBA（为什么见 `HudVertex`）。
-    pub color: [f32; 4],
-    /// 一个字的点阵里一个点画成几个"单位"见方：1 是普通字，2 是大字（标题）。
-    pub size: u32,
-    pub align: Align,
-}
-
-impl Line {
-    /// 一行普通大小、靠左、白色的字。
-    pub fn new(text: impl Into<String>) -> Line {
-        Line {
-            text: text.into(),
-            color: WHITE,
-            size: 1,
-            align: Align::Left,
-        }
-    }
-
-    /// 大字：每个点 2 × 2 个单位。
-    pub fn big(self) -> Line {
-        Line { size: 2, ..self }
-    }
-
-    /// 在整块字里居中。
-    pub fn centered(self) -> Line {
-        Line {
-            align: Align::Center,
-            ..self
-        }
-    }
-
-    pub fn color(self, color: [f32; 4]) -> Line {
-        Line { color, ..self }
-    }
-
-    /// 这一行有多宽（单位）。
-    fn width(&self) -> u32 {
-        self.text.chars().count() as u32 * GLYPH * self.size
-    }
+/// 这一行有多宽（单位）。
+fn line_width(line: &Line) -> u32 {
+    line.text.chars().count() as u32 * GLYPH * line.size
 }
 
 /// 一整块字放在窗口的哪里（见模块注释"放在哪里"）。
@@ -133,7 +83,7 @@ pub struct Layout {
 /// 只有 `Top` 用。
 pub fn layout(lines: &[Line], place: Place, width: u32, height: u32, scale: f32) -> Layout {
     // 整块字的宽、高（单位）。最后一行下面不空。
-    let units_wide = lines.iter().map(Line::width).max().unwrap_or(0);
+    let units_wide = lines.iter().map(line_width).max().unwrap_or(0);
     let units_high = lines
         .iter()
         .map(|line| (GLYPH + LINE_GAP) * line.size)
@@ -194,7 +144,7 @@ fn draw_lines(
         let unit = at.dot * line.size;
         let indent = match line.align {
             Align::Left => 0,
-            Align::Center => (at.width - line.width() * at.dot) / 2,
+            Align::Center => (at.width - line_width(line) * at.dot) / 2,
         };
         // 影子错开一个单位：往右是 x 加，往下是"从上边数"加。
         let shift = if shadow.is_some() { unit } else { 0 };
@@ -253,6 +203,7 @@ fn runs(bits: u8) -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lines::{GOLD, GREY, WHITE};
 
     /// 顶点换回物理像素（从窗口左上角数起），每 6 个一个矩形：(左, 上, 右, 下)。
     fn rects(vertices: &[HudVertex], width: u32, height: u32) -> Vec<(f32, f32, f32, f32)> {

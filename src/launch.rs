@@ -30,10 +30,11 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::app::{App, WINDOW_TITLE};
+use crate::lines::Line;
 use crate::maps::{self, Map, MapInfo};
 use crate::menu::{Choice, Menu, Press};
 use crate::net::{PORT, Session};
-use crate::renderer::{Line, Place, Renderer};
+use crate::renderer::{Place, Renderer};
 use crate::save::{self, Opened, Saves};
 use crate::watchdog::Heartbeat;
 
@@ -41,9 +42,9 @@ use crate::watchdog::Heartbeat;
 pub const USAGE: &str =
     "usage: mycraft [--map ID [--new]] [--host] | mycraft --join [ADDRESS[:PORT]]";
 
-/// 怎么玩：启动参数决定。
+/// 这台电脑在这一局里是什么角色：一个人玩、当主机、还是加入。启动参数决定。
 #[derive(Debug, PartialEq)]
-pub enum Mode {
+pub enum Role {
     /// 一个人玩，不开任何端口。
     Alone,
     /// 一边玩一边当主机。
@@ -55,7 +56,7 @@ pub enum Mode {
 /// 启动参数说的：怎么玩，选了哪张地图（没选是 `None`：先出选地图的画面，M12c；加入的人一定是 `None`），
 /// 要不要从头开始（`--new`，M12b：不读存档，原来的存档留成 `.old`；只能和 `--map` 一起）。
 pub struct Start {
-    pub mode: Mode,
+    pub role: Role,
     map: Option<&'static MapInfo>,
     new: bool,
 }
@@ -63,7 +64,7 @@ pub struct Start {
 impl Start {
     /// 要不要先出选地图的画面（M12c）：没带 `--map`、又不是加入（加入的人玩主机的地图）。
     pub fn needs_menu(&self) -> bool {
-        self.map.is_none() && !matches!(self.mode, Mode::Join(_))
+        self.map.is_none() && !matches!(self.role, Role::Join(_))
     }
 }
 
@@ -98,21 +99,21 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, Strin
             true
         }
     };
-    let mode = match rest[..] {
-        [] => Mode::Alone,
-        ["--host"] => Mode::Host,
-        ["--join"] => Mode::Join(None),
+    let role = match rest[..] {
+        [] => Role::Alone,
+        ["--host"] => Role::Host,
+        ["--join"] => Role::Join(None),
         ["--join", address] => parse_address(address)
-            .map(|addr| Mode::Join(Some(addr)))
+            .map(|addr| Role::Join(Some(addr)))
             .ok_or_else(|| format!("not an address: {address}; {USAGE}"))?,
         _ => return Err(USAGE.to_string()),
     };
-    if map.is_some() && matches!(mode, Mode::Join(_)) {
+    if map.is_some() && matches!(role, Role::Join(_)) {
         return Err(format!(
             "--map does not go with --join: a guest plays the host's map; {USAGE}"
         ));
     }
-    if new && matches!(mode, Mode::Join(_)) {
+    if new && matches!(role, Role::Join(_)) {
         return Err(format!(
             "--new does not go with --join: a guest plays the host's world; {USAGE}"
         ));
@@ -123,7 +124,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Start, Strin
             "--new goes with --map: it starts that map over (without --map the menu asks); {USAGE}"
         ));
     }
-    Ok(Start { mode, map, new })
+    Ok(Start { role, map, new })
 }
 
 /// `192.168.1.5`（用游戏的端口）或者 `192.168.1.5:5000`。
@@ -139,17 +140,17 @@ fn parse_address(text: &str) -> Option<SocketAddr> {
 /// `--new` 时从头开始），或者找到主机加入（玩主机的世界，没有存档：`None`）。
 /// 失败时日志写明原因，返回退出码。
 pub fn start_session(start: Start) -> Result<(Session, Option<Opened>), i32> {
-    match start.mode {
-        Mode::Join(target) => {
+    match start.role {
+        Role::Join(target) => {
             let session = Session::join(target).map_err(|err| {
                 log::error!("{err}");
                 1
             })?;
             Ok((session, None))
         }
-        mode => {
+        role => {
             let map = Arc::new((start.map.unwrap_or(&maps::MAPS[0]).build)());
-            let (session, opened) = begin(map, mode == Mode::Host, start.new)?;
+            let (session, opened) = begin(map, role == Role::Host, start.new)?;
             Ok((session, Some(opened)))
         }
     }
@@ -378,31 +379,31 @@ mod tests {
     use super::*;
 
     /// 看启动参数，交出怎么玩和选了哪张地图的 id（没选是 `None`）。
-    fn args(list: &[&str]) -> Result<(Mode, Option<&'static str>), String> {
+    fn args(list: &[&str]) -> Result<(Role, Option<&'static str>), String> {
         parse_args(list.iter().map(|arg| arg.to_string()))
-            .map(|start| (start.mode, start.map.map(|info| info.id)))
+            .map(|start| (start.role, start.map.map(|info| info.id)))
     }
 
     #[test]
     fn no_arguments_is_alone() {
-        assert_eq!(args(&[]), Ok((Mode::Alone, None)));
+        assert_eq!(args(&[]), Ok((Role::Alone, None)));
     }
 
     #[test]
     fn host_and_join() {
-        assert_eq!(args(&["--host"]), Ok((Mode::Host, None)));
-        assert_eq!(args(&["--join"]), Ok((Mode::Join(None), None)));
+        assert_eq!(args(&["--host"]), Ok((Role::Host, None)));
+        assert_eq!(args(&["--join"]), Ok((Role::Join(None), None)));
         assert_eq!(
             args(&["--join", "192.168.1.5"]),
             Ok((
-                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], PORT)))),
+                Role::Join(Some(SocketAddr::from(([192, 168, 1, 5], PORT)))),
                 None
             ))
         );
         assert_eq!(
             args(&["--join", "192.168.1.5:5000"]),
             Ok((
-                Mode::Join(Some(SocketAddr::from(([192, 168, 1, 5], 5000)))),
+                Role::Join(Some(SocketAddr::from(([192, 168, 1, 5], 5000)))),
                 None
             ))
         );
@@ -411,14 +412,14 @@ mod tests {
     /// `--map` 选地图：一个人玩、当主机都行，写在 `--host` 前面、后面都行。
     #[test]
     fn map_chooses_the_map() {
-        assert_eq!(args(&["--map", "arena"]), Ok((Mode::Alone, Some("arena"))));
+        assert_eq!(args(&["--map", "arena"]), Ok((Role::Alone, Some("arena"))));
         assert_eq!(
             args(&["--host", "--map", "castle"]),
-            Ok((Mode::Host, Some("castle")))
+            Ok((Role::Host, Some("castle")))
         );
         assert_eq!(
             args(&["--map", "castle", "--host"]),
-            Ok((Mode::Host, Some("castle")))
+            Ok((Role::Host, Some("castle")))
         );
     }
 

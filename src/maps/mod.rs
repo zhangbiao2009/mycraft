@@ -9,17 +9,7 @@
 //!
 //! 代价是加一张地图要重新编译，反正更新游戏本来就要 `git pull` 再编译。
 //!
-//! ## 区块怎么生成
-//!
-//! ```text
-//!  地图开始时算一次：Builder 里摆好的每一格 ──按区块分好──→ placed[区块坐标] = [(区块内坐标, 方块)…]
-//!
-//!  生成一个区块（主线程或者后台线程）：
-//!    地形（山地的噪声 / 平地）──→ 再把 placed[这个区块] 摆上去（盖住地形，摆空气就是挖掉）
-//! ```
-//!
-//! 每个区块只拿自己的那份，所以先生成哪个区块都一样，跨区块的城墙也不会断开。
-//! 地图放在 `Arc` 里，后台线程生成区块时只克隆指针。
+//! 区块怎么按地图生成见 world/land.rs：世界只拿着地图的地面（`Land`），不拿整张地图。
 //!
 //! ## `revision`
 //!
@@ -32,38 +22,18 @@ mod castle;
 mod hills;
 mod meadow;
 
-#[cfg(test)]
 use std::sync::Arc;
 
 use glam::{IVec2, IVec3};
 
 use crate::goal::Goal;
 use crate::mobs::Monsters;
+use crate::world::Land;
 use crate::world::block::Block;
+#[cfg(test)]
 use crate::world::chunk::Chunk;
-use crate::world::terrain;
 
 pub use builder::Builder;
-use builder::Placed;
-
-/// 地形：原来的噪声山地，或者一马平川。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Terrain {
-    /// 原来的地形：噪声算高度，40–90 格，有树（见 world/terrain.rs）。
-    Hills,
-    /// 平地：每一列的地面都在 `height`，分层和山地一样，不长树。
-    Flat { height: i32 },
-}
-
-impl Terrain {
-    /// 种子是 `seed` 时，(x, z) 这一列地面最上面那格的 y（不算地图摆上去的方块）。
-    pub fn surface_height(self, seed: u32, x: i32, z: i32) -> i32 {
-        match self {
-            Terrain::Hills => terrain::surface_height(seed, x, z),
-            Terrain::Flat { height } => height,
-        }
-    }
-}
 
 /// 一张地图。开始时由它的 `build` 函数做出来，之后不再变。
 pub struct Map {
@@ -75,17 +45,12 @@ pub struct Map {
     pub about: &'static str,
     /// 地图的样子改了就加 1（见模块注释）。
     pub revision: u32,
-    /// 地形噪声和怪物的随机数都用它。
-    pub seed: u32,
-    pub terrain: Terrain,
-    /// 出生、复活的那一列 (x, z)：站在这一列最高的方块上面、这一格的中心。
-    pub spawn: IVec2,
+    /// 地面：种子、地形、出生的那一列、摆上去的方块（见 world/land.rs）。世界只拿着它。
+    pub land: Arc<Land>,
     /// 怪物怎么出（见 `Monsters`）。
     pub monsters: Monsters,
     /// 目标（M12d，见 goal.rs）：一起打倒几个怪物、守住几秒；没有就是随便玩。
     pub goal: Option<Goal>,
-    /// 摆上去的方块，按区块分好（见 `Placed`）。
-    placed: Placed,
 }
 
 impl Map {
@@ -99,18 +64,14 @@ impl Map {
         monsters: Monsters,
         builder: Builder,
     ) -> Map {
-        let (seed, terrain, placed) = builder.finish();
         Map {
             id,
             name,
             about,
             revision,
-            seed,
-            terrain,
-            spawn,
+            land: Arc::new(builder.finish(spawn)),
             monsters,
             goal: None,
-            placed,
         }
     }
 
@@ -120,19 +81,6 @@ impl Map {
             goal: Some(goal),
             ..self
         }
-    }
-
-    /// 生成一个区块：先按地形填，再把落在这个区块里的方块摆上去（见模块注释）。
-    /// 纯函数，在后台线程上跑。
-    pub fn generate_chunk(&self, chunk_pos: IVec2) -> Chunk {
-        let mut chunk = match self.terrain {
-            Terrain::Hills => terrain::generate_chunk(self.seed, chunk_pos),
-            Terrain::Flat { height } => terrain::flat_chunk(height),
-        };
-        for &(local, block) in self.placed.get(&chunk_pos).into_iter().flatten() {
-            chunk.set(local, block);
-        }
-        chunk
     }
 }
 
@@ -189,10 +137,10 @@ pub fn ids() -> String {
         .join(", ")
 }
 
-/// 测试用：换一个种子的山地（原来很多测试用 `World::new(种子)`）。
+/// 测试用：换一个种子的山地的地面（原来很多测试用 `World::new(种子)`）。
 #[cfg(test)]
-pub fn hills_with_seed(seed: u32) -> Arc<Map> {
-    Arc::new(hills::with_seed(seed))
+pub fn hills_with_seed(seed: u32) -> Arc<Land> {
+    hills::with_seed(seed).land
 }
 
 /// 测试用的地图：`builder` 里摆好的方块（地形、种子也在它里面），出生点 `spawn`，没有怪物。
@@ -235,7 +183,7 @@ impl<'a> Probe<'a> {
         let mut chunks = self.chunks.borrow_mut();
         let chunk = chunks
             .entry(chunk_pos)
-            .or_insert_with(|| self.map.generate_chunk(chunk_pos));
+            .or_insert_with(|| self.map.land.generate_chunk(chunk_pos));
         chunk.get(local)
     }
 
@@ -252,6 +200,7 @@ impl<'a> Probe<'a> {
 mod tests {
     use super::*;
     use crate::goal::Goal;
+    use crate::world::Terrain;
     use crate::world::block::Block;
     use crate::world::chunk::{CHUNK_HEIGHT, CHUNK_SIZE, split_block_pos};
     use crate::world::terrain;
@@ -271,12 +220,12 @@ mod tests {
     fn the_hills_map_is_the_old_world() {
         let hills = (find("hills").unwrap().build)();
         assert_eq!(
-            (hills.id, hills.seed, hills.spawn),
+            (hills.id, hills.land.seed, hills.land.spawn),
             ("hills", 2026, IVec2::ZERO)
         );
         for pos in [IVec2::ZERO, IVec2::new(-3, 2), IVec2::new(5, -7)] {
             assert!(
-                hills.generate_chunk(pos) == terrain::generate_chunk(2026, pos),
+                hills.land.generate_chunk(pos) == terrain::generate_chunk(2026, pos),
                 "{pos}"
             );
         }
@@ -286,7 +235,7 @@ mod tests {
     #[test]
     fn flat_terrain_is_level() {
         let map = test_map(Builder::new(1, Terrain::Flat { height: 60 }), IVec2::ZERO);
-        let chunk = map.generate_chunk(IVec2::new(2, -1));
+        let chunk = map.land.generate_chunk(IVec2::new(2, -1));
         for z in 0..CHUNK_SIZE {
             for x in 0..CHUNK_SIZE {
                 let at = |y| chunk.get(IVec3::new(x, y, z));
@@ -305,8 +254,8 @@ mod tests {
         let mut builder = Builder::new(1, Terrain::Flat { height: 60 });
         builder.fill(IVec3::new(-2, 61, 5), IVec3::new(2, 61, 5), Block::Planks);
         let map = test_map(builder, IVec2::ZERO);
-        let left = map.generate_chunk(IVec2::new(-1, 0));
-        let right = map.generate_chunk(IVec2::new(0, 0));
+        let left = map.land.generate_chunk(IVec2::new(-1, 0));
+        let right = map.land.generate_chunk(IVec2::new(0, 0));
         for x in -2..=2 {
             let (chunk_pos, local) = split_block_pos(IVec3::new(x, 61, 5));
             let chunk = if chunk_pos.x == -1 { &left } else { &right };
@@ -318,8 +267,8 @@ mod tests {
             Block::Air
         );
         // 反过来先生成右边，结果一样。
-        assert!(map.generate_chunk(IVec2::new(0, 0)) == right);
-        assert!(map.generate_chunk(IVec2::new(-1, 0)) == left);
+        assert!(map.land.generate_chunk(IVec2::new(0, 0)) == right);
+        assert!(map.land.generate_chunk(IVec2::new(-1, 0)) == left);
     }
 
     /// 摆空气就是挖掉地形。
@@ -328,7 +277,7 @@ mod tests {
         let mut builder = Builder::new(1, Terrain::Flat { height: 60 });
         builder.fill(IVec3::new(3, 58, 3), IVec3::new(4, 60, 4), Block::Air);
         let map = test_map(builder, IVec2::ZERO);
-        let chunk = map.generate_chunk(IVec2::ZERO);
+        let chunk = map.land.generate_chunk(IVec2::ZERO);
         assert_eq!(chunk.get(IVec3::new(3, 58, 4)), Block::Air);
         assert_eq!(chunk.get(IVec3::new(4, 60, 3)), Block::Air);
         assert_eq!(chunk.get(IVec3::new(3, 57, 3)), Block::Dirt);
@@ -348,7 +297,7 @@ mod tests {
         for info in MAPS {
             let map = (info.build)();
             let probe = Probe::new(&map);
-            let (x, z) = (map.spawn.x, map.spawn.y);
+            let (x, z) = (map.land.spawn.x, map.land.spawn.y);
             let top = probe.top(x, z);
             for y in [top + 1, top + 2] {
                 assert_eq!(probe.block(IVec3::new(x, y, z)), Block::Air, "{}", map.id);

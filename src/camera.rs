@@ -75,6 +75,12 @@ pub fn heading(yaw: f32) -> Vec3 {
     Vec3::new(sin_yaw, 0.0, -cos_yaw)
 }
 
+/// 反过来：水平方向 `dir` 朝着的 yaw。heading(yaw) = (sin, 0, −cos)，所以 yaw = atan2(x, −z)。
+/// 结果在 −π..π 里；`dir` 不必是单位向量（atan2 只看比例），但不能是 0。
+pub fn yaw_toward(dir: Vec3) -> f32 {
+    dir.x.atan2(-dir.z)
+}
+
 /// 从哪儿看：第一人称（从眼睛看，开局）还是第三人称（从身后看）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
@@ -248,6 +254,14 @@ mod tests {
     use super::*;
     use crate::timestep::PHYSICS_DT;
     use glam::Vec3;
+
+    /// 从方向算回朝向，再算方向，回到原来的 yaw（yaw 在 −π..π 里）。
+    #[test]
+    fn yaw_toward_undoes_heading() {
+        for yaw in [-3.0, -1.0, 0.0, 0.5, 2.0, 3.1] {
+            assert!((yaw_toward(heading(yaw)) - yaw).abs() < 1e-5, "{yaw}");
+        }
+    }
 
     #[test]
     fn only_first_person_shows_the_crosshair() {

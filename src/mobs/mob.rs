@@ -6,13 +6,12 @@ use std::f32::consts::TAU;
 use glam::{IVec3, Vec3};
 
 use super::kind::{Stats, stats};
-use super::model::{self, Pose};
 use super::{Event, MobKind, MobState};
-use crate::body::Body;
-use crate::camera::heading;
+use crate::body::{Body, limb_swing};
+use crate::camera::{heading, yaw_toward};
 use crate::collision::Aabb;
 use crate::combat::{Hit, on_mob};
-use crate::player::EYE_HEIGHT;
+use crate::player::eye_above_feet;
 use crate::projectile::sweep;
 use crate::rng::Rng;
 
@@ -39,7 +38,7 @@ const SPIT_INTERVAL: f32 = 3.0;
 const MOUTH_HEIGHT: f32 = 0.55;
 const MOUTH_FORWARD: f32 = 0.35;
 /// 紫蘑菇两只眼睛中间在脚底往上多高、往前多远（格）：它从这里看玩家。和模型里眼睛的位置一样
-/// （model/mod.rs 的 `mushroom`：眼睛在 0.72–0.82 高、菌柄正面再往前 0.01–0.02）。
+/// （model/mobs.rs 的 `mushroom`：眼睛在 0.72–0.82 高、菌柄正面再往前 0.01–0.02）。
 const EYES_HEIGHT: f32 = 0.77;
 const EYES_FORWARD: f32 = 0.31;
 /// 两个身体中心相距这么近（格）时点燃引信。
@@ -60,7 +59,7 @@ const FALL_TIME: f32 = 0.5;
 
 /// 一个怪物走一步时做了什么（大多数时候什么也没做，是 `None`）。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Act {
+pub(super) enum MobAct {
     /// 泥巴人贴身打了玩家一下。
     Hit,
     /// 火药桶的引信烧完，炸了。
@@ -165,7 +164,7 @@ impl Mob {
     /// 和孢子球飞的时候查方块用同一个 `sweep`（体素 DDA：线段经过的每一格按顺序查，一格也不漏；
     /// 起点所在的那一格不查）。
     fn sees(&self, player: &Aabb, is_solid: impl Fn(IVec3) -> bool) -> Option<Vec3> {
-        let eye = player.center().with_y(player.min.y + EYE_HEIGHT);
+        let eye = eye_above_feet(feet_of(player));
         [player.center(), eye]
             .into_iter()
             .find(|&at| sweep(self.eyes(), at, &is_solid).is_none())
@@ -239,7 +238,7 @@ impl Mob {
         rng: &mut Rng,
         dt: f32,
         is_solid: impl Fn(IVec3) -> bool,
-    ) -> Option<Act> {
+    ) -> Option<MobAct> {
         if self.exploded() {
             return None;
         }
@@ -264,21 +263,20 @@ impl Mob {
             self.decide(to_player, in_reach, rng, dt)
         };
         // 追的时候面朝玩家（站住打人、站住烧引信时也是），溜达时面朝移动的方向；
-        // 方向是 0（站着不动、或者正好站在玩家的位置上）时保持原来的朝向。
-        // heading(yaw) = (sin, 0, −cos)，所以 yaw = atan2(x, −z)。
+        // 方向是 0（站着不动、或者正好站在玩家的位置上）时保持原来的朝向（yaw_toward 不能吃 0）。
         let facing = match to_player {
             Some(to_player) if self.is_chasing() || burning => to_player,
             _ => velocity,
         };
         if facing != Vec3::ZERO {
-            self.yaw = facing.x.atan2(-facing.z);
+            self.yaw = yaw_toward(facing);
         }
 
         let blocked = self.body.walk(velocity, self.bumped, dt, &is_solid);
         self.bumped = (blocked.x || blocked.z) && velocity != Vec3::ZERO;
 
         if self.exploded() {
-            return Some(Act::Explode);
+            return Some(MobAct::Explode);
         }
 
         // 只有泥巴人贴身打人；紫蘑菇离玩家 16 格以内时吐孢子球（16 比开始追的 20 近，
@@ -292,7 +290,7 @@ impl Mob {
         match (self.kind, target, to_player) {
             (MobKind::Mudling, Some(player), _) if touches(&self.body.aabb(), player) => {
                 self.cooldown = ATTACK_COOLDOWN;
-                Some(Act::Hit)
+                Some(MobAct::Hit)
             }
             // 从嘴吐，瞄它看得见的那一点：孢子球的弧线在这条直线上面，直线下面的土坎挡不住它。
             (MobKind::Mushroom, Some(player), Some(to_player))
@@ -300,7 +298,7 @@ impl Mob {
             {
                 let at = self.sees(player, &is_solid)?;
                 self.cooldown = SPIT_INTERVAL;
-                Some(Act::Spit {
+                Some(MobAct::Spit {
                     from: self.mouth(),
                     at,
                 })
@@ -379,11 +377,25 @@ impl Mob {
     }
 }
 
+/// 画一个怪物需要知道的全部（怎么画见 model/mobs.rs）：什么怪、脚底在哪、面朝哪、四肢摆了多少（弧度）、
+/// 是不是红的（刚挨了一剑）、倒下了多少（0 站着，1 躺平）、
+/// 是不是白的（火药桶的引信烧着时一闪一闪）、放大了多少倍（火药桶快爆炸时变大）。
+pub struct Pose {
+    pub kind: MobKind,
+    pub feet: Vec3,
+    pub yaw: f32,
+    pub swing: f32,
+    pub red: bool,
+    pub fall: f32,
+    pub white: bool,
+    pub scale: f32,
+}
+
 /// 按样子 `state` 画怪物的姿势：主机画自己的怪物、加入的一方画主机发来的，都用它，两边画得一样。
 /// `step` 是这一步（加入的一方：前后两个样子之间）走了多远：四肢摆动的相位跟着走过的距离走，
 /// 所以走得快摆得也快，站着时四肢是直的。
-pub(crate) fn pose_of(state: &MobState, step: f32) -> Pose {
-    let swing = model::limb_swing(state.walked, step);
+pub fn pose_of(state: &MobState, step: f32) -> Pose {
+    let swing = limb_swing(state.walked, step);
     // 倒下的时候一直是红的，四肢不摆（就算被击退推着滑）。
     let (red, fall, swing) = match state.dying {
         Some(time) => (true, (time / FALL_TIME).min(1.0), 0.0),
@@ -429,7 +441,7 @@ pub(super) fn feet_of(aabb: &Aabb) -> Vec3 {
 mod tests {
     use super::*;
     use crate::mobs::testing::*;
-    use crate::player::Player;
+    use crate::player::{EYE_HEIGHT, Player};
     use std::f32::consts::FRAC_PI_2;
 
     #[test]
@@ -560,7 +572,7 @@ mod tests {
         let mut mob = mudling_at(0.5, 0.5);
         let player = player_at(1.4, 0.5);
         let attacks: Vec<usize> = (1..=150)
-            .filter(|_| mob.step(Some(&player), &mut rng, DT, ground) == Some(Act::Hit))
+            .filter(|_| mob.step(Some(&player), &mut rng, DT, ground) == Some(MobAct::Hit))
             .collect();
         assert_eq!(attacks.len(), 3, "{attacks:?}");
         assert_eq!(attacks[0], 1);
@@ -635,7 +647,7 @@ mod tests {
     // ---- 紫蘑菇 ----
 
     /// 紫蘑菇对着 `player` 走 `steps` 步，返回每一步做了什么。
-    fn mushroom_steps(mob: &mut Mob, player: Option<&Aabb>, steps: usize) -> Vec<Option<Act>> {
+    fn mushroom_steps(mob: &mut Mob, player: Option<&Aabb>, steps: usize) -> Vec<Option<MobAct>> {
         let mut rng = Rng::new(1);
         (0..steps)
             .map(|_| mob.step(player, &mut rng, DT, ground))
@@ -667,15 +679,15 @@ mod tests {
             sweep(mob.mouth(), player.center(), bump).is_some(),
             "the bump must hide the body centre from the mouth"
         );
-        let aim = Act::Spit {
+        let aim = MobAct::Spit {
             from: mob.mouth(),
             at: eye,
         };
         assert_eq!(act, Some(aim));
     }
 
-    fn is_spit(act: &Option<Act>) -> bool {
-        matches!(act, Some(Act::Spit { .. }))
+    fn is_spit(act: &Option<MobAct>) -> bool {
+        matches!(act, Some(MobAct::Spit { .. }))
     }
 
     #[test]
@@ -694,7 +706,7 @@ mod tests {
             }
             // 挡着的没了：冷却早就好了（没吐也没白等），马上吐，从嘴对准玩家身体的中心。
             let act = mob.step(Some(&player), &mut rng, DT, ground);
-            let aim = Act::Spit {
+            let aim = MobAct::Spit {
                 from: mob.mouth(),
                 at: player.center(),
             };
@@ -875,7 +887,7 @@ mod tests {
         for _ in 0..80 {
             assert_ne!(
                 keg.step(Some(&player), &mut rng, DT, ground),
-                Some(Act::Hit)
+                Some(MobAct::Hit)
             );
         }
     }

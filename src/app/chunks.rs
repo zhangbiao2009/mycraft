@@ -95,7 +95,7 @@ pub(super) fn load_chunks(
             start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    heartbeat.enter(Stage::Update);
+    heartbeat.enter(Stage::Game);
 }
 
 /// 生成区块 `pos` 的网格并上传到 GPU，替换掉旧的。返回顶点数。
@@ -120,7 +120,7 @@ pub(super) fn remesh_dirty(world: &mut World, renderer: &mut Renderer, heartbeat
     for &pos in &chunks {
         upload_mesh(world, renderer, pos);
     }
-    heartbeat.enter(Stage::Update);
+    heartbeat.enter(Stage::Game);
     log::debug!(
         "Remeshed {} chunks in {:.2} ms",
         chunks.len(),

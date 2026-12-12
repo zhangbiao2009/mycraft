@@ -24,8 +24,9 @@
 use glam::{IVec2, IVec3};
 
 use crate::goal::Goal;
-use crate::maps::{Builder, Map, Terrain, mark_nest};
+use crate::maps::{Builder, Map, mark_nest};
 use crate::mobs::{MobKind, Monsters, Nest, Weights};
+use crate::world::Terrain;
 use crate::world::block::Block;
 
 pub const ID: &str = "castle";
@@ -243,6 +244,9 @@ mod tests {
         }
         assert_eq!(map.monsters.roaming, None);
         assert_eq!(map.monsters.respawn_clear, 6.0);
-        assert_eq!((map.id, map.seed, map.spawn), ("castle", 11, IVec2::ZERO));
+        assert_eq!(
+            (map.id, map.land.seed, map.land.spawn),
+            ("castle", 11, IVec2::ZERO)
+        );
     }
 }

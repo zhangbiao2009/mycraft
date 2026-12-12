@@ -1,5 +1,5 @@
-//! 结构图（ARCHITECTURE.md 五"谁不能用谁"）里能自动查的两件事：
-//! 规则和界面模块不往上用（第 3 条），文件不越写越长。
+//! 结构图（ARCHITECTURE.md）里能自动查的几件事：每个模块只用自己这一层和下面几层的模块
+//! （一"分层"：下面的不用上面的），规则、界面和模型模块不碰显卡、声卡（五第 3 条），文件不越写越长。
 //!
 //! 读 src/ 下的源文件，只看正式代码：第一个"`#[cfg(test)]` 下一行就是 `mod 名字 {`"之前的部分，
 //! 整个文件只给测试用的（开头写着 `#![cfg(test)]`）不算。切法和
@@ -12,12 +12,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 它们不能用的上层模块：接线、联机、画面、声音。
-const UPPER: &[&str] = &["app", "launch", "net", "renderer", "sound"];
-/// 它们也不能碰的外部库：显卡（wgpu）、声卡（cpal）。
+/// 规则、界面、模型模块不能碰的外部库：显卡（wgpu）、声卡（cpal）。
 const OUTSIDE: &[&str] = &["wgpu", "cpal"];
 /// 现在的例外：(模块, 它用了谁)。和 ARCHITECTURE.md 五"现在的例外"是同一张表。
-const ALLOWED: &[(&str, &str)] = &[("goal", "renderer"), ("menu", "renderer")];
+const ALLOWED: &[(&str, &str)] = &[];
 
 /// 一个文件的正式代码最多多少行（空行、注释都算，和 measure.py 的"代码"一栏一样）。
 const MAX_LINES: usize = 800;
@@ -26,29 +24,42 @@ const CAPS: &[(&str, usize)] = &[("net/mod.rs", 1150)];
 /// 有上限的文件短了这么多，就该把上限调低。
 const SHRINK: usize = 50;
 
+/// 分层表从上往下排：每个模块只用同一行和下面几行的模块，用了上面一行的就是往上用。
+/// 规则、界面、模型（`pure_modules`）另外不碰 wgpu、cpal。
 #[test]
-fn rule_and_interface_modules_stay_off_the_upper_layers() {
+fn no_module_uses_a_layer_above_it() {
+    let rows = layer_rows();
+    let row_of = |module: &str| {
+        rows.iter()
+            .position(|(_, modules)| modules.iter().any(|m| m == module))
+    };
+    let pure = pure_modules();
     let mut seen = BTreeSet::new();
     let mut wrong = Vec::new();
-    let checked = checked_modules();
     for (rel, code) in sources() {
         let module = top_module(&rel);
-        if !checked.contains(module) {
+        // 不在表里的模块由 `every_module_has_a_layer` 报。
+        let Some(row) = row_of(module) else {
             continue;
-        }
+        };
         let text = code
             .iter()
             .map(|line| strip_comments_and_strings(line))
             .collect::<Vec<_>>()
             .join("\n");
         let used = crate_uses(&text);
+        let upper = used
+            .iter()
+            .map(String::as_str)
+            .filter(|m| row_of(m).is_some_and(|r| r < row));
         let outside = OUTSIDE
             .iter()
-            .filter(|lib| text.contains(&format!("{lib}::")));
-        for name in UPPER.iter().filter(|m| used.contains(**m)).chain(outside) {
+            .copied()
+            .filter(|lib| pure.contains(module) && text.contains(&format!("{lib}::")));
+        for name in upper.chain(outside) {
             match ALLOWED
                 .iter()
-                .find(|&&(m, used)| m == module && used == *name)
+                .find(|&&(m, used)| m == module && used == name)
             {
                 Some(&pair) => {
                     seen.insert(pair);
@@ -59,7 +70,7 @@ fn rule_and_interface_modules_stay_off_the_upper_layers() {
     }
     assert!(
         wrong.is_empty(),
-        "rule and interface modules use upper layers (ARCHITECTURE.md 五, rule 3):\n{}",
+        "modules use a layer above them (ARCHITECTURE.md 一) or, being pure, wgpu/cpal (五, rule 3):\n{}",
         wrong.join("\n")
     );
     let gone: Vec<_> = ALLOWED
@@ -214,18 +225,18 @@ fn layer_rows() -> Vec<(String, Vec<String>)> {
     rows
 }
 
-/// 规则模块和界面模块：分层表里层的名字写着"纯逻辑"的那两行（界面、规则）。
+/// 不碰显卡、声卡的模块：分层表里层的名字写着"纯逻辑"的那两行（界面、规则）和写着"纯函数"的那一行（模型）。
 /// 从表里读、不在这里另抄一份：表里加了新的规则模块，这里自动跟着查。
-/// 一定要正好两行：哪一行的名字改了、"纯逻辑"没了，那一行的模块就悄悄不查了。
-fn checked_modules() -> BTreeSet<String> {
+/// 一定要正好三行：哪一行的名字改了、"纯逻辑""纯函数"没了，那一行的模块就悄悄不查了。
+fn pure_modules() -> BTreeSet<String> {
     let rows: Vec<_> = layer_rows()
         .into_iter()
-        .filter(|(layer, _)| layer.contains("纯逻辑"))
+        .filter(|(layer, _)| layer.contains("纯逻辑") || layer.contains("纯函数"))
         .collect();
     assert_eq!(
         rows.len(),
-        2,
-        "expected the two 纯逻辑 rows (界面, 规则) in the table of ARCHITECTURE.md \"一、分层\", found {rows:?}"
+        3,
+        "expected the two 纯逻辑 rows (界面, 规则) and the 纯函数 row (模型) in the table of ARCHITECTURE.md \"一、分层\", found {rows:?}"
     );
     rows.into_iter().flat_map(|(_, modules)| modules).collect()
 }

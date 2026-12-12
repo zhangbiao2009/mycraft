@@ -27,9 +27,9 @@ use std::sync::mpsc::SyncSender;
 use glam::Vec3;
 
 use crate::arrows::ArrowEvent;
+use crate::body::SWING_STRIDE;
 use crate::combat::Sword;
 use crate::mobs::Event;
-use crate::mobs::model::SWING_STRIDE;
 use crate::world::block::Block;
 use mixer::{CENTER, Command, gains};
 
@@ -267,7 +267,7 @@ pub struct Stride {
 
 /// 这一步物理要不要响一声脚步：这一步结束时站在地上，并且
 /// - 走过的距离越过了 (k + 0.5) 步：这时候腿正好摆到最前（腿按 `sin(走过的距离 · π / 步长)` 摆，
-///   见 `model::limb_swing`），脚落地，声音和画面对得上；每走一步长（`SWING_STRIDE`，1 格）响一声；
+///   见 `body::limb_swing`），脚落地，声音和画面对得上；每走一步长（`SWING_STRIDE`，1 格）响一声；
 /// - 或者刚落地（上一步还在空中）。
 ///
 /// 还要能挨打（`vulnerable`：活着、在行走）：飞的时候走过的距离也在增加，死了也不该有脚步。

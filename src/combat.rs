@@ -1,30 +1,4 @@
-//! 战斗用的纯函数：射线打盒子、剑能砍多远、剑的计时、拉弓的计时和箭的伤害。
-//!
-//! ## 射线和盒子求交：slab 方法
-//!
-//! 和坐标轴对齐的盒子，可以看成三对平行平面夹出来的三块"板"（slab）的公共部分：
-//! x 在 min.x..max.x 之间的一块、y 的一块、z 的一块。射线 `origin + t · dir` 穿过每一块板
-//! 都对应 t 的一段区间（进板、出板）；三段区间的**交集**就是射线在盒子里的那一段。
-//!
-//! ```text
-//!            x 板
-//!          │     │
-//!   ───────┼─────┼─────── z 板的上沿
-//!          │ ┌───┼──╱      射线先进 x 板（t₁），再进 z 板（t₂），
-//!          │ │盒子│ ╱       先出 z 板（t₃）……
-//!          │ └───┼╱         进盒子 = 最晚的"进"（max），出盒子 = 最早的"出"（min）。
-//!   ───────┼────╱┼─────── z 板的下沿   max(进) ≤ min(出) 才真的穿过了盒子。
-//!          │  ╱  │
-//!          │╱    │
-//!         ╱│     │
-//! ```
-//!
-//! 再要求"出"不在身后（`min(出) ≥ 0`），盒子才在前面；进的那一刻在身后（起点在盒子里）时算 0。
-//!
-//! **方向某个分量是 0**（比如正对着 −Z 看，x、y 分量都是 0）：射线和这个轴的平面平行，
-//! 永远进不了、也出不了这块板。不能照公式除：(min − origin) / 0 是 ±∞ 还好，
-//! 起点正好在平面上时是 0 / 0 = NaN，比较全都变成 false，结果就乱了。
-//! 所以单独处理：起点在这块板里（含边界），这个轴就不限制 t；在板外面，就永远碰不到。
+//! 战斗用的纯函数：剑能砍多远、剑的计时、拉弓的计时和箭的伤害。
 //!
 //! ## 爆炸
 //!
@@ -65,7 +39,7 @@
 use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::collision::Aabb;
+use crate::collision::{Aabb, ray_aabb};
 use crate::health::Health;
 
 /// 剑最远能砍到多远（格），从眼睛量起。
@@ -73,7 +47,7 @@ pub const SWORD_REACH: f32 = 3.5;
 /// 挥一下剑的动画多长（秒）。
 const SWING_TIME: f32 = 0.25;
 /// 砍中以后多久（秒）才能再造成伤害。
-const ATTACK_COOLDOWN: f32 = 0.4;
+const SWORD_COOLDOWN: f32 = 0.4;
 /// 跳劈（M14b）：跳起来往下落的时候砍中，伤害乘这么多。
 pub const CRIT: f32 = 1.5;
 /// 爆炸把方块炸成空气的半径（格）：方块中心离爆炸中心不超过它的都炸掉。
@@ -112,30 +86,6 @@ const PLAYER_DAMAGE: u32 = 1;
 const PLAYER_PUSH: f32 = 5.0;
 /// 打人的击退：往上的速度（格/秒）（泥巴人打人是 5）。
 const PLAYER_UP: f32 = 4.0;
-
-/// 射线 `origin + t · dir` 进入 `aabb` 时的 t（`dir` 是单位向量时就是距离）。
-/// 起点在盒子里面（含边界）时是 0；盒子在身后、或者碰不到时是 `None`。
-/// 边界算碰到：正好擦着面、棱走也算打中。原理见模块注释。
-pub fn ray_aabb(origin: Vec3, dir: Vec3, aabb: &Aabb) -> Option<f32> {
-    let mut enter = f32::NEG_INFINITY;
-    let mut exit = f32::INFINITY;
-    for axis in 0..3 {
-        let (min, max) = (aabb.min[axis], aabb.max[axis]);
-        if dir[axis] == 0.0 {
-            // 和这块板平行：在板里就不限制，在板外就永远碰不到。
-            if origin[axis] < min || origin[axis] > max {
-                return None;
-            }
-            continue;
-        }
-        let t_min = (min - origin[axis]) / dir[axis];
-        let t_max = (max - origin[axis]) / dir[axis];
-        // 方向是负的时，先碰到的是 max 那个平面。
-        enter = enter.max(t_min.min(t_max));
-        exit = exit.min(t_min.max(t_max));
-    }
-    (enter <= exit && exit >= 0.0).then_some(enter.max(0.0))
-}
 
 /// 剑这一下最远能砍到多远：3.5 格，但不能隔着准星对着的方块 `block` 砍（怪物要比它近）。
 /// 方块的距离用同一个 `ray_aabb` 和那一格的单位立方体求。
@@ -214,7 +164,7 @@ impl Sword {
 
     /// 砍中了：开始冷却。只经过 `try_strike`，冷却没好的一下不会再开始一次冷却。
     fn struck(&mut self) {
-        self.cooldown = ATTACK_COOLDOWN;
+        self.cooldown = SWORD_COOLDOWN;
     }
 
     /// 剑砍中了（怪物或者人）：冷却好了这一下才算数——开始冷却，返回 `true`；
@@ -242,7 +192,7 @@ pub enum Swing {
     /// 对着怪物，但剑还在冷却：只挥剑，不扣血，也不挖它身后的方块。
     Cooldown,
     /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，也不挖它身后的方块。
-    Falling,
+    Toppling,
     /// 砍中了 `id` 号。还剩多少血、砍没砍死，在下一步的 `Event::Struck` 里报（M11d：加入的一方砍的，
     /// 要等主机说）。
     Hit { id: u32 },
@@ -256,7 +206,7 @@ pub enum Aim {
     /// 一个没在倒下的怪物：它的编号。
     Standing(u32),
     /// 只对着正在倒下的怪物：它不再受伤，但还在眼前，不挖它身后的方块。
-    Falling,
+    Toppling,
 }
 
 /// 对着 `aim` 挥一下剑（`aim` 见 `aim_at`）：对着没在倒下的怪物、剑冷却好了才砍中，开始冷却
@@ -264,14 +214,14 @@ pub enum Aim {
 pub fn swing_on(aim: Option<Aim>, sword: &mut Sword) -> Swing {
     match aim {
         None => Swing::Miss,
-        Some(Aim::Falling) => Swing::Falling,
+        Some(Aim::Toppling) => Swing::Toppling,
         Some(Aim::Standing(id)) if sword.try_strike() => Swing::Hit { id },
         Some(Aim::Standing(_)) => Swing::Cooldown,
     }
 }
 
 /// 从 `origin` 沿 `dir`（单位向量）看，`reach` 以内对着 `mobs`（编号, 碰撞盒, 没在倒下）里的哪个：
-/// 最近的没在倒下的那个；倒下的不挡住后面的活怪物（见模块注释"挨剑"）。只对着倒下的是 `Falling`，
+/// 最近的没在倒下的那个；倒下的不挡住后面的活怪物（见模块注释"挨剑"）。只对着倒下的是 `Toppling`，
 /// 什么也没对着是 `None`。自己的怪物（`Mobs::aim`）和加入的一方画着的主机的怪物（`Remote::aim`）
 /// 都按这一条找。
 pub fn aim_at(
@@ -281,20 +231,20 @@ pub fn aim_at(
     reach: f32,
 ) -> Option<Aim> {
     let mut nearest: Option<(u32, f32)> = None;
-    let mut on_a_falling_mob = false;
+    let mut on_a_toppling_mob = false;
     for (id, body, standing) in mobs {
         let Some(distance) = ray_aabb(origin, dir, &body).filter(|&d| d <= reach) else {
             continue;
         };
         if !standing {
-            on_a_falling_mob = true;
+            on_a_toppling_mob = true;
         } else if nearest.is_none_or(|(_, near)| distance < near) {
             nearest = Some((id, distance));
         }
     }
     match nearest {
         Some((id, _)) => Some(Aim::Standing(id)),
-        None => on_a_falling_mob.then_some(Aim::Falling),
+        None => on_a_toppling_mob.then_some(Aim::Toppling),
     }
 }
 
@@ -537,63 +487,8 @@ impl Flash {
 mod tests {
     use super::*;
 
-    /// 脚底在原点、1 格宽 1 格高的盒子：(−0.5, 0, −0.5)..(0.5, 1, 0.5)。
-    fn unit() -> Aabb {
-        Aabb {
-            min: Vec3::new(-0.5, 0.0, -0.5),
-            max: Vec3::new(0.5, 1.0, 0.5),
-        }
-    }
-
     fn close(a: Option<f32>, b: f32, eps: f32) -> bool {
         a.is_some_and(|a| (a - b).abs() < eps)
-    }
-
-    #[test]
-    fn a_ray_straight_at_a_box_enters_at_its_near_face() {
-        let hit = ray_aabb(Vec3::new(0.0, 0.5, 5.0), Vec3::NEG_Z, &unit());
-        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
-        let hit = ray_aabb(Vec3::new(0.0, 0.5, -5.0), Vec3::Z, &unit());
-        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
-    }
-
-    #[test]
-    fn a_ray_grazing_the_edge_hits_and_one_just_outside_misses() {
-        // 正好贴着 x = 0.5 那个面走：边界算碰到。
-        let hit = ray_aabb(Vec3::new(0.5, 0.5, 5.0), Vec3::NEG_Z, &unit());
-        assert!(close(hit, 4.5, 1e-5), "{hit:?}");
-        assert_eq!(
-            ray_aabb(Vec3::new(0.51, 0.5, 5.0), Vec3::NEG_Z, &unit()),
-            None
-        );
-        // 斜着擦过 (−0.5, ·, 0.5) 那条竖着的棱。
-        let dir = Vec3::new(1.0, 0.0, -1.0).normalize();
-        let hit = ray_aabb(Vec3::new(-1.5, 0.5, 1.5), dir, &unit());
-        assert!(close(hit, 2f32.sqrt(), 1e-4), "{hit:?}");
-    }
-
-    #[test]
-    fn a_box_behind_the_ray_is_missed() {
-        assert_eq!(ray_aabb(Vec3::new(0.0, 0.5, 5.0), Vec3::Z, &unit()), None);
-    }
-
-    #[test]
-    fn a_direction_with_zero_components_hits_inside_the_slab_and_misses_outside() {
-        // 往正下方看：x、z 分量都是 0。
-        let hit = ray_aabb(Vec3::new(0.2, 3.0, 0.2), Vec3::NEG_Y, &unit());
-        assert!(close(hit, 2.0, 1e-5), "{hit:?}");
-        assert_eq!(
-            ray_aabb(Vec3::new(0.7, 3.0, 0.2), Vec3::NEG_Y, &unit()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_ray_starting_inside_a_box_hits_at_zero() {
-        let inside = Vec3::new(0.0, 0.5, 0.0);
-        for dir in [Vec3::X, Vec3::NEG_Y, Vec3::new(0.3, -0.4, 0.5).normalize()] {
-            assert_eq!(ray_aabb(inside, dir, &unit()), Some(0.0));
-        }
     }
 
     #[test]
@@ -885,7 +780,7 @@ mod tests {
         let mut sword = Sword::default();
         assert!(sword.try_strike());
         assert!(!sword.try_strike());
-        sword.update(ATTACK_COOLDOWN);
+        sword.update(SWORD_COOLDOWN);
         assert!(sword.try_strike());
     }
 

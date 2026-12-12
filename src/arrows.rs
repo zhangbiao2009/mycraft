@@ -46,7 +46,6 @@
 
 use glam::{IVec3, Vec3};
 
-use crate::mobs::model::{self, EntityVertex};
 use crate::projectile::{Projectile, Swept};
 
 /// 每一箭射出去的速度（格/秒），不管拉得多满（拉多满只决定伤害和击退）。
@@ -157,24 +156,21 @@ impl Arrows {
         events
     }
 
-    /// 所有箭的顶点（世界坐标）加到 `out` 后面，位置在上一步和这一步之间按 `alpha` 插值。
-    pub fn vertices(&self, alpha: f32, out: &mut Vec<EntityVertex>) {
-        out.reserve(self.list.len() * model::ARROW_VERTICES);
-        for arrow in &self.list {
+    /// 要画的箭：(箭尖, 速度)，箭尖在上一步和这一步之间按 `alpha` 插值；刚射出去、箭尖离射出的地方
+    /// 还不到 `SHOW_AFTER` 的不画（插在东西上的都画）。画成顶点见 `model::weapons::arrows`。
+    pub fn shown(&self, alpha: f32) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.list.iter().filter_map(move |arrow| {
             let tip = arrow.prev.lerp(arrow.flight.pos, alpha);
-            if arrow.stuck_in.is_none() && tip.distance(arrow.origin) < SHOW_AFTER {
-                continue;
-            }
-            model::arrow_vertices(tip, arrow.flight.vel, out);
-        }
+            let hidden = arrow.stuck_in.is_none() && tip.distance(arrow.origin) < SHOW_AFTER;
+            (!hidden).then_some((tip, arrow.flight.vel))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collision::Aabb;
-    use crate::combat::ray_aabb;
+    use crate::collision::{Aabb, ray_aabb};
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
 
@@ -196,11 +192,9 @@ mod tests {
         arrows.list[0].stuck_in.is_some()
     }
 
-    /// 现在画出来的箭有多少个顶点（`alpha` = 1：画在这一步的位置）。
+    /// 现在要画几支箭（`alpha` = 1：画在这一步的位置）。画成顶点是 `model::weapons::arrows` 的事。
     fn drawn(arrows: &Arrows) -> usize {
-        let mut out = Vec::new();
-        arrows.vertices(1.0, &mut out);
-        out.len()
+        arrows.shown(1.0).count()
     }
 
     #[test]
@@ -212,7 +206,7 @@ mod tests {
         arrows.update(nothing, no_mobs, DT);
         assert_eq!(drawn(&arrows), 0, "1.0 from the eye");
         arrows.update(nothing, no_mobs, DT);
-        assert_eq!(drawn(&arrows), model::ARROW_VERTICES, "2.0 from the eye");
+        assert_eq!(drawn(&arrows), 1, "2.0 from the eye");
     }
 
     #[test]
@@ -222,7 +216,7 @@ mod tests {
         arrows.shoot(0, Vec3::new(0.5, 10.5, -0.7), Vec3::NEG_Z, 1.0);
         arrows.update(|pos| pos.z == -2, no_mobs, DT);
         assert!(is_stuck(&arrows));
-        assert_eq!(drawn(&arrows), model::ARROW_VERTICES);
+        assert_eq!(drawn(&arrows), 1);
     }
 
     /// 只有 z == −6 那一层是实心的：一堵墙，正面在 z = −5。
@@ -439,11 +433,10 @@ mod tests {
         assert_eq!(arrows.list.len(), 0);
     }
 
-    /// 画出来的箭最靠前（z 最小）的那一点。
+    /// 要画的箭最靠前（z 最小）的箭尖。箭画出来箭尖就在这里（见 `model::weapons::arrows` 的测试）。
     fn front(arrows: &Arrows, alpha: f32) -> f32 {
-        let mut out = Vec::new();
-        arrows.vertices(alpha, &mut out);
-        out.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min)
+        let tips = arrows.shown(alpha).map(|(tip, _)| tip.z);
+        tips.fold(f32::MAX, f32::min)
     }
 
     #[test]

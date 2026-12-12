@@ -46,8 +46,9 @@ use std::time::{Duration, Instant};
 
 use glam::{FloatExt, Vec3};
 
+use crate::body::limb_swing;
 use crate::combat::Held;
-use crate::mobs::model::{Figure, limb_swing};
+use crate::model::Figure;
 use crate::player::PlayerState;
 use crate::player::eye_above_feet;
 use crate::sound::{self, Sound, Stride};
@@ -242,7 +243,7 @@ fn short_way(turn: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::health::MAX_HEALTH;
-    use crate::mobs::model::JACKETS;
+    use crate::model::JACKETS;
     use glam::Vec3;
 
     fn ms(n: u64) -> Duration {

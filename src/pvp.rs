@@ -19,8 +19,8 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::collision::Aabb;
-use crate::combat::{Hit, Striker, Swing, Sword, checked, on_player, ray_aabb};
+use crate::collision::{Aabb, ray_aabb};
+use crate::combat::{Hit, Striker, Swing, Sword, checked, on_player};
 use crate::mobs::Event;
 use crate::player::PlayerState;
 use crate::player::{aabb_at, eye_above_feet};
@@ -104,8 +104,8 @@ pub fn check(
 /// （调用的一方记下"打了几号人"）。
 pub fn swing(mob: Swing, player: Option<u8>, sword: &mut Sword) -> Swing {
     match (mob, player) {
-        (Swing::Miss | Swing::Falling, Some(id)) if sword.try_strike() => Swing::HitPlayer { id },
-        (Swing::Miss | Swing::Falling, Some(_)) => Swing::Cooldown,
+        (Swing::Miss | Swing::Toppling, Some(id)) if sword.try_strike() => Swing::HitPlayer { id },
+        (Swing::Miss | Swing::Toppling, Some(_)) => Swing::Cooldown,
         _ => mob,
     }
 }
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(swing(Swing::Miss, Some(2), &mut sword), Swing::Cooldown);
         let mut fresh = Sword::default();
         assert_eq!(
-            swing(Swing::Falling, Some(3), &mut fresh),
+            swing(Swing::Toppling, Some(3), &mut fresh),
             Swing::HitPlayer { id: 3 }
         );
         // 对着怪物时冷却已经由 `combat::swing_on` 管过了，这里不再碰剑。

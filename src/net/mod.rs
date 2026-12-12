@@ -97,9 +97,9 @@ use crate::collision::Aabb;
 use crate::combat::{self, Aim, Hit, Striker, Swing, Sword};
 use crate::goal::Score;
 use crate::maps::{self, Map};
-use crate::mobs::model::{EntityVertex, JACKETS, figure_vertices};
 use crate::mobs::{Event, Mobs, Strike};
-use crate::player::{self, PlayerState};
+use crate::model::{EntityVertex, JACKETS, figure_vertices};
+use crate::player::{self, MAX_PLAYERS, PlayerState};
 use crate::pvp::{self, PlayerHit};
 use crate::sound::Sound;
 use crate::world::{BlockChange, World};
@@ -112,8 +112,6 @@ use track::Track;
 
 /// 游戏用的端口：TCP 用来玩，UDP 用来找主机（TCP 和 UDP 的端口号是分开的两套，可以用同一个数）。
 pub const PORT: u16 = 41730;
-/// 最多几个人：每人一件外套，有几种外套就最多几个人。
-pub const MAX_PLAYERS: usize = JACKETS.len();
 /// 每几个物理步报一次自己的样子：物理每秒 60 步，所以每秒 20 次。
 const SEND_EVERY: u32 = 3;
 /// 窗口看不见、游戏停住时（`idle`），每隔多久收发一次：和走物理步时一样，每秒 20 次。

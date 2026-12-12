@@ -28,13 +28,12 @@
 //!
 //! 孢子球是边长 0.3 的小方块，不是一个点。判断"球碰没碰到玩家"，
 //! 等于判断"球心碰没碰到玩家的碰撞盒向四周扩大 0.15 格（球的半径）以后的盒子"。
-//! 这样球心还是沿着一条线段走，用的还是 `combat::ray_aabb` 那个射线和盒子求交。
+//! 这样球心还是沿着一条线段走，用的还是 `collision::ray_aabb` 那个射线和盒子求交。
 //! 碰方块时没有这样放大：球心碰到方块才算，擦着墙角飞过去也可以。
 
 use glam::{IVec3, Vec3};
 
-use crate::collision::Aabb;
-use crate::combat::ray_aabb;
+use crate::collision::{Aabb, ray_aabb};
 use crate::projectile::{Projectile, Swept};
 
 /// 孢子球的水平速度（格/秒）。
@@ -46,7 +45,7 @@ const MIN_FLIGHT: f32 = 0.25;
 /// 飞了这么久（秒）还没碰到东西就消失。
 const LIFE: f32 = 4.0;
 /// 孢子球的半径（格）：玩家的碰撞盒向四周扩大这么多再求交。
-pub(super) const RADIUS: f32 = 0.15;
+pub(crate) const RADIUS: f32 = 0.15;
 
 /// 从 `from` 吐向 `to` 的初速度（见模块注释"瞄准"）。
 fn aim(from: Vec3, to: Vec3) -> Vec3 {

@@ -7,10 +7,9 @@ use glam::{IVec2, IVec3, Vec3};
 
 use super::{Mob, MobKind, Mobs, Target, horizontal};
 use crate::camera::heading;
-use crate::player;
 use crate::rng::Rng;
-use crate::world::World;
 use crate::world::block::Block;
+use crate::world::{World, column_center};
 
 /// 每隔多久（秒）试一次生成。
 const SPAWN_INTERVAL: f32 = 2.0;
@@ -165,7 +164,7 @@ impl Mobs {
     fn nests(&mut self, world: &World, players: &[Target], dt: f32) {
         for i in 0..self.monsters.nests.len() {
             let nest = self.monsters.nests[i];
-            let center = player::spawn_column(nest.column, 0.0);
+            let center = column_center(nest.column, 0.0);
             let awake = players
                 .iter()
                 .any(|player| player.alive && near(player.feet, center, nest.wake));
@@ -192,7 +191,7 @@ impl Mobs {
                     id,
                     nest: Some(i),
                     chase: nest.wake,
-                    ..Mob::new(kind, player::spawn_column(nest.column, (y + 1) as f32))
+                    ..Mob::new(kind, column_center(nest.column, (y + 1) as f32))
                 });
             }
         }
@@ -229,11 +228,10 @@ fn spawn_spot(world: &World, around: Vec3, rng: &mut Rng) -> Option<Vec3> {
 /// 而身体比一格窄、站在这一列的中心，碰不到旁边的列，所以一定放得下。
 fn spawn_feet(world: &World, x: i32, z: i32) -> Option<Vec3> {
     let y = world.highest_solid(x, z)?;
-    let natural = matches!(
-        world.block(IVec3::new(x, y, z)),
-        Some(Block::Grass | Block::Dirt | Block::Sand | Block::Stone)
-    );
-    natural.then(|| Vec3::new(x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5))
+    let natural = world
+        .block(IVec3::new(x, y, z))
+        .is_some_and(Block::is_natural_ground);
+    natural.then(|| column_center(IVec2::new(x, z), (y + 1) as f32))
 }
 
 #[cfg(test)]
@@ -279,10 +277,10 @@ mod tests {
     /// 硬石（M12a，地图上的墙、柱子）不算天然的地面：墙头上不乱出怪。
     #[test]
     fn nothing_spawns_on_hardstone() {
-        let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
+        let mut builder = crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 });
         builder.set(IVec3::new(0, 60, 0), Block::Hardstone);
         let map = crate::maps::test_map(builder, IVec2::ZERO);
-        let world = World::generate(std::sync::Arc::new(map), IVec2::ZERO, 1);
+        let world = World::generate(map.land, IVec2::ZERO, 1);
         assert_eq!(spawn_feet(&world, 0, 0), None);
         assert!(spawn_feet(&world, 1, 0).is_some());
     }
@@ -379,7 +377,7 @@ mod tests {
         crate::world::loader::load_around(&mut world, &[IVec2::ZERO, far_chunk], 3);
         let feet_at = |x: i32, z: i32| {
             let y = world.highest_solid(x, z).unwrap();
-            Vec3::new(x as f32 + 0.5, (y + 1) as f32, z as f32 + 0.5)
+            column_center(IVec2::new(x, z), (y + 1) as f32)
         };
         // 两个人都在飞：不追不打，只看生成。
         let players = [0, 1].map(|id| Target {
@@ -590,7 +588,7 @@ mod tests {
     fn castle_mudlings_come_in_through_the_gate() {
         let castle = (crate::maps::find("castle").unwrap().build)();
         let mut mobs = Mobs::new(1, castle.monsters.clone());
-        let world = World::generate(std::sync::Arc::new(castle), IVec2::ZERO, 3);
+        let world = World::generate(castle.land, IVec2::ZERO, 3);
         let player = walker(0, Vec3::new(0.5, 61.0, 0.5));
         let mut inside = false;
         for _ in 0..(40.0 / DT) as usize {

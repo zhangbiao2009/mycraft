@@ -141,7 +141,6 @@
 
 mod kind;
 mod mob;
-pub mod model;
 mod spawn;
 mod spore;
 #[cfg(test)]
@@ -159,15 +158,18 @@ use crate::combat::{
 use crate::player::{self, Player};
 use crate::rng::Rng;
 use crate::world::World;
-use model::{BLAST_TIME, EntityVertex, MAX_VERTICES_PER_MOB};
 use spore::{Fate, Spore};
 
 pub use kind::MobKind;
 use kind::stats;
-pub(crate) use mob::pose_of;
-use mob::{Act, Mob, feet_of, horizontal};
+use mob::{Mob, MobAct, feet_of, horizontal};
+pub use mob::{Pose, pose_of};
 use spawn::near;
 pub use spawn::{Monsters, Nest, Weights};
+pub(crate) use spore::RADIUS as SPORE_RADIUS;
+
+/// 爆炸的立方体显示多久（秒）：过了就从 `blasts` 里拿掉，加入的人那边也按它不再画（样子见 model/mobs.rs）。
+pub const BLAST_TIME: f32 = 0.25;
 
 /// 孢子球打中玩家：扣 3 点血，沿飞行方向的水平分量推开 4、往上 3。
 const SPORE_DAMAGE: u32 = 3;
@@ -486,23 +488,19 @@ impl Mobs {
         self.spores.clear();
     }
 
-    /// 所有怪物、爆炸的立方体和孢子球拼成的一个顶点数组（世界坐标），一次 draw call 画完。
-    /// `alpha` 见 `Mob::pose`。
-    pub fn vertices(&self, alpha: f32) -> Vec<EntityVertex> {
-        let mut out = Vec::with_capacity(
-            self.list.len() * MAX_VERTICES_PER_MOB
-                + (self.blasts.len() + self.spores.len()) * model::BOX_VERTICES,
-        );
-        for mob in &self.list {
-            model::mob_vertices(&mob.pose(alpha), &mut out);
-        }
-        for &(center, age) in &self.blasts {
-            model::blast_vertices(center, age, &mut out);
-        }
-        for spore in &self.spores {
-            model::spore_vertices(spore.position(alpha), &mut out);
-        }
-        out
+    /// 这一刻每个怪物的样子（`alpha` 见 `Mob::pose`）。画成顶点见 `model::mobs::vertices`。
+    pub fn poses(&self, alpha: f32) -> impl Iterator<Item = Pose> + '_ {
+        self.list.iter().map(move |mob| mob.pose(alpha))
+    }
+
+    /// 还在显示的爆炸：(中心, 炸了多久)。
+    pub fn blasts(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        self.blasts.iter().copied()
+    }
+
+    /// 每个孢子球这一刻的位置（`alpha` 见 `Mob::pose`）。
+    pub fn spores(&self, alpha: f32) -> impl Iterator<Item = Vec3> + '_ {
+        self.spores.iter().map(move |spore| spore.position(alpha))
     }
 
     /// 走一个物理步，在 `player::update` 之后调用（怪物追的是玩家这一步走到的位置）。
@@ -598,7 +596,7 @@ impl Mobs {
                 is_solid_for_collision(world, pos)
             });
             match (act, target) {
-                (Some(Act::Hit), Some(&(id, body))) => {
+                (Some(MobAct::Hit), Some(&(id, body))) => {
                     // 从怪物指向他；正好站在同一点上时没有方向，就往怪物面朝的方向推。
                     let away =
                         horizontal(feet_of(&body) - mob.feet()).normalize_or(heading(mob.yaw));
@@ -610,8 +608,8 @@ impl Mobs {
                         by_player: false,
                     });
                 }
-                (Some(Act::Explode), _) => centers.push(mob.center()),
-                (Some(Act::Spit { from, at }), _) => {
+                (Some(MobAct::Explode), _) => centers.push(mob.center()),
+                (Some(MobAct::Spit { from, at }), _) => {
                     log::debug!("A mushroom spat a spore ball");
                     spits.push((from, at));
                     events.push(Event::Spat(from));
@@ -1032,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn a_falling_mudling_is_skipped_by_the_sword_and_counted_once() {
+    fn a_toppling_mudling_is_skipped_by_the_sword_and_counted_once() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5), mudling_at(0.5, -2.5)]);
         for _ in 0..4 {
             swing_at(&mut mobs, SWORD_REACH);
@@ -1046,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_falling_mudling_digs_nothing_behind_it() {
+    fn a_click_on_a_toppling_mudling_digs_nothing_behind_it() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
         for _ in 0..4 {
             swing_at(&mut mobs, SWORD_REACH);
@@ -1056,9 +1054,9 @@ mod tests {
         assert!(cooling.try_strike());
         assert_eq!(
             mobs.swing(0, EYE, Vec3::NEG_Z, SWORD_REACH, &mut cooling),
-            Swing::Falling
+            Swing::Toppling
         );
-        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Falling);
+        assert_eq!(swing_at(&mut mobs, SWORD_REACH), Swing::Toppling);
         assert_eq!(kills_in(&mobs.pending), 1);
         assert_eq!(mobs.list[0].health, 0);
     }
@@ -1100,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn an_arrow_flies_past_a_falling_mob_into_the_one_behind() {
+    fn an_arrow_flies_past_a_toppling_mob_into_the_one_behind() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5), mudling_at(0.5, -2.5)]);
         for _ in 0..4 {
             shoot_at(&mut mobs, 1.0);
@@ -1220,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_on_a_falling_or_missing_mob_is_ignored() {
+    fn a_hit_on_a_toppling_or_missing_mob_is_ignored() {
         let mut mobs = mobs_with(vec![mudling_at(0.5, -1.5)]);
         for _ in 0..4 {
             swing_at(&mut mobs, SWORD_REACH);
@@ -1371,11 +1369,6 @@ mod tests {
             .collect()
     }
 
-    /// 这些顶点的包围盒。
-    fn bounds(vertices: &[EntityVertex]) -> Aabb {
-        Aabb::enclosing(vertices.iter().map(|v| Vec3::from_array(v.position))).unwrap()
-    }
-
     #[test]
     fn an_exploding_keg_is_removed_and_its_centre_reported() {
         let world = world();
@@ -1523,39 +1516,31 @@ mod tests {
         assert_eq!(player.health().points(), 20);
     }
 
+    /// 爆炸要画的样子（`blasts`：中心, 炸了多久）留 0.25 秒（15 步），中心就是火药桶炸的地方。
+    /// 画成多大、什么颜色见 model/mobs.rs 的测试。
     #[test]
-    fn the_blast_cube_grows_from_1_to_4_blocks_in_a_quarter_second_then_goes() {
+    fn a_blast_is_shown_for_a_quarter_second_where_the_keg_blew() {
         let world = world();
         let mut player = flying_player(&world);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::ZERO)]);
         let center = blasts(step_alone(&mut mobs, &world, &mut player))[0];
-        let cube = mobs.vertices(1.0);
-        assert_eq!(cube.len(), 36);
-        // 橙黄色，不按面的朝向变暗。
-        assert!(cube.iter().all(|v| v.color == [1.0, 0.515, 0.021]));
-        let cube = bounds(&cube);
-        assert!(
-            (cube.max - cube.min).abs_diff_eq(Vec3::ONE, 1e-4),
-            "{cube:?}"
-        );
-        assert!(cube.center().abs_diff_eq(center, 1e-4), "{cube:?}");
+        assert_eq!(mobs.blasts().collect::<Vec<_>>(), [(center, 0.0)]);
 
         for _ in 0..7 {
             step_alone(&mut mobs, &world, &mut player);
         }
-        let cube = bounds(&mobs.vertices(1.0));
-        let side = 1.0 + 3.0 * (7.0 * DT) / 0.25;
-        assert!(
-            (cube.max - cube.min).abs_diff_eq(Vec3::splat(side), 0.05),
-            "{cube:?}"
-        );
+        let [(at, age)] = mobs.blasts().collect::<Vec<_>>()[..] else {
+            panic!("one blast");
+        };
+        assert_eq!(at, center);
+        assert!((age - 7.0 * DT).abs() < 1e-5, "{age}");
 
         for _ in 7..14 {
             step_alone(&mut mobs, &world, &mut player);
         }
-        assert_eq!(mobs.vertices(1.0).len(), 36);
+        assert_eq!(mobs.blasts().count(), 1);
         step_alone(&mut mobs, &world, &mut player);
-        assert!(mobs.vertices(1.0).is_empty());
+        assert_eq!(mobs.blasts().count(), 0);
     }
 
     #[test]
@@ -1564,9 +1549,9 @@ mod tests {
         let mut player = flying_player(&world);
         let mut mobs = mobs_with(vec![keg_about_to_blow(&player, Vec3::ZERO)]);
         step_alone(&mut mobs, &world, &mut player);
-        assert!(!mobs.vertices(1.0).is_empty());
+        assert_eq!(mobs.blasts().count(), 1);
         mobs.toggle();
-        assert!(mobs.vertices(1.0).is_empty());
+        assert_eq!(mobs.blasts().count(), 0);
     }
 
     #[test]
@@ -1601,13 +1586,14 @@ mod tests {
         assert!(appeared);
     }
 
+    /// 每个怪物交出一个要画的样子（`poses`）；拼成一个顶点数组是 `model::mobs::vertices` 的事。
     #[test]
-    fn every_mob_is_drawn_into_one_vertex_list() {
+    fn every_mob_has_a_pose_to_draw() {
         let mut mobs = Mobs::new(1, Monsters::hills());
-        assert!(mobs.vertices(0.5).is_empty());
+        assert_eq!(mobs.poses(0.5).count(), 0);
         mobs.list.push(mudling_at(0.5, 0.5));
         mobs.list.push(mudling_at(5.5, 0.5));
-        assert_eq!(mobs.vertices(0.5).len(), 2 * model::MAX_VERTICES_PER_MOB);
+        assert_eq!(mobs.poses(0.5).count(), 2);
     }
 
     // ---- 好几个人（M11c）----
@@ -1848,7 +1834,7 @@ mod tests {
         let (_, mut mobs) = spat_at(&world);
         mobs.toggle();
         assert!(mobs.spores.is_empty());
-        assert!(mobs.vertices(1.0).is_empty());
+        assert_eq!(mobs.spores(1.0).count(), 0);
     }
 
     #[test]
@@ -1865,13 +1851,11 @@ mod tests {
     }
 
     #[test]
-    fn spores_are_drawn_with_the_mobs() {
+    fn spores_are_shown_with_the_mobs() {
         let world = world();
         let (_, mobs) = spat_at(&world);
-        assert_eq!(
-            mobs.vertices(1.0).len(),
-            model::MAX_VERTICES_PER_MOB + model::BOX_VERTICES
-        );
+        assert_eq!(mobs.poses(1.0).count(), 1);
+        assert_eq!(mobs.spores(1.0).count(), 1);
     }
 
     #[test]

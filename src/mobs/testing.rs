@@ -67,7 +67,7 @@ pub(super) fn steps_until_it_blows(
     steps: usize,
 ) -> Vec<usize> {
     (1..=steps)
-        .filter(|_| keg.step(Some(player), rng, DT, ground) == Some(Act::Explode))
+        .filter(|_| keg.step(Some(player), rng, DT, ground) == Some(MobAct::Explode))
         .collect()
 }
 
@@ -114,10 +114,10 @@ pub(super) fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
 /// 平地（地面 y = 60，脚站在 61），有网格的区块是 −3..=3（方块 x、z 在 −48..64）。
 pub(super) fn flat_world() -> World {
     let map = crate::maps::test_map(
-        crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+        crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 }),
         IVec2::ZERO,
     );
-    World::generate(std::sync::Arc::new(map), IVec2::ZERO, 3)
+    World::generate(map.land, IVec2::ZERO, 3)
 }
 
 /// 走 `seconds` 秒，`players` 站着不动。

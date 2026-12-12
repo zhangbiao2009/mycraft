@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use glam::IVec2;
 
-use crate::maps::Map;
+use crate::world::Land;
 use crate::world::chunk::Chunk;
 use crate::world::mesher::Vertex;
 use crate::world::{Snapshot, World, chunk_distance, chunks_in_radius};
@@ -69,8 +69,8 @@ const UNLOAD_MARGIN: i32 = 2;
 
 /// 交给工作线程的一件活。
 pub enum Job {
-    /// 按地图生成一个区块的方块数据（M12a 以前带的是种子）。地图在 `Arc` 里，只克隆指针。
-    Generate { pos: IVec2, map: Arc<Map> },
+    /// 按地图的地面生成一个区块的方块数据（M12a 以前带的是种子）。地面在 `Arc` 里，只克隆指针。
+    Generate { pos: IVec2, land: Arc<Land> },
     /// 用 3×3 的数据给中间的区块建网格。
     Mesh(Snapshot),
 }
@@ -93,9 +93,9 @@ pub enum JobResult {
 /// 做一件活。纯函数：不碰 `World`，只用 `job` 里带的东西，在工作线程上跑。
 pub fn run_job(job: Job) -> JobResult {
     match job {
-        Job::Generate { pos, map } => JobResult::Generated {
+        Job::Generate { pos, land } => JobResult::Generated {
             pos,
-            chunk: map.generate_chunk(pos),
+            chunk: land.generate_chunk(pos),
         },
         Job::Mesh(snapshot) => {
             let (vertices, indices) = snapshot.mesh();
@@ -204,7 +204,7 @@ impl Loader {
                 if !world.has_data(neighbor) && self.generating.insert(neighbor) {
                     jobs.push(Job::Generate {
                         pos: neighbor,
-                        map: Arc::clone(world.map()),
+                        land: Arc::clone(world.land()),
                     });
                 }
             }

@@ -45,6 +45,8 @@
 //! `exp(−8 · dt)^(1/dt) = e⁻⁸`，结果和步长无关；每步乘一个固定的 0.9 就不行，
 //! 步长一变（比如 120 Hz）衰减速度就跟着变。和重力一样，先更新速度（衰减），再用新速度移动。
 
+use std::f32::consts::PI;
+
 use glam::{BVec3, IVec2, IVec3, Vec3};
 
 use crate::collision::{Aabb, move_and_collide};
@@ -71,7 +73,7 @@ pub struct Body {
     on_ground: bool,
     /// 击退带来的额外水平速度（y 总是 0），按指数衰减。
     knockback: Vec3,
-    /// 一共走过（飞过）的水平距离（格）。四肢摆动的相位跟着它走（见 `mobs::model::limb_swing`）。
+    /// 一共走过（飞过）的水平距离（格）。四肢摆动的相位跟着它走（见 `limb_swing`）。
     walked: f32,
     half_width: f32,
     height: f32,
@@ -218,9 +220,39 @@ pub fn is_solid_for_collision(world: &World, pos: IVec3) -> bool {
     world.block(pos).is_none_or(Block::is_solid)
 }
 
+/// 一步里水平移动超过这么多格才算"在走"（四肢摆不摆用它判断）。
+const MOVING_EPSILON: f32 = 1e-4;
+/// 走路时四肢最多摆多少（弧度）。
+const MAX_SWING: f32 = 0.6;
+/// 走多远（格）四肢摆半个周期（从往前摆到往后摆）。脚步声也按它响（见 `sound::footstep`）。
+pub const SWING_STRIDE: f32 = 1.0;
+
+/// 走路时四肢摆多少（弧度）：`walked` 是一共走过的水平距离，`step` 是这一步走了多远。
+/// 摆动的相位跟着走过的距离走，所以走得快摆得也快；这一步没动（不到 0.0001 格，比如顶着墙走）
+/// 就算站着，四肢是直的。怪物和玩家（第三人称）都用它，脚步声也跟着它（`SWING_STRIDE`）。
+pub fn limb_swing(walked: f32, step: f32) -> f32 {
+    if step > MOVING_EPSILON {
+        MAX_SWING * (walked * PI / SWING_STRIDE).sin()
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limbs_hold_still_when_the_step_did_not_move() {
+        assert_eq!(limb_swing(0.5, 0.0), 0.0);
+        assert_eq!(limb_swing(0.5, 1e-5), 0.0);
+    }
+
+    #[test]
+    fn limbs_swing_with_the_distance_walked() {
+        assert!((limb_swing(0.5, 0.07) - MAX_SWING).abs() < 1e-5);
+        assert!(limb_swing(1.0, 0.07).abs() < 1e-5);
+    }
 
     const DT: f32 = crate::timestep::PHYSICS_DT;
 

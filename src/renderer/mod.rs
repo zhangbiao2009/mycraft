@@ -15,13 +15,14 @@
 //! ```
 
 mod entity;
+mod flat;
 mod hud;
 mod overlay;
 mod pipeline;
 mod text;
 mod texture;
 
-pub use text::{GOLD, GREY, Line, Place, RED, WHITE};
+pub use text::Place;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +38,8 @@ use crate::collision::Aabb;
 use crate::debug::{DebugSettings, DrawCounts};
 use crate::frustum::{Frustum, FrustumFreeze};
 use crate::health::Health;
-use crate::mobs::model::EntityVertex;
+use crate::lines::Line;
+use crate::model::EntityVertex;
 use crate::watchdog::{Heartbeat, Stage};
 use crate::world::chunk_distance;
 use crate::world::mesher::Vertex;
@@ -260,12 +262,13 @@ impl Renderer {
         }
     }
 
-    /// 换上这一帧所有怪物的顶点（世界坐标，见 mobs/model/mod.rs）。
-    pub fn set_mobs(&mut self, vertices: &[EntityVertex]) {
-        self.entities.set_mobs(&self.device, &self.queue, vertices);
+    /// 换上这一帧世界里所有会动的东西（怪物、箭、玩家……）的顶点（世界坐标，见 model/）。
+    pub fn set_entities(&mut self, vertices: &[EntityVertex]) {
+        self.entities
+            .set_entities(&self.device, &self.queue, vertices);
     }
 
-    /// 换上这一帧右手里的武器的顶点（已经换到世界坐标，见 `mobs::model::hand_vertices`）。
+    /// 换上这一帧右手里的武器的顶点（已经换到世界坐标，见 `model::hand_vertices`）。
     pub fn set_hand(&mut self, vertices: &[EntityVertex]) {
         self.entities.set_hand(&self.device, &self.queue, vertices);
     }
@@ -302,7 +305,7 @@ impl Renderer {
 
     /// 换上要写的几行字，放在 `place`：选地图的画面在正中（M12c），玩的时候目标在上方（M12d）。
     /// 排法见 text.rs；空的就不写。
-    pub fn set_text(&mut self, lines: Vec<text::Line>, place: Place) {
+    pub fn set_text(&mut self, lines: Vec<Line>, place: Place) {
         self.hud.set_text(&self.device, &self.queue, lines, place);
     }
 
@@ -539,9 +542,9 @@ impl Renderer {
                 drawn.triangles += mesh.triangles();
             }
             self.drawn = drawn;
-            // 怪物：和方块一样做深度测试、写深度，被方块挡住的部分不画。
+            // 怪物、箭、玩家：和方块一样做深度测试、写深度，被方块挡住的部分不画。
             // 它用的 bind group 0（相机矩阵）上面已经设好了。
-            self.entities.draw_mobs(&mut pass);
+            self.entities.draw_entities(&mut pass);
             // 准星和选中框：选中框要和已经画好的方块比深度，准星要盖在方块和怪物上面。
             // 它们有自己的管线，不受 F1 线框、F2 背面剔除的影响。
             self.overlay.draw(&mut pass);

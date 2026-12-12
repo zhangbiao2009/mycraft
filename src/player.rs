@@ -33,9 +33,9 @@ use crate::collision::{Aabb, overlaps_solid};
 use crate::combat::Held;
 use crate::health::{Health, fall_damage};
 use crate::raycast::{RayHit, raycast};
-use crate::world::World;
 use crate::world::block::Block;
 use crate::world::chunk::CHUNK_HEIGHT;
+use crate::world::{World, column_center};
 
 /// 眼睛离脚底多高。相机的位置就是眼睛的位置。紫蘑菇也看你的眼睛（见 mobs）。
 pub(crate) const EYE_HEIGHT: f32 = 1.62;
@@ -303,6 +303,10 @@ pub(crate) fn eye_above_feet(feet: Vec3) -> Vec3 {
     feet + Vec3::new(0.0, EYE_HEIGHT, 0.0)
 }
 
+/// 最多几个人一起玩（主机加 3 个加入的人）：每人一个出生位置（`spot`）、一件外套（`model::JACKETS`），
+/// 主机给加入的人留的座位也按它（net）。
+pub const MAX_PLAYERS: usize = 4;
+
 /// 一个人自己的出生位置（M13）：离地图出生点那一列 `offset` 格（x, z），刚进来时朝 `yaw`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
@@ -325,7 +329,7 @@ pub struct Spot {
 /// yaw = 0 朝 -Z（北），往右转变大，90° 朝 +X（东）。编号最多是 3（4 个人），万一更大就绕回来。
 pub fn spot(id: u8) -> Spot {
     use std::f32::consts::{FRAC_PI_2, PI};
-    let (x, z, yaw) = match id % 4 {
+    let (x, z, yaw) = match usize::from(id) % MAX_PLAYERS {
         0 => (0, 0, 0.0),
         1 => (0, -4, PI),
         2 => (2, -2, -FRAC_PI_2),
@@ -341,20 +345,13 @@ pub fn spot(id: u8) -> Spot {
 /// 这一列最上面是树叶、树干（`hills` 的自然地形上长着树）时不站到树上去，改用地图出生点那一列。
 /// 整列都是空气（被挖空了）的照样用它：和原来出生点那一列被挖空一样，飞着出现（见 `arrive`）。
 fn home_column(world: &World, id: u8) -> IVec2 {
-    let spawn = world.map().spawn;
+    let spawn = world.land().spawn;
     let own = spawn + spot(id).offset;
     let on_a_tree = world
         .highest_solid(own.x, own.y)
         .and_then(|y| world.block(IVec3::new(own.x, y, own.y)))
-        .is_some_and(|block| matches!(block, Block::Leaves | Block::Wood));
+        .is_some_and(Block::is_tree);
     if on_a_tree { spawn } else { own }
-}
-
-/// `column` 这一列的中心，高度是 `y`。出生、复活都站在某一列的中心（M12a 起是地图定的那一列，
-/// M13 起是自己的那一列，见 `home_column`）；刷怪点也从它那一列的中心出怪（`Mobs::nests`）。
-pub(crate) fn spawn_column(column: IVec2, y: f32) -> Vec3 {
-    let center = column.as_vec2() + 0.5;
-    Vec3::new(center.x, y, center.y)
 }
 
 /// `id` 号的出生点：自己的那一列（见 `home_column`），脚站在这一列最高的实心方块上面。
@@ -363,7 +360,7 @@ pub fn spawn_point(world: &World, id: u8) -> Option<Vec3> {
     let column = home_column(world, id);
     world
         .highest_solid(column.x, column.y)
-        .map(|y| spawn_column(column, (y + 1) as f32))
+        .map(|y| column_center(column, (y + 1) as f32))
 }
 
 /// 开局的 `id` 号玩家：站在自己的出生点上（见 `spawn_point`），以后也在这里复活。
@@ -374,7 +371,7 @@ pub fn arrive(world: &World, id: u8) -> Player {
         Some(spawn) => Player::new(spawn),
         None => {
             let column = home_column(world, id);
-            let mut player = Player::new(spawn_column(column, CHUNK_HEIGHT as f32));
+            let mut player = Player::new(column_center(column, CHUNK_HEIGHT as f32));
             player.mode = Mode::Fly;
             player
         }
@@ -409,7 +406,7 @@ pub fn update(player: &mut Player, world: &World, input: &MoveInput, yaw: f32, d
         player.health = Health::default();
         player.respawning = true;
         let column = home_column(world, player.home);
-        player.teleport(spawn_column(column, player.body.feet().y));
+        player.teleport(column_center(column, player.body.feet().y));
     }
     if player.respawning {
         // 人已经在出生点那一列上了：这一列还没加载就等着（物理也一起暂停）。
@@ -1367,10 +1364,10 @@ mod tests {
     /// 测试用的平地地图：地面在 60（脚站在 61），出生点那一列是 (20, -7)。
     /// `edit` 可以先在地图上摆几个方块。
     fn flat_world(edit: impl FnOnce(&mut crate::maps::Builder)) -> World {
-        let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
+        let mut builder = crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 });
         edit(&mut builder);
         let map = crate::maps::test_map(builder, IVec2::new(20, -7));
-        World::generate(std::sync::Arc::new(map), IVec2::new(1, -1), 1)
+        World::generate(map.land, IVec2::new(1, -1), 1)
     }
 
     /// 每个人有自己的位置（M13）：0 号还是地图的出生点，1–3 号围在旁边。
@@ -1387,7 +1384,7 @@ mod tests {
     /// 每个人刚进来时都朝着小圈的中心 (0, -2)：一进来就看得见彼此。
     #[test]
     fn every_spot_faces_the_middle_of_the_circle() {
-        for id in 0..4 {
+        for id in 0..MAX_PLAYERS as u8 {
             let s = spot(id);
             let to_middle = (IVec2::new(0, -2) - s.offset).as_vec2().normalize();
             let h = crate::camera::heading(s.yaw);

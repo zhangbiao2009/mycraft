@@ -31,7 +31,7 @@ use crate::workers::{Workers, worker_count};
 use crate::world::block::Block;
 use crate::world::chunk::chunk_containing;
 use crate::world::loader::{IN_FLIGHT_PER_WORKER, Job, JobResult, Loader, run_job};
-use crate::world::{BlockChange, RENDER_DISTANCE, World};
+use crate::world::{BlockChange, Land, RENDER_DISTANCE, World};
 
 mod chunks;
 mod edits;
@@ -43,12 +43,12 @@ use edits::receive;
 
 pub const WINDOW_TITLE: &str = "mycraft";
 
-/// 开局的世界：以地图的出生点为中心把区块一次加载齐（见 `World::generate`），
+/// 开局的世界：以地面的出生点为中心把区块一次加载齐（见 `World::generate`），
 /// 再放进存档里的改动（M12b）。改不了的（落在硬石上的、高度超出范围的）不算数。
-fn start_world(map: Arc<Map>, saved: Vec<BlockChange>) -> World {
-    let spawn = map.spawn;
+fn start_world(land: Arc<Land>, saved: Vec<BlockChange>) -> World {
+    let spawn = land.spawn;
     let start_chunk = chunk_containing(Vec3::new(spawn.x as f32, 0.0, spawn.y as f32));
-    let mut world = World::generate(map, start_chunk, RENDER_DISTANCE);
+    let mut world = World::generate(land, start_chunk, RENDER_DISTANCE);
     for change in saved {
         world.set_block(change.pos, change.block);
     }
@@ -133,7 +133,7 @@ impl App {
         let map = Arc::clone(session.map());
         log::info!("Map: {} ({})", map.name, map.id);
         let (saves, saved) = save.unzip();
-        let mut world = start_world(map, saved.unwrap_or_default());
+        let mut world = start_world(Arc::clone(&map.land), saved.unwrap_or_default());
         log::info!(
             "World: generated {} chunks in {} ms",
             world.chunk_count(),
@@ -144,7 +144,8 @@ impl App {
         // 网格还一个都没上传（`show` 里一起建），不用重建。
         world.take_dirty();
         // 自动存档在放好存档里的改动以后再建：读进来的不用再存一遍。
-        let autosave = saves.map(|saves| Autosave::new(saves, &world, Instant::now()));
+        let autosave =
+            saves.map(|saves| Autosave::new(saves, Arc::clone(&map), &world, Instant::now()));
         // 每个人在自己的位置出生，朝着大家围成的小圈的中心（M13，`player::spot`）。
         let me = session.me();
         let player = player::arrive(&world, me);
@@ -163,8 +164,8 @@ impl App {
         log::info!("Chunk workers: {}", workers.count());
         audio.set_listener(player.eye(), start_yaw);
         // 怪物怎么出由地图定；随机数用地图的种子：同一张地图，怪物出现的位置每次都一样，方便复现问题。
-        let mobs = Mobs::new(world.map().seed as u64, world.map().monsters.clone());
-        let rounds = Rounds::new(world.map().goal);
+        let mobs = Mobs::new(map.land.seed as u64, map.monsters.clone());
+        let rounds = Rounds::new(map.goal);
         App {
             renderer: None,
             camera: Camera::new(player.eye(), start_yaw, START_PITCH),
@@ -200,7 +201,7 @@ impl App {
     /// 窗口可能是 `Launcher::resumed` 刚开的，也可能是选地图的画面用过的（M12c，都见 launch.rs）。
     pub fn show(&mut self, mut renderer: Renderer) {
         upload_meshes(&self.world, &mut renderer);
-        let title = window_title(self.world.map());
+        let title = window_title(self.session.map());
         self.heartbeat
             .calling_window_system(|| renderer.window().set_title(&title));
         // 请求第一帧，启动连续渲染（每帧画完再请求下一帧，见 app/frame.rs 的 `render_and_beat`）。
@@ -378,24 +379,24 @@ mod tests {
     #[test]
     fn saved_edits_are_in_the_world_before_the_spawn() {
         let map = crate::maps::test_map(
-            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+            crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 }),
             glam::IVec2::ZERO,
         );
         let pillar = [61, 62].map(|y| BlockChange {
             pos: IVec3::new(0, y, 0),
             block: Block::Planks,
         });
-        let world = start_world(Arc::new(map), pillar.to_vec());
+        let world = start_world(map.land, pillar.to_vec());
         assert_eq!(player::arrive(&world, 0).feet().y, 63.0);
     }
 
     /// 存档里落在硬石上的改动（比如地图新的样子在那里盖了墙）不算数。
     #[test]
     fn saved_edits_on_hardstone_are_ignored() {
-        let arena = Arc::new((crate::maps::find("arena").unwrap().build)());
+        let arena = (crate::maps::find("arena").unwrap().build)();
         let wall = IVec3::new(25, 62, 0);
         let world = start_world(
-            arena,
+            arena.land,
             vec![BlockChange {
                 pos: wall,
                 block: Block::Air,
@@ -410,12 +411,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mycraft-app-idle-{}", std::process::id()));
         let saves = crate::save::Saves::new(dir.clone());
         let map = Arc::new(crate::maps::test_map(
-            crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 }),
+            crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 }),
             glam::IVec2::ZERO,
         ));
-        let mut world = start_world(Arc::clone(&map), Vec::new());
+        let mut world = start_world(Arc::clone(&map.land), Vec::new());
         let start = Instant::now();
-        let mut autosave = Autosave::new(saves.clone(), &world, start);
+        let mut autosave = Autosave::new(saves.clone(), Arc::clone(&map), &world, start);
         // 别人挖了一格（主机收到以后改进了世界）。
         world.set_block(IVec3::new(0, 60, 0), Block::Air);
         let mut session = Session::alone(map);

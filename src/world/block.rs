@@ -57,6 +57,19 @@ impl Block {
         matches!(self, Block::Air | Block::Leaves)
     }
 
+    /// 天然的地面：草、土、沙、石。怪物只出生在它上面（不出在树上、玩家盖的木板上）。
+    pub fn is_natural_ground(self) -> bool {
+        matches!(
+            self,
+            Block::Grass | Block::Dirt | Block::Sand | Block::Stone
+        )
+    }
+
+    /// 树：树叶和树干。玩家不出生在树顶上（见 `player::home_column`）。
+    pub fn is_tree(self) -> bool {
+        matches!(self, Block::Leaves | Block::Wood)
+    }
+
     /// 实心的方块会挡住人、能站在上面，也能被准星选中。除了空气都是实心的。
     ///
     /// 和"透明"是两回事：树叶透明（挨着它的面要画），但它是实心的。
@@ -187,6 +200,23 @@ mod tests {
         assert!(!Block::Hardstone.is_changeable());
         assert!(Block::Air.is_changeable());
         assert!(Block::HOTBAR.iter().all(|block| block.is_changeable()));
+    }
+
+    /// 天然的地面（怪物出生、找出生点时能站的）只有草、土、沙、石；树只有树叶和木头。
+    /// 木板、硬石是人或地图放的，不算天然的地面。
+    #[test]
+    fn natural_ground_and_trees() {
+        use Block::*;
+        let every = [
+            Air, Grass, Dirt, Stone, Sand, Wood, Leaves, Planks, Hardstone,
+        ];
+        let ground: Vec<_> = every
+            .into_iter()
+            .filter(|b| b.is_natural_ground())
+            .collect();
+        assert_eq!(ground, [Grass, Dirt, Stone, Sand]);
+        let trees: Vec<_> = every.into_iter().filter(|b| b.is_tree()).collect();
+        assert_eq!(trees, [Wood, Leaves]);
     }
 
     #[test]

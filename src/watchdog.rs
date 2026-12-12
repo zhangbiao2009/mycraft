@@ -10,7 +10,7 @@
 //! ```text
 //!   主线程（事件循环）                       看门狗线程（每 0.25 秒看一眼）
 //!   ──────────────────                       ─────────────────────────────
-//!   enter(Update)                            snapshot()：离上次心跳多久？
+//!   enter(Game)                              snapshot()：离上次心跳多久？
 //!   enter(Acquire)    ── 写进原子变量 ──→     现在在哪一步？鼠标锁着吗？
 //!   enter(Present)                              │
 //!   beat()   ← 每画完一帧                       ▼
@@ -39,8 +39,9 @@ pub const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 pub enum Stage {
     /// 在 winit 的事件循环里等下一个事件，也包括 winit 自己和窗口系统打交道的时间。
     Waiting,
-    /// 移动相机、重新做射线拾取。
-    Update,
+    /// 走一步游戏：收网络消息、物理、怪物、相机、拼这一帧要画的东西（见 app/frame.rs）。
+    /// 区块加载（`Load`）、重建网格（`Remesh`）做完也回到这一步。
+    Game,
     /// 窗口大小或 VSync 变了，重新配置 surface。
     Configure,
     /// 向显卡驱动要一张交换链纹理来画。
@@ -63,7 +64,7 @@ impl Stage {
     /// 所有阶段，下标就是 `stage as u8` 的值：原子变量里存的是这个数，读回来时用它查表。
     pub const ALL: [Stage; 10] = [
         Stage::Waiting,
-        Stage::Update,
+        Stage::Game,
         Stage::Configure,
         Stage::Acquire,
         Stage::Draw,
@@ -78,7 +79,7 @@ impl Stage {
     pub fn describe(self) -> &'static str {
         match self {
             Stage::Waiting => "waiting for window events",
-            Stage::Update => "updating the camera and aim",
+            Stage::Game => "running the game step (network, physics, mobs, camera, scene)",
             Stage::Configure => "reconfiguring the surface",
             Stage::Acquire => "acquiring a swapchain texture",
             Stage::Draw => "recording and submitting draw commands",
@@ -419,10 +420,10 @@ mod tests {
     #[test]
     fn calls_into_the_window_system_have_their_own_stage() {
         let heartbeat = Heartbeat::default();
-        heartbeat.enter(Stage::Update);
+        heartbeat.enter(Stage::Game);
         let during = heartbeat.calling_window_system(|| heartbeat.snapshot().stage);
         assert_eq!(during, Stage::WindowSystem);
-        assert_eq!(heartbeat.snapshot().stage, Stage::Update);
+        assert_eq!(heartbeat.snapshot().stage, Stage::Game);
     }
 
     /// 最后一条记录不经过全局日志器（测试里根本没装），自己就能写进文件，格式和平时的日志一样。

@@ -5,21 +5,11 @@
 //! 上半部分是纯几何（顶点坐标和颜色怎么算），有单元测试；下半部分是 GPU 部分。
 
 use crate::health::{DeathScreen, HEART_COUNT, Health, Heart};
+use crate::lines::{GOLD, Line, RED, WHITE};
+use crate::renderer::flat::{HudVertex, OUTLINE, pixel_rect, rect};
 use crate::renderer::overlay::CROSSHAIR_HALF_LENGTH;
 use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline, vertex_buffer};
-use crate::renderer::text::{Line, Place, text_vertices};
-
-/// HUD 的一个顶点：位置是 NDC（-1..1，y 向上），颜色是线性空间的 RGBA。
-///
-/// 颜色为什么要写线性值：surface 是 sRGB 格式，GPU 写进去时会把线性值换算成 sRGB 编码
-/// （见 `renderer/mod.rs` 里 `SKY_COLOR` 的注释）。所以 sRGB 里的 (220, 30, 30)
-/// 要先换算成线性的 (0.716, 0.013, 0.013) 再交给 GPU，不然画出来会偏亮、偏淡。
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct HudVertex {
-    pub position: [f32; 2],
-    pub color: [f32; 4],
-}
+use crate::renderer::text::{Place, text_vertices};
 
 /// 一颗心的像素画，第 0 行在上。`B` 是描边，`R` 是填充（满心红、空心灰），`.` 是透明。
 const HEART_PATTERN: [&[u8; PATTERN_WIDTH]; PATTERN_HEIGHT] = [
@@ -100,16 +90,8 @@ const MAX_CHARGE_VERTICES: usize = 3 * 6;
 /// 字的缓冲一开始放得下多少个顶点（放不下时自动换大的，见 `Batch::set`）：大约 100 个字。
 const TEXT_START_VERTICES: usize = 100 * 16 * 6;
 
-/// 描边：接近黑色。上方的字的影子也用它（M12d，见 text.rs）。
-pub const OUTLINE: [f32; 4] = [0.01, 0.01, 0.01, 1.0];
-/// 满的部分：sRGB (220, 30, 30) 的线性值。`YOU LOST` 也是这个红（M12d）。
-pub const RED: [f32; 4] = [0.716, 0.013, 0.013, 1.0];
 /// 空的部分：sRGB (70, 70, 70) 的线性值。
-const GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
-/// 鼠标的身体、没拉满的蓄力条：sRGB (231, 231, 231) 的线性值。
-pub const WHITE: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
-/// 亮着的左键、拉满的蓄力条（金黄色）：sRGB (255, 220, 60) 的线性值。暗着时左键和身体一样白。
-pub const GOLD: [f32; 4] = [1.0, 0.716, 0.045, 1.0];
+const EMPTY_GREY: [f32; 4] = [0.061, 0.061, 0.061, 1.0];
 
 /// 一排 10 颗心的顶点，屏幕下方居中。每个不透明的图案像素一个矩形（6 个顶点，颜色相同）。
 ///
@@ -244,7 +226,12 @@ pub fn charge_bar_vertices(
     );
     [
         pixel_rect(frame.0, frame.1, screen, OUTLINE),
-        pixel_rect((left, bottom), (left + track_width, top), screen, GREY),
+        pixel_rect(
+            (left, bottom),
+            (left + track_width, top),
+            screen,
+            EMPTY_GREY,
+        ),
         pixel_rect(
             (left, bottom),
             (left + track_width * draw, top),
@@ -253,24 +240,6 @@ pub fn charge_bar_vertices(
         ),
     ]
     .concat()
-}
-
-/// 从 `lo`（左下）到 `hi`（右上）的矩形，单位是物理像素（从窗口左下角数起）。
-/// 四条边先取整到最近的物理像素（为什么见 `heart_row_vertices`），再换成 NDC：
-/// `x_ndc = x × 2 / width − 1`，`y_ndc = y × 2 / height − 1`。
-pub(super) fn pixel_rect(
-    (x0, y0): (f32, f32),
-    (x1, y1): (f32, f32),
-    (width, height): (f32, f32),
-    color: [f32; 4],
-) -> [HudVertex; 6] {
-    let to_ndc = |x: f32, y: f32| {
-        [
-            x.round() * 2.0 / width - 1.0,
-            y.round() * 2.0 / height - 1.0,
-        ]
-    };
-    rect(to_ndc(x0, y0), to_ndc(x1, y1), color)
 }
 
 /// 把一个像素图案画成一个个小矩形，加到 `out` 后面。图案的第 0 行在上。
@@ -325,7 +294,7 @@ fn pixel_color(heart: Heart, cell: u8, col: usize) -> Option<[f32; 4]> {
         b'R' => Some(match heart {
             Heart::Full => RED,
             Heart::Half if col < HALF_RED_COLUMNS => RED,
-            Heart::Half | Heart::Empty => GREY,
+            Heart::Half | Heart::Empty => EMPTY_GREY,
         }),
         _ => None,
     }
@@ -334,19 +303,6 @@ fn pixel_color(heart: Heart, cell: u8, col: usize) -> Option<[f32; 4]> {
 /// 盖住整个屏幕的矩形（闪红、闪白）。`color` 的 alpha 就是它有多不透明。
 pub fn tint_vertices(color: [f32; 4]) -> [HudVertex; 6] {
     rect([-1.0, -1.0], [1.0, 1.0], color)
-}
-
-/// 从 `lo`（左下）到 `hi`（右上）的矩形，2 个三角形。
-fn rect(lo: [f32; 2], hi: [f32; 2], color: [f32; 4]) -> [HudVertex; 6] {
-    [
-        [lo[0], lo[1]],
-        [hi[0], lo[1]],
-        [hi[0], hi[1]],
-        [lo[0], lo[1]],
-        [hi[0], hi[1]],
-        [lo[0], hi[1]],
-    ]
-    .map(|position| HudVertex { position, color })
 }
 
 // ───────────────────────── 下面是 GPU 部分 ─────────────────────────
@@ -682,7 +638,7 @@ mod tests {
         );
         assert_eq!(
             colors(Heart::Empty),
-            HashSet::from([color_key(OUTLINE), color_key(GREY)])
+            HashSet::from([color_key(OUTLINE), color_key(EMPTY_GREY)])
         );
     }
 
@@ -702,7 +658,7 @@ mod tests {
             if center_x < first_heart_center - 1.5 {
                 assert_eq!(color, RED);
             } else if center_x > first_heart_center + 1.5 && center_x < first_heart_center + 9.0 {
-                assert_eq!(color, GREY);
+                assert_eq!(color, EMPTY_GREY);
             }
         }
     }
@@ -839,7 +795,9 @@ mod tests {
         assert!(almost.contains(&color_key(WHITE)) && !almost.contains(&color_key(GOLD)));
         assert!(full.contains(&color_key(GOLD)) && !full.contains(&color_key(WHITE)));
         for colors in [almost, full] {
-            assert!(colors.contains(&color_key(OUTLINE)) && colors.contains(&color_key(GREY)));
+            assert!(
+                colors.contains(&color_key(OUTLINE)) && colors.contains(&color_key(EMPTY_GREY))
+            );
         }
     }
 
@@ -858,7 +816,7 @@ mod tests {
                 v.iter().copied().filter(|v| v.color == color).collect()
             };
             let (frame_min, frame_max) = bounds(&to_pixels(&only(OUTLINE), width, height));
-            let (track_min, track_max) = bounds(&to_pixels(&only(GREY), width, height));
+            let (track_min, track_max) = bounds(&to_pixels(&only(EMPTY_GREY), width, height));
             let sides = [
                 track_min.x - frame_min.x,
                 frame_max.x - track_max.x,

@@ -4,6 +4,7 @@
 
 use glam::{BVec3, IVec3, Vec2, Vec3};
 
+use crate::renderer::flat::quad;
 use crate::renderer::pipeline::{PipelineDesc, create_pipeline, vertex_buffer};
 
 /// 准星每条臂从中心伸出多长、条有多粗的一半，单位：逻辑像素。
@@ -36,14 +37,7 @@ pub fn crosshair_vertices(width: u32, height: u32, scale: f32) -> [[f32; 2]; CRO
     // 从 `min` 到 `max`（逻辑像素，以屏幕中心为原点）的矩形。
     let rect = |min: Vec2, max: Vec2| {
         let (lo, hi) = (min * pixel_to_ndc, max * pixel_to_ndc);
-        [
-            [lo.x, lo.y],
-            [hi.x, lo.y],
-            [hi.x, hi.y],
-            [lo.x, lo.y],
-            [hi.x, hi.y],
-            [lo.x, hi.y],
-        ]
+        quad(lo.to_array(), hi.to_array())
     };
     let (long, thick) = (CROSSHAIR_HALF_LENGTH, CROSSHAIR_HALF_THICKNESS);
     let horizontal = rect(Vec2::new(-long, -thick), Vec2::new(long, thick));

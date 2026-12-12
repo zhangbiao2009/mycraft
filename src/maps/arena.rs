@@ -18,8 +18,9 @@
 use glam::{IVec2, IVec3};
 
 use crate::goal::Goal;
-use crate::maps::{Builder, Map, Terrain, mark_nest};
+use crate::maps::{Builder, Map, mark_nest};
 use crate::mobs::{MobKind, Monsters, Nest, Weights};
+use crate::world::Terrain;
 use crate::world::block::Block;
 
 pub const ID: &str = "arena";
@@ -115,7 +116,7 @@ mod tests {
     fn the_spawn_is_inside_on_the_pad() {
         let map = build();
         let probe = Probe::new(&map);
-        assert_eq!(map.spawn, IVec2::ZERO);
+        assert_eq!(map.land.spawn, IVec2::ZERO);
         assert_eq!(probe.top(0, 0), 60);
         for (x, z) in [(0, 0), (-1, -1), (1, 1)] {
             assert_eq!(probe.block(IVec3::new(x, 60, z)), Block::Planks);
@@ -165,6 +166,6 @@ mod tests {
         let map = build();
         assert_eq!(map.monsters.roaming, None);
         assert_eq!(map.monsters.respawn_clear, 6.0);
-        assert_eq!((map.id, map.seed), ("arena", 7));
+        assert_eq!((map.id, map.land.seed), ("arena", 7));
     }
 }

@@ -27,8 +27,8 @@ use glam::{FloatExt, Vec3};
 
 use super::track::{Shown, due, shown, turn};
 use crate::combat::{Aim, aim_at};
-use crate::mobs::model::{self, BLAST_TIME, EntityVertex};
-use crate::mobs::{Event, MobState, MobsFrame, pose_of};
+use crate::mobs::{BLAST_TIME, Event, MobState, MobsFrame, pose_of};
+use crate::model::{self, EntityVertex};
 
 /// 最多留几条"怪物的样子"：主机每秒发 20 条，40 条是 2 秒。
 pub const MAX_FRAMES: usize = 40;
@@ -49,26 +49,24 @@ impl Remote {
     }
 
     /// 把这一帧要画的怪物、孢子球、爆炸的立方体加到 `out` 后面（规则见模块注释）。
+    /// 和主机画自己的怪物走同一个函数（`model::mobs::vertices`），两边画得一样。
     pub fn vertices(&self, now: Instant, out: &mut Vec<EntityVertex>) {
-        for (state, step) in self.mobs_at(now) {
-            model::mob_vertices(&pose_of(&state, step), out);
-        }
         let Some(Shown { a, b, u, since }) = shown(&self.frames, now) else {
             return;
         };
+        let poses = self.mobs_at(now).map(|(state, step)| pose_of(&state, step));
         let a = &self.frames[a].1;
         let b = b.map(|b| &self.frames[b].1);
-        for &(id, position) in &a.spores {
+        let spores = a.spores.iter().map(move |&(id, position)| {
             let next = b.and_then(|b| b.spores.iter().find(|&&(next, _)| next == id));
-            let position = next.map_or(position, |&(_, next)| position.lerp(next, u));
-            model::spore_vertices(position, out);
-        }
-        for &(center, age) in &a.blasts {
-            let age = age + since;
-            if age < BLAST_TIME {
-                model::blast_vertices(center, age, out);
-            }
-        }
+            next.map_or(position, |&(_, next)| position.lerp(next, u))
+        });
+        let blasts = a
+            .blasts
+            .iter()
+            .map(move |&(center, age)| (center, age + since))
+            .filter(|&(_, age)| age < BLAST_TIME);
+        model::mobs::vertices(poses, blasts, spores, out);
     }
 
     /// 显示的时刻已经走到的那些条里的事（每件只交一次），再丢掉用不着的旧样子
@@ -180,7 +178,12 @@ mod tests {
     /// 主机按这个样子画出来的顶点（`step` 是这一步走了多远，0 是站着）。
     fn host_draws(state: &MobState) -> Vec<EntityVertex> {
         let mut out = Vec::new();
-        model::mob_vertices(&pose_of(state, 0.0), &mut out);
+        model::mobs::vertices(
+            std::iter::once(pose_of(state, 0.0)),
+            std::iter::empty(),
+            std::iter::empty(),
+            &mut out,
+        );
         out
     }
 
@@ -199,10 +202,9 @@ mod tests {
         let mut remote = Remote::default();
         let t0 = Instant::now();
         remote.push(t0, mobs.frame(Vec::new()));
-        assert!(close(
-            &drawn(&remote, t0 + DELAY + ms(500)),
-            &mobs.vertices(1.0)
-        ));
+        let mut host = Vec::new();
+        model::mobs::vertices(mobs.poses(1.0), mobs.blasts(), mobs.spores(1.0), &mut host);
+        assert!(close(&drawn(&remote, t0 + DELAY + ms(500)), &host));
         assert_eq!(remote.count(t0 + DELAY), 2);
     }
 
@@ -274,10 +276,40 @@ mod tests {
             },
         );
         let mut expected = Vec::new();
-        model::blast_vertices(center, 0.13, &mut expected);
+        model::mobs::vertices(
+            std::iter::empty(),
+            std::iter::once((center, 0.13)),
+            std::iter::empty(),
+            &mut expected,
+        );
         assert!(close(&drawn(&remote, t0 + DELAY + ms(30)), &expected));
         // 炸完了（0.25 秒）就不画了。
         assert!(drawn(&remote, t0 + DELAY + ms(200)).is_empty());
+    }
+
+    /// 加入的人和主机用同一个函数画（`model::mobs::vertices`）：怪物、爆炸、孢子球，先后也一样。
+    #[test]
+    fn the_guest_draws_through_the_same_function_as_the_host() {
+        let mut remote = Remote::default();
+        let t0 = Instant::now();
+        let mob = mudling(1, 0.5);
+        let (center, spore) = (Vec3::new(1.0, 65.0, 1.0), Vec3::new(2.0, 66.0, 2.0));
+        remote.push(
+            t0,
+            MobsFrame {
+                blasts: vec![(center, 0.1)],
+                spores: vec![(7, spore)],
+                ..frame(vec![mob])
+            },
+        );
+        let mut expected = Vec::new();
+        model::mobs::vertices(
+            [pose_of(&mob, 0.0)].into_iter(),
+            [(center, 0.1)].into_iter(),
+            [spore].into_iter(),
+            &mut expected,
+        );
+        assert!(close(&drawn(&remote, t0 + DELAY), &expected));
     }
 
     #[test]
@@ -333,7 +365,7 @@ mod tests {
     const EYE: Vec3 = Vec3::new(0.5, 65.6, 0.5);
 
     /// 倒下了 0.1 秒的泥巴人。
-    fn falling(id: u32, x: f32) -> MobState {
+    fn toppling(id: u32, x: f32) -> MobState {
         MobState {
             dying: Some(0.1),
             ..mudling(id, x)
@@ -354,23 +386,23 @@ mod tests {
         assert_eq!(Remote::default().aim(now, EYE, Vec3::X, 3.5), None);
     }
 
-    /// 只对着正在倒下的怪物：砍不着它，但也不挖它身后的方块（和一个人玩时的 `Swing::Falling` 一样）。
+    /// 只对着正在倒下的怪物：砍不着它，但也不挖它身后的方块（和一个人玩时的 `Swing::Toppling` 一样）。
     #[test]
-    fn a_falling_mob_alone_on_the_ray_is_falling() {
+    fn a_toppling_mob_alone_on_the_ray_is_toppling() {
         let mut remote = Remote::default();
         let t0 = Instant::now();
-        remote.push(t0, frame(vec![falling(4, 3.5)]));
+        remote.push(t0, frame(vec![toppling(4, 3.5)]));
         let now = t0 + DELAY;
-        assert_eq!(remote.aim(now, EYE, Vec3::X, 3.5), Some(Aim::Falling));
+        assert_eq!(remote.aim(now, EYE, Vec3::X, 3.5), Some(Aim::Toppling));
         assert_eq!(remote.aim(now, EYE, Vec3::Z, 3.5), None);
     }
 
     /// 倒下的怪物不挡住它后面的活怪物。
     #[test]
-    fn a_standing_mob_behind_a_falling_one_is_aimed_at() {
+    fn a_standing_mob_behind_a_toppling_one_is_aimed_at() {
         let mut remote = Remote::default();
         let t0 = Instant::now();
-        remote.push(t0, frame(vec![falling(4, 2.5), mudling(7, 3.5)]));
+        remote.push(t0, frame(vec![toppling(4, 2.5), mudling(7, 3.5)]));
         assert_eq!(
             remote.aim(t0 + DELAY, EYE, Vec3::X, 3.5),
             Some(Aim::Standing(7))

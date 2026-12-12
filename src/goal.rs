@@ -22,8 +22,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::lines::{GOLD, Line, RED};
 use crate::mobs::Event;
-use crate::renderer::{GOLD, Line, RED};
 use crate::timestep::STEPS_PER_SECOND;
 /// `YOU WIN!`、`YOU LOST` 的字多大：一个点画成 3 × 3 个单位（普通字 1，标题 2）。
 const BANNER_SIZE: u32 = 3;
@@ -256,7 +256,7 @@ fn clock(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::{GOLD, RED};
+    use crate::lines::{GOLD, RED};
     use glam::Vec3;
 
     /// `by` 号打死了一个怪物。

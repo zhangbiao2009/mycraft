@@ -3,8 +3,9 @@
 use glam::IVec2;
 
 use crate::hash::hash;
-use crate::maps::{Builder, Map, Terrain};
+use crate::maps::{Builder, Map};
 use crate::mobs::Monsters;
+use crate::world::Terrain;
 use crate::world::terrain::trunk_height;
 
 pub const ID: &str = "meadow";
@@ -67,7 +68,10 @@ mod tests {
         let map = build();
         let probe = Probe::new(&map);
         assert_eq!(map.monsters, Monsters::none());
-        assert_eq!((map.id, map.seed, map.spawn), ("meadow", 13, IVec2::ZERO));
+        assert_eq!(
+            (map.id, map.land.seed, map.land.spawn),
+            ("meadow", 13, IVec2::ZERO)
+        );
         assert_eq!(probe.top(0, 0), 60);
         assert_eq!(probe.block(IVec3::new(0, 60, 0)), Block::Grass);
         for z in -6..=6 {

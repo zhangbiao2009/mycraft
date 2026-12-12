@@ -17,10 +17,12 @@ mod hash;
 mod health;
 mod input;
 mod launch;
+mod lines;
 mod logging;
 mod maps;
 mod menu;
 mod mobs;
+mod model;
 mod net;
 mod player;
 mod projectile;
@@ -39,7 +41,7 @@ use std::sync::Arc;
 
 use winit::event_loop::EventLoop;
 
-use crate::launch::{Launcher, Mode};
+use crate::launch::{Launcher, Role};
 use crate::watchdog::Heartbeat;
 
 fn main() -> Result<(), winit::error::EventLoopError> {
@@ -59,7 +61,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     // 没带 `--map`、不是加入：先开窗口选地图，选好了才当主机、生成世界（M12c，见 launch.rs）。
     // 带了的话和以前一样：加入的一方要先连上主机、知道玩哪张地图，才能生成世界，所以在打开窗口之前做。
     let mut launcher = if start.needs_menu() {
-        Launcher::menu(heartbeat, start.mode == Mode::Host)
+        Launcher::menu(heartbeat, start.role == Role::Host)
     } else {
         match launch::start_session(start) {
             Ok((session, save)) => Launcher::playing(app::App::new(heartbeat, session, save)),

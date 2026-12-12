@@ -7,12 +7,14 @@ use std::time::Instant;
 use super::chunks::{load_centers, load_chunks, remesh_dirty};
 use super::edits::{blast_edits, change_blocks, receive};
 use super::{App, window_title};
+use crate::body::limb_swing;
 use crate::camera::View;
 use crate::combat::{self, Bow, Sword, Weapon};
 use crate::debug::{self, MobStatus, PlayerStatus};
 use crate::goal;
 use crate::health::{Health, MAX_HEALTH};
-use crate::mobs::{self, Event, Target, model};
+use crate::mobs::{self, Event, Target};
+use crate::model;
 use crate::net::protocol::Act;
 use crate::player::{self, Player, PlayerState};
 use crate::renderer::{Place, Renderer};
@@ -41,7 +43,7 @@ impl App {
 
     /// 1. 帧时间（距离上一帧过了多少秒），标题栏上的统计。
     fn clock_and_title(&mut self, renderer: &Renderer) -> (Instant, f32) {
-        self.heartbeat.enter(Stage::Update);
+        self.heartbeat.enter(Stage::Game);
         // 帧时间：距离上一帧过了多少秒。统计用真实值，不加上限，否则卡顿就看不出来了。
         let now = Instant::now();
         let frame_time = now.duration_since(self.last_frame).as_secs_f32();
@@ -70,7 +72,7 @@ impl App {
                 renderer.drawn(),
                 &self.debug,
             );
-            let title = format!("{} | {stats}", window_title(self.world.map()));
+            let title = format!("{} | {stats}", window_title(self.session.map()));
             self.heartbeat
                 .calling_window_system(|| renderer.window().set_title(&title));
         }
@@ -331,7 +333,7 @@ impl App {
             None => self.session.goal(),
         };
         renderer.set_text(
-            goal::lines(self.world.map().goal, score, self.session.runs_mobs()),
+            goal::lines(self.session.map().goal, score, self.session.runs_mobs()),
             Place::Top,
         );
     }
@@ -381,10 +383,17 @@ impl App {
     fn build_scene(&mut self, renderer: &mut Renderer, now: Instant, alpha: f32) {
         // 箭和怪物拼进同一个顶点数组，一次画完。加入的一方自己的 `Mobs` 不走、是空的，
         // 画的是主机发来的怪物（M11c，`now − 0.1 秒` 那一刻，和别人同一个时刻）。
-        let mut entities = self.mobs.vertices(alpha);
+        let mut entities = Vec::new();
+        let mobs = &self.mobs;
+        model::mobs::vertices(
+            mobs.poses(alpha),
+            mobs.blasts(),
+            mobs.spores(alpha),
+            &mut entities,
+        );
         self.session.mob_vertices(now, &mut entities);
-        self.arrows.vertices(alpha, &mut entities);
-        self.their_arrows.vertices(alpha, &mut entities);
+        let arrows = self.arrows.shown(alpha);
+        model::weapons::arrows(arrows.chain(self.their_arrows.shown(alpha)), &mut entities);
         // 联机：把别人也画进同一个顶点数组（他们的样子在这一帧开头收的）。
         self.session.figures(now, &mut entities);
         let held = held(self.weapon, &self.sword, &self.bow);
@@ -403,7 +412,7 @@ impl App {
                     pitch: self.camera.pitch(),
                     swing: {
                         let body = self.player.body();
-                        model::limb_swing(body.walked(), body.horizontal_step())
+                        limb_swing(body.walked(), body.horizontal_step())
                     },
                     held,
                     camera_back: self.camera.back(),
@@ -413,7 +422,7 @@ impl App {
                 renderer.set_hand(&[]);
             }
         }
-        renderer.set_mobs(&entities);
+        renderer.set_entities(&entities);
         // 相机动了，准星对着的方块可能也变了：每帧重新做一次射线拾取。
         let hit = player::target(&self.world, self.camera.position(), self.camera.forward());
         renderer.set_selection(hit.map(|hit| hit.block));

@@ -51,6 +51,7 @@
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -195,8 +196,8 @@ pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(30);
 /// 玩的时候自动存档（见模块注释"自动存档"）。一个人玩和主机有，加入的人没有。
 pub struct Autosave {
     saves: Saves,
-    /// 哪张地图的存档（`Map::id`）。
-    id: &'static str,
+    /// 哪张地图的存档（存档文件名用它的 `id`，存档里还写着它的 `revision`）。
+    map: Arc<Map>,
     /// 已经写进存档的时候，世界一共记过几次改动（`World::edit_count`）。
     saved: u64,
     /// 下一次看要不要存的时刻。
@@ -216,10 +217,10 @@ struct Writing {
 
 impl Autosave {
     /// 世界里已经有的改动（刚从存档读进来的）算存过了；`now` 以后 30 秒第一次看。
-    pub fn new(saves: Saves, world: &World, now: Instant) -> Autosave {
+    pub fn new(saves: Saves, map: Arc<Map>, world: &World, now: Instant) -> Autosave {
         Autosave {
             saves,
-            id: world.map().id,
+            map,
             saved: world.edit_count(),
             due: now + AUTOSAVE_EVERY,
             writing: None,
@@ -237,8 +238,8 @@ impl Autosave {
         if world.edit_count() == self.saved || self.writing.is_some() {
             return;
         }
-        let (bytes, edits) = encode(world);
-        let (saves, id) = (self.saves.clone(), self.id);
+        let (bytes, edits) = encode(&self.map, world);
+        let (saves, id) = (self.saves.clone(), self.map.id);
         let spawned = thread::Builder::new()
             .name("save writer".into())
             .spawn(move || saves.write(id, &bytes));
@@ -260,8 +261,8 @@ impl Autosave {
         if world.edit_count() == self.saved {
             return;
         }
-        let (bytes, edits) = encode(world);
-        let result = self.saves.write(self.id, &bytes);
+        let (bytes, edits) = encode(&self.map, world);
+        let result = self.saves.write(self.map.id, &bytes);
         self.finished(result, world.edit_count(), edits);
     }
 
@@ -287,7 +288,7 @@ impl Autosave {
 
     /// 写完了一次：成功就记下存到了哪儿，失败写一条警告（下一个 30 秒再试）。
     fn finished(&mut self, result: io::Result<()>, count: u64, edits: usize) {
-        let path = self.saves.file(self.id, "save");
+        let path = self.saves.file(self.map.id, "save");
         match result {
             Ok(()) => {
                 self.saved = count;
@@ -303,10 +304,10 @@ impl Autosave {
 }
 
 /// 把世界的改动清单编码成存档（主线程上）：交出字节和一共几格。
-fn encode(world: &World) -> (Vec<u8>, usize) {
+fn encode(map: &Map, world: &World) -> (Vec<u8>, usize) {
     let edits: Vec<BlockChange> = world.edits().collect();
     let count = edits.len();
-    (Saves::encode(world.map(), edits), count)
+    (Saves::encode(map, edits), count)
 }
 
 /// 开始时打开的存档：存档在哪（以后往那儿存），和从里面读出来、要放进世界的改动。
@@ -361,7 +362,8 @@ fn rename(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maps::{Builder, Terrain};
+    use crate::maps::Builder;
+    use crate::world::Terrain;
     use crate::world::World;
     use crate::world::block::Block;
     use glam::{IVec2, IVec3};
@@ -563,7 +565,7 @@ mod tests {
 
     /// 测试地图 "test" 的世界：平地，区块 -1..=1 加载了。
     fn test_world() -> World {
-        World::generate(std::sync::Arc::new(map("test")), IVec2::ZERO, 1)
+        World::generate(map("test").land, IVec2::ZERO, 1)
     }
 
     fn at(t0: Instant, seconds: u64) -> Instant {
@@ -576,13 +578,13 @@ mod tests {
         let dir = Dir::new("autosave-wait");
         let t0 = Instant::now();
         let quiet = test_world();
-        let mut autosave = Autosave::new(dir.saves(), &quiet, t0);
+        let mut autosave = Autosave::new(dir.saves(), Arc::new(map("test")), &quiet, t0);
         autosave.tick(&quiet, at(t0, 31));
         autosave.collect(true);
         assert!(!dir.file("test.save").exists());
 
         let mut world = test_world();
-        let mut autosave = Autosave::new(dir.saves(), &world, t0);
+        let mut autosave = Autosave::new(dir.saves(), Arc::new(map("test")), &world, t0);
         world.set_block(dig(0).pos, Block::Air).unwrap();
         autosave.tick(&world, at(t0, 29));
         autosave.collect(true);
@@ -599,7 +601,7 @@ mod tests {
         let t0 = Instant::now();
         let mut world = test_world();
         world.set_block(dig(0).pos, Block::Air).unwrap();
-        let mut autosave = Autosave::new(dir.saves(), &world, t0);
+        let mut autosave = Autosave::new(dir.saves(), Arc::new(map("test")), &world, t0);
         autosave.tick(&world, at(t0, 31));
         autosave.collect(true);
         assert!(!dir.file("test.save").exists());
@@ -611,7 +613,7 @@ mod tests {
         let dir = Dir::new("autosave-busy");
         let t0 = Instant::now();
         let mut world = test_world();
-        let mut autosave = Autosave::new(dir.saves(), &world, t0);
+        let mut autosave = Autosave::new(dir.saves(), Arc::new(map("test")), &world, t0);
         let (release, wait) = std::sync::mpsc::channel::<()>();
         autosave.writing = Some(Writing {
             handle: std::thread::spawn(move || {
@@ -640,7 +642,7 @@ mod tests {
         let saves = Saves::new(dir.0.join("blocker").join("saves"));
         let t0 = Instant::now();
         let mut world = test_world();
-        let mut autosave = Autosave::new(saves.clone(), &world, t0);
+        let mut autosave = Autosave::new(saves.clone(), Arc::new(map("test")), &world, t0);
         world.set_block(dig(0).pos, Block::Air).unwrap();
         autosave.tick(&world, at(t0, 30));
         autosave.collect(true);
@@ -658,7 +660,7 @@ mod tests {
         let dir = Dir::new("autosave-close");
         let t0 = Instant::now();
         let mut world = test_world();
-        let mut autosave = Autosave::new(dir.saves(), &world, t0);
+        let mut autosave = Autosave::new(dir.saves(), Arc::new(map("test")), &world, t0);
         world.set_block(dig(0).pos, Block::Air).unwrap();
         autosave.tick(&world, at(t0, 30));
         world.set_block(dig(1).pos, Block::Air).unwrap();
@@ -673,7 +675,8 @@ mod tests {
     fn closing_with_nothing_new_writes_nothing() {
         let dir = Dir::new("autosave-close-quiet");
         let world = test_world();
-        let mut autosave = Autosave::new(dir.saves(), &world, Instant::now());
+        let mut autosave =
+            Autosave::new(dir.saves(), Arc::new(map("test")), &world, Instant::now());
         autosave.close(&world);
         assert!(!dir.0.join("saves").exists());
     }

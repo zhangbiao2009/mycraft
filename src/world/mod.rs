@@ -5,10 +5,14 @@
 
 pub mod block;
 pub mod chunk;
+mod land;
 pub mod loader;
 pub mod mesher;
 pub mod noise;
 pub mod terrain;
+
+pub(crate) use land::Placed;
+pub use land::{Land, Terrain};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,7 +20,6 @@ use std::sync::Arc;
 use glam::{IVec2, IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::maps::Map;
 use crate::world::block::{Block, Face};
 use crate::world::chunk::{CHUNK_HEIGHT, Chunk, chunk_origin, split_block_pos};
 use crate::world::mesher::{Vertex, mesh_chunk, neighbor_index};
@@ -36,6 +39,14 @@ fn chunks_in_radius(center: IVec2, radius: i32) -> impl Iterator<Item = IVec2> {
 /// "距离不超过 r" 的区块正好是边长 2r + 1 的正方形，和 `chunks_in_radius` 一致。
 pub fn chunk_distance(a: IVec2, b: IVec2) -> i32 {
     (a - b).abs().max_element()
+}
+
+/// `column` 这一列的中心，高度是 `y`。出生、复活都站在某一列的中心（M12a 起是地图定的那一列，
+/// M13 起是自己的那一列，见 `player::home_column`）；怪物也出生在一列的中心
+/// （到处乱出的见 `mobs::spawn::spawn_feet`，刷怪点见 `Mobs::nests`）。
+pub fn column_center(column: IVec2, y: f32) -> Vec3 {
+    let center = column.as_vec2() + 0.5;
+    Vec3::new(center.x, y, center.y)
 }
 
 /// 一格方块改成什么（挖掉就是改成空气）。联机时原样发给别人（见 net/protocol.rs）。
@@ -67,8 +78,8 @@ pub struct Edited {
 /// 方块数据放在 `Arc` 里、带版本号（见 `ChunkEntry`）：建网格的后台线程拿走的是 `snapshot`，
 /// 主线程照样能改方块；送回的网格用 `is_current` 检查是不是按最新的数据建的。
 pub struct World {
-    /// 这个世界是哪张地图（M12a）：区块按它生成，卸载以后再生成也一样。
-    map: Arc<Map>,
+    /// 这个世界是哪张地图的地面（M12a；结构整理第 3 批起只拿地面，不拿整张地图）：区块按它生成，卸载以后再生成也一样。
+    land: Arc<Land>,
     /// 已经生成的方块数据和它们的版本号，按区块坐标存放。
     chunks: HashMap<IVec2, ChunkEntry>,
     /// 网格已经建好的区块：只有它们算"加载了"。
@@ -123,9 +134,9 @@ impl Snapshot {
 
 impl World {
     /// 什么都还没加载的空世界。
-    pub fn new(map: Arc<Map>) -> World {
+    pub fn new(land: Arc<Land>) -> World {
         World {
-            map,
+            land,
             chunks: HashMap::new(),
             meshed: HashSet::new(),
             edits: HashMap::new(),
@@ -143,10 +154,10 @@ impl World {
     ///
     /// 启动时用：在主线程上一次做完，不经过后台线程（出生点要先有地面）。
     /// "记为加载了"在这里先记，网格由调用方紧接着建（见 app/chunks.rs 的 `upload_meshes`，`App::show` 里调）。
-    pub fn generate(map: Arc<Map>, center: IVec2, render_distance: i32) -> World {
-        let mut world = World::new(map);
+    pub fn generate(land: Arc<Land>, center: IVec2, render_distance: i32) -> World {
+        let mut world = World::new(land);
         for pos in chunks_in_radius(center, render_distance + 1) {
-            let chunk = world.map.generate_chunk(pos);
+            let chunk = world.land.generate_chunk(pos);
             world.insert_chunk(pos, chunk);
         }
         for pos in chunks_in_radius(center, render_distance) {
@@ -155,9 +166,9 @@ impl World {
         world
     }
 
-    /// 这个世界是哪张地图（M12a，原来这里是世界种子）：区块卸载以后再生成，要用同一张地图才能得到同样的地形。
-    pub fn map(&self) -> &Arc<Map> {
-        &self.map
+    /// 这个世界是哪张地图的地面（M12a，原来这里是世界种子）：区块卸载以后再生成，要用同一份地面才能得到同样的地形。
+    pub fn land(&self) -> &Arc<Land> {
+        &self.land
     }
 
     /// 一共有多少个区块的数据。
@@ -515,10 +526,10 @@ mod tests {
 
     /// 平地（地面 y = 60）上地图在 `pos` 摆了一格硬石，区块 -1..=1 都加载了。
     fn hardstone_at(pos: IVec3) -> World {
-        let mut builder = crate::maps::Builder::new(1, crate::maps::Terrain::Flat { height: 60 });
+        let mut builder = crate::maps::Builder::new(1, crate::world::Terrain::Flat { height: 60 });
         builder.set(pos, Block::Hardstone);
         let map = crate::maps::test_map(builder, IVec2::ZERO);
-        World::generate(Arc::new(map), IVec2::ZERO, 1)
+        World::generate(map.land, IVec2::ZERO, 1)
     }
 
     /// 谁也放不了硬石（只有地图能摆）：加载了的格子、还没加载的格子都不改，也不记进改动清单。
@@ -806,12 +817,12 @@ mod tests {
         assert_eq!(world.highest_solid(1000, 0), None);
     }
 
-    /// 加载时按世界自己的地图生成：区块卸载以后再生成，才是原来的地形。
+    /// 加载时按世界自己的地面生成：区块卸载以后再生成，才是原来的地形。
     #[test]
-    fn chunks_are_generated_with_the_world_map() {
+    fn chunks_are_generated_with_the_world_land() {
         let seed = 7;
         let world = World::generate(crate::maps::hills_with_seed(seed), IVec2::ZERO, 1);
-        assert_eq!(world.map().seed, seed);
+        assert_eq!(world.land().seed, seed);
         for pos in chunks_in_radius(IVec2::ZERO, 2) {
             assert!(
                 *world.chunks[&pos].chunk == generate_chunk(seed, pos),

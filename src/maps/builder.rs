@@ -1,19 +1,16 @@
 //! 做地图用的工具（M12a）：在世界坐标里摆方块、填长方体、种树，问地形在某一列有多高。
 //!
-//! 地图文件只用它，不直接碰区块：摆好以后 `finish` 一次按区块分好（见 maps/mod.rs）。
+//! 地图文件只用它，不直接碰区块：摆好以后 `finish` 一次按区块分好（见 world/land.rs）。
 //! 同一格摆两次，后摆的算数；摆空气就是把地形挖掉。
 
 use std::collections::HashMap;
 
 use glam::{IVec2, IVec3};
 
-use crate::maps::Terrain;
 use crate::world::block::Block;
 use crate::world::chunk::{CHUNK_HEIGHT, split_block_pos};
 use crate::world::terrain::tree_blocks;
-
-/// 摆上去的方块按区块分好：区块坐标 → [(区块内坐标, 方块)]。
-pub(super) type Placed = HashMap<IVec2, Vec<(IVec3, Block)>>;
+use crate::world::{Land, Placed, Terrain};
 
 /// 正在做的一张地图：种子、地形，和摆上去的方块（世界坐标 → 方块）。
 pub struct Builder {
@@ -84,14 +81,15 @@ impl Builder {
         }
     }
 
-    /// 做完了：交出种子、地形，和按区块分好的方块（区块坐标 → [(区块内坐标, 方块)]）。
-    pub(super) fn finish(self) -> (u32, Terrain, Placed) {
+    /// 做完了：交出地图的地面，出生点那一列是 `spawn`：种子、地形，
+    /// 和按区块分好的方块（区块坐标 → [(区块内坐标, 方块)]）。
+    pub(super) fn finish(self, spawn: IVec2) -> Land {
         let mut placed = Placed::new();
         for (pos, block) in self.blocks {
             let (chunk_pos, local) = split_block_pos(pos);
             placed.entry(chunk_pos).or_default().push((local, block));
         }
-        (self.seed, self.terrain, placed)
+        Land::new(self.seed, self.terrain, spawn, placed)
     }
 }
 

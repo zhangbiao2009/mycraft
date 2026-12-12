@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use winit::keyboard::KeyCode;
 
+use crate::lines::{GOLD, GREY, Line, WHITE};
 use crate::maps::Map;
-use crate::renderer::{GOLD, GREY, Line, WHITE};
 
 /// 选好了：玩哪张地图，要不要从头开始（`--new`），当不当主机（启动时带了 `--host`）。
 pub struct Choice {
@@ -173,19 +173,21 @@ impl Menu {
     }
 }
 
-/// 数字键 1–9 是第几行（从 0 数）。
-fn digit(key: KeyCode) -> Option<usize> {
-    const DIGITS: [KeyCode; 9] = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-        KeyCode::Digit8,
-        KeyCode::Digit9,
-    ];
+/// 数字键 1–9，按顺序。
+pub(crate) const DIGITS: [KeyCode; 9] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
+];
+
+/// 数字键 1–9 是第几个（从 0 数）：菜单选第几行、游戏里快捷栏选第几格都用它。
+pub(crate) fn digit(key: KeyCode) -> Option<usize> {
     DIGITS.iter().position(|&d| d == key)
 }
 
@@ -221,8 +223,9 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maps::{Builder, Terrain};
+    use crate::maps::Builder;
     use crate::mobs::Monsters;
+    use crate::world::Terrain;
 
     /// 一行最多几个字符：真的地图和很长的介绍都不超过（最长的是有存档的一行，69 个）。
     const MENU_WIDTH: usize = 72;

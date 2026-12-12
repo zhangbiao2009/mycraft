@@ -79,7 +79,7 @@ pub fn face_corners(face: Face) -> [[f32; 3]; 4] {
 }
 
 /// 一个面（`face_corners` 的 4 个角）拆成两个三角形：0-1-2 和 0-2-3，从外面看都是逆时针。
-/// 方块的网格和怪物的长方体（mobs/model/mod.rs）都按这个拆。
+/// 方块的网格和怪物的长方体（model/mod.rs）都按这个拆。
 pub const QUAD_TRIANGLES: [usize; 6] = [0, 1, 2, 0, 2, 3];
 
 /// 左下、右下、右上、左上 4 个角对应的贴图坐标。v = 0 是贴图的顶边。

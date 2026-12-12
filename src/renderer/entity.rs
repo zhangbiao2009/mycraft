@@ -1,13 +1,13 @@
 //! 怪物（和箭、第三人称里的玩家）、第一人称右手里的武器和手的管线和顶点缓冲。
 //!
 //! 怪物很少（十来个，每个最多 288 个顶点），每帧在 CPU 上把所有怪物拼成一个顶点数组
-//! （见 mobs/model/mod.rs），整个写进一个顶点缓冲，一次 draw call 画完。
+//! （见 model/mod.rs），整个写进一个顶点缓冲，一次 draw call 画完。
 //! 不用实例化，也不做视锥剔除：省下的那点 GPU 时间抵不上多写的代码。
 //!
 //! 第一人称右手里的剑或弓（连着握着它的手）也是这样的长方体（顶点已经换到世界坐标），用同一条管线，只是放在另一个顶点缓冲里：
 //! 它要在另一个 render pass 里画（先清空深度，见 renderer/mod.rs）。
 
-use crate::mobs::model::EntityVertex;
+use crate::model::EntityVertex;
 use crate::renderer::pipeline::{Batch, PipelineDesc, create_pipeline};
 
 /// 一开始的顶点缓冲能放多少个顶点。十来只怪（每只最多 288 个）放得下，平时不用再换；
@@ -16,7 +16,8 @@ const INITIAL_VERTICES: usize = 4096;
 
 pub struct Entities {
     pipeline: wgpu::RenderPipeline,
-    mobs: Batch,
+    /// 世界里会动的东西：怪物、孢子球、爆炸的火球、箭、别的玩家、第三人称时的自己。
+    world: Batch,
     /// 第一人称右手里的武器（剑或弓）和握着它的手；第三人称时是空的。
     hand: Batch,
 }
@@ -61,19 +62,19 @@ impl Entities {
         );
         Entities {
             pipeline,
-            mobs: Batch::new::<EntityVertex>(device, "mob vertices", INITIAL_VERTICES),
+            world: Batch::new::<EntityVertex>(device, "entity vertices", INITIAL_VERTICES),
             hand: Batch::new::<EntityVertex>(device, "hand vertices", INITIAL_VERTICES),
         }
     }
 
-    /// 换上这一帧所有怪物的顶点。
-    pub fn set_mobs(
+    /// 换上这一帧世界里所有会动的东西的顶点。
+    pub fn set_entities(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vertices: &[EntityVertex],
     ) {
-        self.mobs.set(device, queue, vertices);
+        self.world.set(device, queue, vertices);
     }
 
     /// 换上这一帧右手里的武器的顶点。
@@ -86,10 +87,10 @@ impl Entities {
         self.hand.set(device, queue, vertices);
     }
 
-    /// 在方块画完以后调用（要和方块比深度）。没有怪物时什么也不画。
-    pub fn draw_mobs(&self, pass: &mut wgpu::RenderPass) {
+    /// 在方块画完以后调用（要和方块比深度）。世界里没有会动的东西时什么也不画。
+    pub fn draw_entities(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
-        self.mobs.draw(pass);
+        self.world.draw(pass);
     }
 
     /// 在清空了深度的第二个 pass 里调用：武器只和自己比深度，不会被墙挡住。

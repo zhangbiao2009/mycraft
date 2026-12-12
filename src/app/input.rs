@@ -10,6 +10,7 @@ use super::App;
 use super::edits::change_blocks;
 use crate::combat::{self, Swing, Weapon};
 use crate::input::{self, MoveKeys};
+use crate::menu::{DIGITS, digit};
 use crate::net::protocol::{Act, Edits};
 use crate::player;
 use crate::renderer::Renderer;
@@ -20,16 +21,9 @@ use crate::watchdog::Stage;
 use crate::world::BlockChange;
 use crate::world::block::Block;
 
-/// 数字键 1–7，依次对应 `Block::HOTBAR` 里的方块。长度写成 `HOTBAR.len()`，两边对不上时编译不过。
-const HOTBAR_KEYS: [KeyCode; Block::HOTBAR.len()] = [
-    KeyCode::Digit1,
-    KeyCode::Digit2,
-    KeyCode::Digit3,
-    KeyCode::Digit4,
-    KeyCode::Digit5,
-    KeyCode::Digit6,
-    KeyCode::Digit7,
-];
+// 快捷栏用数字键 1–9 依次选 `Block::HOTBAR` 里的方块（键怎么换成第几个见 `menu::digit`）。
+// 方块比数字键多，后面的就按不到了：这里在编译时检查，多了编译不过。
+const _: () = assert!(Block::HOTBAR.len() <= DIGITS.len());
 /// 调试版按 F12 时主线程故意卡住多久：比看门狗的两个阈值（3 秒、10 秒）都长。
 #[cfg(debug_assertions)]
 const SIMULATED_HANG: std::time::Duration = std::time::Duration::from_secs(15);
@@ -91,7 +85,7 @@ impl App {
                     }
                     // 对着怪物但还在冷却，或者只对着正在倒下的怪物：
                     // 只挥剑，不扣血，也不挖它身后的方块。
-                    Swing::Cooldown | Swing::Falling => {}
+                    Swing::Cooldown | Swing::Toppling => {}
                     // 砍中了（剑的冷却已经开始了，见 `combat::swing_on`）："啪"马上响，
                     // 跳劈是"咔啪"（M14b，`sound::sword_hit`）。
                     // 怪物就在 3.5 格以内，声音直接放在玩家身上。还剩多少血、砍没砍死
@@ -227,7 +221,7 @@ impl App {
                 self.heartbeat.enter(Stage::Waiting);
             }
             _ => {
-                if let Some(slot) = HOTBAR_KEYS.iter().position(|&key| key == code) {
+                if let Some(slot) = digit(code).filter(|&slot| slot < Block::HOTBAR.len()) {
                     self.selected = Block::HOTBAR[slot];
                     log::info!("Selected {:?}", self.selected);
                 }

@@ -3,7 +3,8 @@
 //! ## 为什么放在 model 下面
 //!
 //! 手和人形用的是怪物、剑、弓那一套长方体部件（`Part`、`parts_vertices`、`sword_parts`……），
-//! 它们都是 model/mod.rs 里的私有项。Rust 的规矩是：私有项在定义它的模块**和它的子模块**里都看得见。
+//! 它们是 model/mod.rs 里的私有项，和 model/weapons.rs 里写成 `pub(super)` 的项。Rust 的规矩是：私有项在定义它的模块
+//! **和它的子模块**里都看得见，`pub(super)` 是"上一层和上一层下面的都看得见"。
 //! 所以把这个文件做成 model 的子模块，就能直接用它们，不用为了它把一堆东西改成 `pub`。
 //!
 //! ## 第一人称的手
@@ -32,12 +33,13 @@ use std::f32::consts::FRAC_PI_2;
 
 use glam::{Affine3A, Quat, Vec3};
 
-use super::{
-    ARROW_VERTICES, BOW_BOXES, BOX_VERTICES, EntityVertex, HANDLE_LENGTH, Part, about, bow_hand,
-    bow_vertices, bow_with_arrow, parts_vertices, swing_arc, sword_hand, sword_parts, sword_tilt,
-    sword_vertices,
+use super::weapons::{
+    ARROW_VERTICES, BOW_BOXES, HANDLE_LENGTH, bow_hand, bow_vertices, bow_with_arrow, swing_arc,
+    sword_hand, sword_parts, sword_tilt, sword_vertices,
 };
+use super::{BOX_VERTICES, EntityVertex, Part, about, parts_vertices};
 use crate::combat::Held;
+use crate::player::MAX_PLAYERS;
 
 /// 人形的颜色（线性值，和怪物一样，见 model/mod.rs）。配色是这个项目自己的：
 /// 外套见 `JACKETS`，深蓝灰的裤子 sRGB (56, 66, 92)，深棕色的靴子 (77, 48, 28)，
@@ -46,7 +48,7 @@ use crate::combat::Held;
 /// 外套有四种颜色，联机时每人一件，按编号（M11，见 spec「几个人，谁穿什么」）：
 /// 0 号（主机，一个人玩时也是 0 号）芥末黄 sRGB (219, 163, 43)，1 号蓝 (52, 120, 220)，
 /// 2 号红 (200, 50, 50)，3 号绿 (60, 160, 70)。裤子、靴子、头发都一样，只看外套就分得出谁是谁。
-pub const JACKETS: [[f32; 3]; 4] = [
+pub const JACKETS: [[f32; 3]; MAX_PLAYERS] = [
     [0.71, 0.367, 0.025],
     [0.034, 0.188, 0.716],
     [0.578, 0.032, 0.032],
@@ -268,8 +270,8 @@ fn forearm_parts(jacket: [f32; 3]) -> [Part; FOREARM_BOXES] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::BOW_GRIP;
-    use super::super::tests::{average, bow, position, sword};
+    use super::super::testing::{average, bow, position, sword};
+    use super::super::weapons::BOW_GRIP;
     use super::*;
     use crate::collision::Aabb;
 
@@ -476,8 +478,8 @@ mod tests {
 
     #[test]
     fn the_lower_bow_limb_shows_below_the_fist() {
-        use super::super::{bow_hand, bow_pose, upper_tip};
-        use crate::combat::ray_aabb;
+        use super::super::weapons::{bow_hand, bow_pose, upper_tip};
+        use crate::collision::ray_aabb;
         // 下弓臂（弓的第 3 个部件）画出来的中间，和下弓梢（和上弓梢上下对称），相机坐标。
         let middle = centre(&bow(None)[2 * BOX_VERTICES..3 * BOX_VERTICES]);
         let tip =
